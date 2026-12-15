@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebMCP Playground — Nordic Audio Studio</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #0f1117;
+      --panel: #171b24;
+      --panel-2: #1e2430;
+      --border: #2a3242;
+      --text: #e6ebf5;
+      --muted: #92a0b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --header-bg: linear-gradient(180deg, #161b26 0%, #0f1117 100%);
+      --btn-hover-bg: #273041;
+      --btn-hover-border: #3d4a63;
+      --price-color: #93c5fd;
+      --log-bg: #0b0d12;
+      --log-text: #cbd5e1;
+      --pill-ok-text: #86efac;
+      --pill-warn-text: #fcd34d;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f6f8fb;
+        --panel: #ffffff;
+        --panel-2: #f1f5f9;
+        --border: #d8e0ec;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #2563eb;
+        --accent-hover: #1d4ed8;
+        --ok: #16a34a;
+        --warn: #d97706;
+        --danger: #dc2626;
+        --header-bg: linear-gradient(180deg, #ffffff 0%, #f1f5f9 100%);
+        --btn-hover-bg: #e2e8f0;
+        --btn-hover-border: #cbd5e1;
+        --price-color: #1d4ed8;
+        --log-bg: #f8fafc;
+        --log-text: #1e293b;
+        --pill-ok-text: #15803d;
+        --pill-warn-text: #b45309;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      padding: 20px 28px;
+      border-bottom: 1px solid var(--border);
+      background: var(--header-bg);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 20px;
+      letter-spacing: -0.02em;
+    }
+    .brand p {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .pill-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+    }
+    .pill.ok { border-color: rgba(34, 197, 94, 0.4); color: var(--pill-ok-text); background: rgba(34, 197, 94, 0.12); }
+    .pill.warn { border-color: rgba(245, 158, 11, 0.4); color: var(--pill-warn-text); background: rgba(245, 158, 11, 0.12); }
+    main {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 24px 28px 60px;
+      display: grid;
+      grid-template-columns: 1.4fr 1fr;
+      gap: 20px;
+    }
+    @media (max-width: 860px) {
+      main { grid-template-columns: 1fr; }
+    }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+    }
+    section h2 {
+      margin: 0 0 6px;
+      font-size: 15px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .sub {
+      margin: 0 0 14px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .toolbar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 12.5px;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    button:hover { background: var(--btn-hover-bg); border-color: var(--btn-hover-border); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: white; }
+    button.primary:hover { background: var(--accent-hover); }
+    button.danger { background: rgba(239, 68, 68, 0.15); border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+    button.danger:hover { background: rgba(239, 68, 68, 0.28); }
+    .catalog {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card .meta { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .card .title { font-weight: 600; font-size: 14px; }
+    .card .price { font-size: 14px; color: var(--price-color); font-weight: 600; }
+    .cart-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 12px;
+      min-height: 54px;
+    }
+    .cart-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 10px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 13px;
+    }
+    .empty { color: var(--muted); font-size: 13px; font-style: italic; }
+    form {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    label {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    input, select, textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    .log-box {
+      background: var(--log-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: Consolas, "Cascadia Code", monospace;
+      font-size: 12px;
+      max-height: 180px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      color: var(--log-text);
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 8, 15, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 999;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: min(420px, 92vw);
+      background: var(--panel);
+      border: 1px solid var(--warn);
+      border-radius: 12px;
+      padding: 20px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
+    }
+    .modal h3 { margin: 0 0 8px; color: #fcd34d; font-size: 16px; }
+    .modal p { margin: 0 0 16px; font-size: 13.5px; color: var(--text); }
+    .modal .actions { display: flex; justify-content: flex-end; gap: 10px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>WebMCP Playground — Nordic Audio Studio</h1>
+      <p>Interactive test fixture for Imperative (<code>document.modelContext</code>), Declarative (<code>&lt;form toolname&gt;</code>), AbortSignal, HITL, and Legacy Compat.</p>
+    </div>
+    <div class="pill-row">
+      <span id="status-doc" class="pill">document.modelContext: checking...</span>
+      <span id="status-nav" class="pill">navigator.modelContext: checking...</span>
+    </div>
+  </header>
+
+  <main>
+    <div style="display:flex;flex-direction:column;gap:20px;">
+      <section>
+        <h2>
+          <span>1. Product Catalog (Imperative Tools)</span>
+          <span style="font-size:11.5px;color:#92a0b8;font-weight:400;"><code>filter_products</code> &middot; <code>add_to_cart</code></span>
+        </h2>
+        <p class="sub">Try invoking <code>filter_products</code> or <code>add_to_cart</code> from the right-side WebMCP Inspector.</p>
+        <div class="toolbar">
+          <button onclick="renderCatalog('all', null)">All</button>
+          <button onclick="renderCatalog('headphones', null)">Headphones</button>
+          <button onclick="renderCatalog('speakers', null)">Speakers</button>
+          <button onclick="renderCatalog('dac', null)">DAC / Amps</button>
+        </div>
+        <div id="catalog" class="catalog"></div>
+      </section>
+
+      <section>
+        <h2>
+          <span>2. Support Ticket Search (Declarative HTML Form)</span>
+          <span style="font-size:11.5px;color:#92a0b8;font-weight:400;"><code>&lt;form toolname="search_support_tickets" toolautosubmit&gt;</code></span>
+        </h2>
+        <p class="sub">Zero-registration declarative form discovered via DOM observer. Uses <code>event.agentInvoked</code> and <code>event.respondWith()</code>.</p>
+        <form
+          id="support-form"
+          toolname="search_support_tickets"
+          tooldescription="Search customer support tickets by keyword, priority, and open-only filter."
+          toolautosubmit
+        >
+          <label for="ticket-query">
+            Search Keyword
+            <input
+              id="ticket-query"
+              name="query"
+              type="text"
+              placeholder="e.g. warranty, bluetooth, cable"
+              toolparamdescription="Keyword to match in support ticket subject or body"
+              required
+            />
+          </label>
+          <label for="ticket-priority">
+            Priority
+            <select id="ticket-priority" name="priority" toolparamdescription="Ticket urgency level">
+              <option value="all">all</option>
+              <option value="high">high</option>
+              <option value="normal">normal</option>
+              <option value="low">low</option>
+            </select>
+          </label>
+          <label style="flex-direction:row;align-items:center;gap:8px;">
+            <input id="ticket-open" name="openOnly" type="checkbox" checked toolparamdescription="Only include currently open tickets" />
+            <span>Open tickets only</span>
+          </label>
+          <div class="toolbar" style="margin-bottom:0;">
+            <button type="submit" class="primary">Search Tickets</button>
+          </div>
+        </form>
+        <div id="ticket-results" class="log-box" style="margin-top:12px;">No search executed yet.</div>
+      </section>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:20px;">
+      <section>
+        <h2>
+          <span>3. Cart &amp; HITL (<code>requestUserInteraction</code>)</span>
+          <span id="cart-total" style="color:#93c5fd;">$0</span>
+        </h2>
+        <p class="sub"><code>clear_cart</code> triggers <code>client.requestUserInteraction()</code> and opens an in-page confirmation modal.</p>
+        <div id="cart-list" class="cart-list">
+          <div class="empty">Cart is empty.</div>
+        </div>
+        <div class="toolbar">
+          <button id="btn-toggle-checkout" onclick="toggleCheckoutTool()">Enable Checkout Tool (AbortSignal)</button>
+          <button id="btn-toggle-legacy" onclick="toggleLegacyTool()">Register Legacy navigator Tool</button>
+          <button class="danger" onclick="clearCartInteractive()">Clear Cart</button>
+        </div>
+      </section>
+
+      <section>
+        <h2><span>4. Page Event Log</span></h2>
+        <p class="sub">Live view of WebMCP handlers invoked inside this page.</p>
+        <div id="page-log" class="log-box">Playground ready.</div>
+      </section>
+    </div>
+  </main>
+
+  <div id="hitl-modal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal">
+      <h3>Human Confirmation Required</h3>
+      <p id="hitl-message">An agent requested to clear your shopping cart. Allow this action?</p>
+      <div class="actions">
+        <button id="hitl-deny">Deny</button>
+        <button id="hitl-approve" class="danger">Confirm Clear Cart</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const PRODUCTS = [
+      { sku: "NA-HD800", name: "Fjord Reference Open-Back", category: "headphones", price: 699, inStock: true },
+      { sku: "NA-BT400", name: "Oslo Wireless ANC", category: "headphones", price: 329, inStock: true },
+      { sku: "NA-SP20", name: "Bergen Studio Monitor Pair", category: "speakers", price: 890, inStock: true },
+      { sku: "NA-SP05", name: "Aarhus Compact Bookshelf", category: "speakers", price: 420, inStock: false },
+      { sku: "NA-DAC1", name: "Kattegat Balanced DAC", category: "dac", price: 549, inStock: true }
+    ];
+
+    const TICKETS = [
+      { id: "TK-101", subject: "Bluetooth multipoint drops on Oslo ANC", priority: "high", open: true },
+      { id: "TK-102", subject: "Replacement braided cable for Fjord Reference", priority: "normal", open: true },
+      { id: "TK-103", subject: "Warranty registration for Bergen Monitors", priority: "low", open: false },
+      { id: "TK-104", subject: "USB-C firmware update for Kattegat DAC", priority: "high", open: true }
+    ];
+
+    const cart = [];
+    let promoCode = null;
+    let checkoutController = null;
+    let legacyRegistered = false;
+
+    function logLine(msg) {
+      const box = document.getElementById("page-log");
+      const ts = new Date().toLocaleTimeString();
+      box.textContent = `[${ts}] ${msg}\n` + box.textContent;
+    }
+
+    function renderCatalog(category = "all", maxPrice = null) {
+      const el = document.getElementById("catalog");
+      const filtered = PRODUCTS.filter((p) => {
+        if (category && category !== "all" && p.category !== category) return false;
+        if (typeof maxPrice === "number" && maxPrice > 0 && p.price > maxPrice) return false;
+        return true;
+      });
+      el.innerHTML = filtered.map((p) => `
+        <div class="card">
+          <div>
+            <div class="meta">${p.category} &middot; ${p.sku}</div>
+            <div class="title">${p.name}</div>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span class="price">$${p.price}</span>
+            <button onclick="addToCart('${p.sku}', 1)">Add</button>
+          </div>
+        </div>
+      `).join("");
+      return filtered;
+    }
+
+    function renderCart() {
+      const list = document.getElementById("cart-list");
+      const totalEl = document.getElementById("cart-total");
+      if (cart.length === 0) {
+        list.innerHTML = `<div class="empty">Cart is empty.</div>`;
+        totalEl.textContent = "$0";
+        return;
+      }
+      let total = 0;
+      list.innerHTML = cart.map((item) => {
+        total += item.price * item.qty;
+        return `<div class="cart-item"><span>${item.name} &times; ${item.qty}</span><strong>$${item.price * item.qty}</strong></div>`;
+      }).join("");
+      if (promoCode) {
+        const discount = Math.round(total * 0.15);
+        total -= discount;
+        list.innerHTML += `<div class="cart-item" style="border-color:#22c55e;"><span>Promo (${promoCode})</span><strong style="color:#86efac;">-$${discount}</strong></div>`;
+      }
+      totalEl.textContent = `$${total}`;
+    }
+
+    function addToCart(sku, qty = 1) {
+      const product = PRODUCTS.find((p) => p.sku === sku);
+      if (!product) throw new Error(`Unknown SKU '${sku}'. Valid SKUs: ${PRODUCTS.map(p => p.sku).join(", ")}`);
+      const existing = cart.find((c) => c.sku === sku);
+      if (existing) existing.qty += qty;
+      else cart.push({ sku: product.sku, name: product.name, price: product.price, qty });
+      renderCart();
+      logLine(`Added ${qty}x ${product.sku} to cart.`);
+      return { sku: product.sku, name: product.name, cartCount: cart.reduce((a, b) => a + b.qty, 0) };
+    }
+
+    function openHitlModal(message) {
+      return new Promise((resolve) => {
+        const backdrop = document.getElementById("hitl-modal");
+        const msgEl = document.getElementById("hitl-message");
+        const approveBtn = document.getElementById("hitl-approve");
+        const denyBtn = document.getElementById("hitl-deny");
+        msgEl.textContent = message;
+        backdrop.classList.add("open");
+
+        const cleanup = (approved) => {
+          backdrop.classList.remove("open");
+          approveBtn.removeEventListener("click", onApprove);
+          denyBtn.removeEventListener("click", onDeny);
+          resolve(approved);
+        };
+        const onApprove = () => cleanup(true);
+        const onDeny = () => cleanup(false);
+        approveBtn.addEventListener("click", onApprove);
+        denyBtn.addEventListener("click", onDeny);
+      });
+    }
+
+    async function clearCartInteractive() {
+      const ok = await openHitlModal("Clear all items from the shopping cart?");
+      if (ok) {
+        cart.length = 0;
+        promoCode = null;
+        renderCart();
+        logLine("Cart cleared by user.");
+      }
+    }
+
+    function toggleCheckoutTool() {
+      const btn = document.getElementById("btn-toggle-checkout");
+      if (checkoutController) {
+        checkoutController.abort();
+        checkoutController = null;
+        btn.textContent = "Enable Checkout Tool (AbortSignal)";
+        logLine("Aborted checkout tool 'apply_promo_code'.");
+        return;
+      }
+      if (!document.modelContext) return;
+      checkoutController = new AbortController();
+      document.modelContext.registerTool({
+        name: "apply_promo_code",
+        description: "Apply a 15% promotional discount code to the current shopping cart.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            code: { type: "string", description: "Promo code, e.g. NORDIC15", default: "NORDIC15" }
+          },
+          required: ["code"]
+        },
+        execute: async ({ code }) => {
+          promoCode = String(code || "").toUpperCase();
+          renderCart();
+          logLine(`Applied promo code '${promoCode}'.`);
+          return { content: [{ type: "text", text: `Applied 15% promo code '${promoCode}'.` }] };
+        }
+      }, { signal: checkoutController.signal });
+      btn.textContent = "Abort Checkout Tool (Active)";
+      logLine("Registered dynamic tool 'apply_promo_code' with AbortSignal.");
+    }
+
+    function toggleLegacyTool() {
+      const btn = document.getElementById("btn-toggle-legacy");
+      if (!navigator.modelContext) {
+        logLine("navigator.modelContext is disabled (Legacy Compat is OFF).");
+        return;
+      }
+      if (legacyRegistered) {
+        navigator.modelContext.unregisterTool("legacy_store_ping");
+        legacyRegistered = false;
+        btn.textContent = "Register Legacy navigator Tool";
+        logLine("Unregistered legacy tool 'legacy_store_ping'.");
+        return;
+      }
+      navigator.modelContext.registerTool({
+        name: "legacy_store_ping",
+        description: "Legacy navigator.modelContext health check tool.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true },
+        execute: async () => {
+          logLine("Executed legacy_store_ping.");
+          return { ok: true, api: "navigator.modelContext", timestamp: new Date().toISOString() };
+        }
+      });
+      legacyRegistered = true;
+      btn.textContent = "Unregister Legacy Tool";
+      logLine("Registered legacy tool via navigator.modelContext.");
+    }
+
+    // Declarative Form submit handler using agentInvoked + respondWith
+    document.getElementById("support-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const query = (form.elements.query.value || "").trim().toLowerCase();
+      const priority = form.elements.priority.value || "all";
+      const openOnly = !!form.elements.openOnly.checked;
+
+      const matches = TICKETS.filter((t) => {
+        if (query && !t.subject.toLowerCase().includes(query)) return false;
+        if (priority !== "all" && t.priority !== priority) return false;
+        if (openOnly && !t.open) return false;
+        return true;
+      });
+
+      const payload = {
+        agentInvoked: !!event.agentInvoked,
+        query,
+        priority,
+        openOnly,
+        count: matches.length,
+        tickets: matches
+      };
+
+      document.getElementById("ticket-results").textContent = JSON.stringify(payload, null, 2);
+      logLine(`Declarative search_support_tickets (agentInvoked=${!!event.agentInvoked}) -> ${matches.length} match(es).`);
+
+      if (typeof event.respondWith === "function") {
+        event.respondWith(Promise.resolve({
+          content: [{ type: "text", text: JSON.stringify(payload, null, 2) }]
+        }));
+      }
+    });
+
+    // Register core imperative WebMCP tools
+    function bootstrapWebMcp() {
+      const docPill = document.getElementById("status-doc");
+      const navPill = document.getElementById("status-nav");
+
+      if (document.modelContext) {
+        docPill.textContent = "document.modelContext: active";
+        docPill.classList.add("ok");
+      } else {
+        docPill.textContent = "document.modelContext: missing";
+        docPill.classList.add("warn");
+      }
+
+      if (navigator.modelContext) {
+        navPill.textContent = "navigator.modelContext: compat ON";
+        navPill.classList.add("ok");
+      } else {
+        navPill.textContent = "navigator.modelContext: OFF";
+      }
+
+      if (!document.modelContext) return;
+
+      document.modelContext.registerTool({
+        name: "filter_products",
+        description: "Filter the Nordic Audio product catalog by category and optional maximum price in USD.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            category: { type: "string", enum: ["all", "headphones", "speakers", "dac"], default: "all" },
+            maxPrice: { type: "number", description: "Maximum price in USD", default: 700 }
+          }
+        },
+        outputSchema: {
+          type: "object",
+          properties: {
+            count: { type: "integer" },
+            products: { type: "array" }
+          }
+        },
+        annotations: { readOnlyHint: true },
+        execute: async ({ category = "all", maxPrice = null }) => {
+          const products = renderCatalog(category, maxPrice);
+          logLine(`filter_products(category=${category}, maxPrice=${maxPrice}) -> ${products.length} item(s).`);
+          return { count: products.length, products };
+        }
+      });
+
+      document.modelContext.registerTool({
+        name: "add_to_cart",
+        description: "Add a product to the shopping cart by SKU and quantity.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            sku: { type: "string", enum: PRODUCTS.map(p => p.sku), default: "NA-BT400" },
+            qty: { type: "integer", default: 1 }
+          },
+          required: ["sku"]
+        },
+        annotations: { readOnlyHint: false },
+        execute: async ({ sku, qty = 1 }) => {
+          return addToCart(sku, Number(qty) || 1);
+        }
+      });
+
+      document.modelContext.registerTool({
+        name: "get_cart",
+        description: "Read the current shopping cart items, promo code, and total price.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true },
+        execute: async () => {
+          const subtotal = cart.reduce((sum, i) => sum + i.price * i.qty, 0);
+          const discount = promoCode ? Math.round(subtotal * 0.15) : 0;
+          logLine("get_cart invoked.");
+          return { items: cart, promoCode, subtotal, discount, total: subtotal - discount };
+        }
+      });
+
+      document.modelContext.registerTool({
+        name: "clear_cart",
+        description: "Remove all items from the shopping cart after explicit human confirmation in the page.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+        execute: async (_args, client) => {
+          logLine("clear_cart awaiting requestUserInteraction...");
+          const approved = await client.requestUserInteraction(
+            () => openHitlModal("An AI agent wants to clear your shopping cart. Do you approve?"),
+            "Confirm clearing shopping cart"
+          );
+          if (!approved) {
+            logLine("clear_cart denied by user.");
+            return { cleared: false, reason: "User denied confirmation in page modal." };
+          }
+          cart.length = 0;
+          promoCode = null;
+          renderCart();
+          logLine("clear_cart approved and executed.");
+          return { cleared: true };
+        }
+      });
+    }
+
+    renderCatalog("all", null);
+    renderCart();
+    bootstrapWebMcp();
+  </script>
+</body>
+</html>

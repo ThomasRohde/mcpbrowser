@@ -1,0 +1,92 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod browser;
+mod playground_server;
+mod report;
+mod settings;
+mod webview_element;
+
+use std::sync::Arc;
+
+use gpui_kit::component::{Theme, ThemeMode, TitleBar};
+use gpui_kit::*;
+
+use crate::browser::BrowserApp;
+use crate::settings::AppSettings;
+
+fn main() {
+    // Subprocess mode: tiny stdio-to-TCP MCP bridge spawned by ACP agents (e.g., Antigravity).
+    let mut args = std::env::args().skip(1);
+    if let Some(flag) = args.next() {
+        if flag == "--mcp-stdio-bridge" {
+            if let Some(addr) = args.next() {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime for mcp-stdio-bridge");
+                if let Err(err) = rt.block_on(mcp_hub::run_stdio_bridge(&addr)) {
+                    eprintln!("mcp-stdio-bridge error: {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+        }
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let initial_settings = AppSettings::load_from(&AppSettings::default_path());
+
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("mcpbrowser-tokio")
+            .build()
+            .expect("failed to build Tokio runtime"),
+    );
+
+    let playground_url = playground_server::start_playground_server()
+        .expect("failed to start local WebMCP playground server");
+    tracing::info!("WebMCP Playground running at {playground_url}");
+
+    let (mcp_hub, mcp_cmd_rx) = runtime
+        .block_on(mcp_hub::start_mcp_hub())
+        .expect("failed to start local MCP hub");
+
+    let mut mcp_cmd_rx = Some(mcp_cmd_rx);
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            browser::bind_browser_keys(cx);
+            let mode = if initial_settings.dark_mode {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            Theme::change(mode, None, cx);
+
+            let bounds = Bounds::centered(None, size(px(1480.0), px(920.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(900.0), px(600.0))),
+                ..TitleBar::window_options()
+            };
+
+            let initial_url = playground_url.clone();
+            let rt = runtime.clone();
+            let hub = mcp_hub.clone();
+            let cmd_rx = mcp_cmd_rx.take();
+
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| BrowserApp::new(initial_url, rt, hub, cmd_rx, window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
+}
