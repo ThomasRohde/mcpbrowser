@@ -4,6 +4,17 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-16
+
+### Added
+- **GitHub Releases Auto-Updater:**
+  - Periodically checks `https://api.github.com/repos/ThomasRohde/mcpbrowser/releases` on startup and on a user-configurable interval (**1h · 6h · 24h · 7d**) with optional pre-release support, **Skip Version**, and optional background auto-download.
+  - Verifies downloaded installers strictly from `https://github.com/ThomasRohde/mcpbrowser/releases/download/...` against the release's `SHA256SUMS.txt` before allowing installation, and launches Inno Setup with `/SILENT /SP- /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS` on **Install & Restart**.
+  - Added a TitleBar update pill, an inline Update Bar above the WebView2 viewport, a **Settings → Software Updates (GitHub Releases)** panel, and a **Check for Updates** `Ctrl+K` Command Palette action.
+
+### Fixed
+- **Long tool-call approval cards no longer push Approve/Deny buttons off-screen:** Pinned action buttons right below the approval card header, capped payload previews (JSON args, JS tool code, and skill proposals) to a bounded scrollable `190px` viewport (with 16 KB display truncation for huge payloads), and made the approvals stack scrollable.
+
 ## [1.2.0] - 2026-12-16
 
 ### Added
