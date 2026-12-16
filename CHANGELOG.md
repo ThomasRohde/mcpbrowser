@@ -4,6 +4,18 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-16
+
+### Added
+- **Two-Layer Self-Improving Skill Architecture (Global + Per-Site):**
+  - **Global Authoring Skill** (`Profiles/<profile>/skills/custom-webmcp-authoring.md`) for reusable cross-site patterns (selectors, React/Vue setters, Canvas/WebGL extraction, `window` keyboard events, conditional modals, and batch tool design).
+  - **Per-Site Skills** (`Profiles/<profile>/skills/sites/<origin-slug>.md`) for origin-specific state schemas, DOM quirks, workflows, and strategy — isolated from InPrivate tabs.
+  - New `browser_get_site_skill` MCP tool and `hasSiteSkill` flag on `browser_get_page_info` so agents automatically discover and load site playbooks during everyday browsing; `browser_get_authoring_skill` now returns both the Global Skill and active Per-Site Skill together.
+  - Scoped `browser_propose_skill_update` (`scope: "site" | "global"`) with distinct **`SITE SKILL (<origin>)`** and **`GLOBAL SKILL`** approval cards.
+  - Live **Site Skill** preview card in the **Tools Inspector** plus an inline **Per-Site Skill Editor** and **Per-Site Skills** manager in **Settings**.
+- **Batch & Compound Tool Guidance:**
+  - Updated the default authoring skill and **Generate Custom Tools with AI** prompts to proactively build safe, bounded batch tools (e.g., `play_moves({ directions, stopOnNoChange })`, `fill_form`, `bulk_action`) wherever sequential actions make sense.
+
 ## [1.1.0] - 2026-12-16
 
 ### Added
