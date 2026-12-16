@@ -192,6 +192,7 @@ mod win {
     struct LiveTab {
         controller: ICoreWebView2Controller,
         webview: ICoreWebView2,
+        in_private: bool,
     }
 
     struct HostInner {
@@ -584,16 +585,21 @@ mod win {
             }
         }
 
-        /// Inject cookies into the active WebView2 profile via `ICoreWebView2CookieManager`.
-        /// If no WebView2 tab has initialized yet, queues them to be injected immediately before
-        /// the first tab navigates. Returns the number of cookies applied or queued.
+        /// Inject cookies into the active regular WebView2 profile via `ICoreWebView2CookieManager`.
+        /// Explicitly avoids InPrivate controllers; if no regular WebView2 tab has initialized yet,
+        /// queues the cookies to be injected immediately before the first regular tab navigates.
         pub fn inject_cookies(&self, cookies: Vec<CookieSpec>) -> usize {
             if cookies.is_empty() {
                 return 0;
             }
             let webview_opt = {
                 let mut guard = self.inner.borrow_mut();
-                if let Some(wv) = guard.tabs.values().next().map(|t| t.webview.clone()) {
+                if let Some(wv) = guard
+                    .tabs
+                    .values()
+                    .find(|t| !t.in_private)
+                    .map(|t| t.webview.clone())
+                {
                     Some(wv)
                 } else {
                     let count = cookies.len();
@@ -702,12 +708,17 @@ mod win {
                     let bounds = guard.last_bounds;
                     let config = guard.config.clone();
                     let tx = guard.event_tx.clone();
-                    let pending_cookies = std::mem::take(&mut guard.pending_cookies);
+                    let pending_cookies = if in_private {
+                        Vec::new()
+                    } else {
+                        std::mem::take(&mut guard.pending_cookies)
+                    };
                     guard.tabs.insert(
                         tab_id,
                         LiveTab {
                             controller: controller.clone(),
                             webview: webview.clone(),
+                            in_private,
                         },
                     );
                     (is_active, bounds, config, tx, pending_cookies)

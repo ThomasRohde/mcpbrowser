@@ -125,6 +125,7 @@ pub enum McpCommand {
     },
     RunCdp {
         tab_id: TabId,
+        tool_name: String,
         method: String,
         params_json: String,
         response_tx: oneshot::Sender<Result<String, String>>,
@@ -835,12 +836,12 @@ async fn execute_tool_shared(
   return out;
 }})()"#
             );
-            return run_cdp_eval_string(shared, tab_id, expr).await;
+            return run_cdp_eval_string(shared, tab_id, "browser_read_page", expr).await;
         }
         "browser_get_selection" => {
             let tab_id = resolve_target_tab_id(shared, &args);
             let expr = "(window.getSelection ? window.getSelection().toString() : '')".to_string();
-            return run_cdp_eval_string(shared, tab_id, expr).await;
+            return run_cdp_eval_string(shared, tab_id, "browser_get_selection", expr).await;
         }
         "browser_extract_links" => {
             let tab_id = resolve_target_tab_id(shared, &args);
@@ -871,12 +872,19 @@ async fn execute_tool_shared(
   return JSON.stringify(links, null, 2);
 }})()"#
             );
-            return run_cdp_eval_string(shared, tab_id, expr).await;
+            return run_cdp_eval_string(shared, tab_id, "browser_extract_links", expr).await;
         }
         "browser_capture_screenshot" => {
             let tab_id = resolve_target_tab_id(shared, &args);
             let params = serde_json::json!({ "format": "png" }).to_string();
-            let raw = run_cdp_method(shared, tab_id, "Page.captureScreenshot", params).await?;
+            let raw = run_cdp_method(
+                shared,
+                tab_id,
+                "browser_capture_screenshot",
+                "Page.captureScreenshot",
+                params,
+            )
+            .await?;
             let val: Value = serde_json::from_str(&raw).map_err(|e| format!("Invalid CDP screenshot JSON: {e}"))?;
             let Some(b64) = val.get("data").and_then(|v| v.as_str()) else {
                 return Err("CDP Page.captureScreenshot returned no image data".to_string());
@@ -1154,6 +1162,7 @@ fn resolve_target_tab_id(shared: &Arc<SharedHubState>, args: &Value) -> TabId {
 async fn run_cdp_method(
     shared: &Arc<SharedHubState>,
     tab_id: TabId,
+    tool_name: &str,
     method: &str,
     params_json: String,
 ) -> Result<String, String> {
@@ -1162,12 +1171,13 @@ async fn run_cdp_method(
         .cmd_tx
         .send(McpCommand::RunCdp {
             tab_id,
+            tool_name: tool_name.to_string(),
             method: method.to_string(),
             params_json,
             response_tx,
         })
         .map_err(|_| "Browser UI is no longer running".to_string())?;
-    match tokio::time::timeout(Duration::from_secs(15), response_rx).await {
+    match tokio::time::timeout(Duration::from_secs(120), response_rx).await {
         Ok(Ok(Ok(raw))) => Ok(raw),
         Ok(Ok(Err(err))) => Err(err),
         _ => Err(format!("CDP {method} timed out")),
@@ -1177,6 +1187,7 @@ async fn run_cdp_method(
 async fn run_cdp_eval_string(
     shared: &Arc<SharedHubState>,
     tab_id: TabId,
+    tool_name: &str,
     expression: String,
 ) -> Result<String, String> {
     let params = serde_json::json!({
@@ -1184,7 +1195,7 @@ async fn run_cdp_eval_string(
         "returnByValue": true
     })
     .to_string();
-    let raw = run_cdp_method(shared, tab_id, "Runtime.evaluate", params).await?;
+    let raw = run_cdp_method(shared, tab_id, tool_name, "Runtime.evaluate", params).await?;
     let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     if let Some(exc) = val.get("exceptionDetails") {
         return Err(format!("Page script error: {exc}"));

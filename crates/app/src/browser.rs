@@ -230,13 +230,24 @@ struct DownloadItem {
     state: DownloadState,
 }
 
+enum PendingApprovalAction {
+    WebMcp {
+        response_tx: oneshot::Sender<Result<ToolInvocationResult, String>>,
+    },
+    Cdp {
+        method: String,
+        params_json: String,
+        response_tx: oneshot::Sender<Result<String, String>>,
+    },
+}
+
 struct PendingApproval {
     call_id: String,
     tab_id: TabId,
     tool_name: String,
     origin: String,
     arguments: serde_json::Value,
-    response_tx: oneshot::Sender<Result<ToolInvocationResult, String>>,
+    action: PendingApprovalAction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,6 +360,34 @@ enum PaletteAction {
     ExportJson,
     FocusUrl,
     FocusAgent,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedChats {
+    #[serde(default)]
+    active_entries: Vec<ChatEntry>,
+    #[serde(default)]
+    history: Vec<SavedChatSession>,
+}
+
+impl PersistedChats {
+    fn load(path: &std::path::Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
+            return parsed;
+        }
+        // Backwards compatibility with earlier bare Vec<SavedChatSession> files
+        if let Ok(history) = serde_json::from_str::<Vec<SavedChatSession>>(&raw) {
+            return Self {
+                active_entries: Vec::new(),
+                history,
+            };
+        }
+        Self::default()
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -502,13 +541,24 @@ impl BrowserApp {
         let session_path = storage::session_path_for_profile(&profile_name);
         let chats_path = storage::chats_path_for_profile(&profile_name);
         let history = HistoryStore::load(&history_path);
-        let persisted_chats: Vec<SavedChatSession> = std::fs::read_to_string(&chats_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let persisted_store = PersistedChats::load(&chats_path);
+        let persisted_active_chat = persisted_store.active_entries;
+        let persisted_chats = persisted_store.history;
         let next_session_id = persisted_chats
             .iter()
             .map(|s| s.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let next_chat_id = persisted_active_chat
+            .iter()
+            .chain(persisted_chats.iter().flat_map(|s| s.entries.iter()))
+            .filter_map(|e| match e {
+                ChatEntry::User { id, .. }
+                | ChatEntry::Assistant { id, .. }
+                | ChatEntry::ToolCall { id, .. } => Some(*id),
+                ChatEntry::Notice { .. } => None,
+            })
             .max()
             .unwrap_or(0)
             + 1;
@@ -544,7 +594,8 @@ impl BrowserApp {
                 .submit_on_enter(true)
                 .placeholder("Ask anything about this page...")
         });
-        let chat_scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let initial_chat_count = persisted_active_chat.len();
+        let chat_scroller = cx.new(|cx| MessageScrollerState::new(initial_chat_count, cx));
         let command_state = cx.new(|cx| CommandState::new(window, cx));
         let root_focus = cx.focus_handle();
         let app_logo = Arc::new(gpui_kit::Image::from_bytes(
@@ -790,11 +841,11 @@ impl BrowserApp {
             agent_busy: false,
             queued_prompt: None,
             last_user_prompt: None,
-            chat_entries: Vec::new(),
+            chat_entries: persisted_active_chat,
             chat_history: persisted_chats,
             next_session_id,
             expanded_tool_calls: HashSet::new(),
-            next_chat_id: 1,
+            next_chat_id,
             runner_mode: RunnerMode::Form,
             form_fields: Vec::new(),
             form_text_inputs: HashMap::new(),
@@ -841,13 +892,18 @@ impl BrowserApp {
         self.chat_scroller.update(cx, |scroller, cx| {
             scroller.append(1, cx);
         });
+        self.save_chat_history();
     }
 
     fn save_chat_history(&self) {
         if let Some(parent) = self.chats_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(json) = serde_json::to_string_pretty(&self.chat_history) {
+        let store = PersistedChats {
+            active_entries: self.chat_entries.clone(),
+            history: self.chat_history.clone(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&store) {
             let _ = std::fs::write(&self.chats_path, json);
         }
     }
@@ -913,6 +969,7 @@ impl BrowserApp {
         self.chat_scroller.update(cx, |scroller, cx| {
             scroller.reset(len, cx);
         });
+        self.save_chat_history();
         self.set_status_toast(format!("Restored chat · {}", restored.title), false, cx);
     }
 
@@ -1562,8 +1619,17 @@ impl BrowserApp {
     }
 
     fn duplicate_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(url) = self.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()) {
-            self.open_new_tab(url, window, cx);
+        if let Some((url, is_inprivate)) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| (t.url.clone(), t.is_inprivate))
+        {
+            if is_inprivate {
+                self.open_inprivate_tab(url, window, cx);
+            } else {
+                self.open_new_tab(url, window, cx);
+            }
         }
     }
 
@@ -1751,8 +1817,11 @@ impl BrowserApp {
         let tab_id = self.active_tab_id;
         let is_nt = url == NEW_TAB_URL;
         let mut needs_create = false;
+        let mut needs_dispose = false;
+        let mut is_inprivate = false;
 
         if let Some(tab) = self.tab_mut(tab_id) {
+            is_inprivate = tab.is_inprivate;
             tab.url = url.clone();
             tab.loading = !is_nt;
             tab.tools.clear();
@@ -1761,6 +1830,16 @@ impl BrowserApp {
             if is_nt {
                 tab.title = "New Tab".to_string();
                 tab.origin.clear();
+                tab.favicon = None;
+                tab.can_go_back = false;
+                tab.can_go_forward = false;
+                tab.is_playing_audio = false;
+                tab.is_muted = false;
+                tab.zoom_factor = 1.0;
+                if tab.webview_created {
+                    tab.webview_created = false;
+                    needs_dispose = true;
+                }
             } else if !tab.webview_created {
                 tab.webview_created = true;
                 needs_create = true;
@@ -1775,10 +1854,14 @@ impl BrowserApp {
             );
         });
 
-        if !is_nt {
+        if needs_dispose {
+            if let Some(host) = &self.webview_host {
+                host.close_tab(tab_id);
+            }
+        } else if !is_nt {
             if let Some(host) = &self.webview_host {
                 if needs_create {
-                    host.create_tab(tab_id, url.clone());
+                    host.create_tab_with_options(tab_id, url.clone(), is_inprivate);
                     host.set_active_tab(tab_id);
                 } else {
                     host.navigate(tab_id, &url);
@@ -1879,8 +1962,37 @@ impl BrowserApp {
 
     fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.len() <= 1 {
-            // Closing the last tab resets it to a fresh New Tab page rather than leaving empty chrome.
-            self.navigate_active_to(NEW_TAB_URL, window, cx);
+            // Closing the last tab disposes its live WebView2 controller (stopping scripts/audio)
+            // and resets the slot to a clean regular New Tab page.
+            if let Some(tab) = self.tabs.first_mut() {
+                let old_id = tab.id;
+                if !tab.is_new_tab() && !tab.is_inprivate {
+                    self.closed_tabs.push(ClosedTab {
+                        url: tab.url.clone(),
+                        title: tab.title.clone(),
+                        pinned: tab.pinned,
+                    });
+                    if self.closed_tabs.len() > 25 {
+                        self.closed_tabs.remove(0);
+                    }
+                }
+                if tab.webview_created {
+                    if let Some(host) = &self.webview_host {
+                        host.close_tab(old_id);
+                    }
+                }
+                let fresh_id = TabId(self.next_tab_id);
+                self.next_tab_id += 1;
+                *tab = TabState::new(fresh_id, NEW_TAB_URL.to_string());
+                self.active_tab_id = fresh_id;
+            }
+            self.url_input.update(cx, |s, cx| {
+                s.set_value(String::new(), window, cx);
+            });
+            self.sync_viewport_visibility();
+            self.save_session();
+            self.sync_mcp_hub();
+            cx.notify();
             return;
         }
         let idx = self.tabs.iter().position(|t| t.id == tab_id);
@@ -2412,16 +2524,66 @@ impl BrowserApp {
             }
             McpCommand::RunCdp {
                 tab_id,
+                tool_name,
                 method,
                 params_json,
                 response_tx,
             } => {
-                if let Some(host) = &self.webview_host {
-                    let req_id = Uuid::new_v4().to_string();
-                    self.pending_cdp_calls.insert(req_id.clone(), response_tx);
-                    host.call_devtools_protocol_method(tab_id, req_id, &method, &params_json);
+                let origin = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| {
+                        if !t.origin.is_empty() {
+                            t.origin.clone()
+                        } else {
+                            origin_from_url(&t.url)
+                        }
+                    })
+                    .unwrap_or_default();
+
+                if !origin.is_empty() && self.settings.denied_origins.contains(&origin) {
+                    self.push_trace(
+                        tab_id,
+                        TraceKind::UserInteraction,
+                        format!("Blocked '{tool_name}' — origin {origin} is blocked"),
+                        None,
+                    );
+                    let _ = response_tx.send(Err(format!(
+                        "Execution of '{tool_name}' blocked because origin {origin} is denied."
+                    )));
+                    cx.notify();
+                    return;
+                }
+
+                let auto_allowed = self.settings.auto_approve_readonly
+                    || (!origin.is_empty() && self.settings.approved_origins.contains(&origin));
+
+                if auto_allowed {
+                    self.dispatch_cdp_call(tab_id, &method, &params_json, response_tx);
                 } else {
-                    let _ = response_tx.send(Err("WebView2 host is not initialized".to_string()));
+                    let call_id = Uuid::new_v4().to_string();
+                    self.push_trace(
+                        tab_id,
+                        TraceKind::UserInteraction,
+                        format!("Approval required before executing '{tool_name}' on {origin}"),
+                        None,
+                    );
+                    self.pending_approvals.push(PendingApproval {
+                        call_id,
+                        tab_id,
+                        tool_name,
+                        origin,
+                        arguments: serde_json::json!({ "cdpMethod": method }),
+                        action: PendingApprovalAction::Cdp {
+                            method,
+                            params_json,
+                            response_tx,
+                        },
+                    });
+                    self.inspector_open = true;
+                    self.inspector_tab = InspectorTab::Agent;
+                    cx.notify();
                 }
             }
             McpCommand::InvokePageTool {
@@ -2472,13 +2634,29 @@ impl BrowserApp {
                         tool_name,
                         origin,
                         arguments,
-                        response_tx,
+                        action: PendingApprovalAction::WebMcp { response_tx },
                     });
                     self.inspector_open = true;
                     self.inspector_tab = InspectorTab::Agent;
                 }
                 cx.notify();
             }
+        }
+    }
+
+    fn dispatch_cdp_call(
+        &mut self,
+        tab_id: TabId,
+        method: &str,
+        params_json: &str,
+        response_tx: oneshot::Sender<Result<String, String>>,
+    ) {
+        if let Some(host) = &self.webview_host {
+            let req_id = Uuid::new_v4().to_string();
+            self.pending_cdp_calls.insert(req_id.clone(), response_tx);
+            host.call_devtools_protocol_method(tab_id, req_id, method, params_json);
+        } else {
+            let _ = response_tx.send(Err("WebView2 host is not initialized".to_string()));
         }
     }
 
@@ -2570,24 +2748,40 @@ impl BrowserApp {
                 self.settings.approved_origins.insert(req.origin.clone());
                 self.save_settings();
             }
-            self.dispatch_mcp_tool_call(
-                req.call_id,
-                req.tab_id,
-                req.tool_name,
-                req.arguments,
-                req.response_tx,
-                cx,
-            );
+            match req.action {
+                PendingApprovalAction::WebMcp { response_tx } => {
+                    self.dispatch_mcp_tool_call(
+                        req.call_id,
+                        req.tab_id,
+                        req.tool_name,
+                        req.arguments,
+                        response_tx,
+                        cx,
+                    );
+                }
+                PendingApprovalAction::Cdp {
+                    method,
+                    params_json,
+                    response_tx,
+                } => {
+                    self.dispatch_cdp_call(req.tab_id, &method, &params_json, response_tx);
+                }
+            }
         } else {
             if remember_origin && !req.origin.is_empty() {
                 self.settings.approved_origins.remove(&req.origin);
                 self.settings.denied_origins.insert(req.origin.clone());
                 self.save_settings();
             }
-            let _ = req.response_tx.send(Err(format!(
-                "User denied execution of WebMCP tool '{}'",
-                req.tool_name
-            )));
+            let err_msg = format!("User denied execution of tool '{}'", req.tool_name);
+            match req.action {
+                PendingApprovalAction::WebMcp { response_tx } => {
+                    let _ = response_tx.send(Err(err_msg));
+                }
+                PendingApprovalAction::Cdp { response_tx, .. } => {
+                    let _ = response_tx.send(Err(err_msg));
+                }
+            }
         }
         cx.notify();
     }
@@ -2900,6 +3094,7 @@ impl BrowserApp {
                     .as_ref()
                     .map(|n| format!("Connected · {n}"))
                     .unwrap_or_else(|| "Connected".to_string());
+                self.save_chat_history();
             }
             AgentEvent::Error(err) => {
                 self.agent_busy = false;
@@ -3123,8 +3318,20 @@ impl BrowserApp {
                     tab.can_go_forward = can_go_forward;
                 }
             }
-            HostEvent::NewWindowRequested { url, .. } => {
-                self.open_new_tab(url, window, cx);
+            HostEvent::NewWindowRequested {
+                source_tab_id,
+                url,
+            } => {
+                let is_inprivate = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == source_tab_id)
+                    .is_some_and(|t| t.is_inprivate);
+                if is_inprivate {
+                    self.open_inprivate_tab(url, window, cx);
+                } else {
+                    self.open_new_tab(url, window, cx);
+                }
                 return;
             }
             HostEvent::CdpResult {
@@ -8502,6 +8709,21 @@ impl Render for BrowserApp {
     }
 }
 
+fn origin_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some(idx) = trimmed.find("://") {
+        let after_scheme = &trimmed[idx + 3..];
+        let host_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let host = &after_scheme[..host_end];
+        if !host.is_empty() {
+            return format!("{}://{}", &trimmed[..idx], host);
+        }
+    }
+    String::new()
+}
+
 fn truncate_str(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
@@ -8607,5 +8829,42 @@ mod tests {
         assert!(!fields[3].required);
         assert_eq!(fields[3].name, "maxPrice");
         assert_eq!(fields[3].kind, SchemaFieldKind::Number);
+    }
+
+    #[::core::prelude::v1::test]
+    fn origin_from_url_extracts_scheme_host_and_port() {
+        assert_eq!(
+            origin_from_url("https://www.youtube.com/watch?v=123"),
+            "https://www.youtube.com"
+        );
+        assert_eq!(
+            origin_from_url("http://127.0.0.1:47891/path#hash"),
+            "http://127.0.0.1:47891"
+        );
+        assert_eq!(origin_from_url("mcpbrowser://newtab"), "mcpbrowser://newtab");
+        assert_eq!(origin_from_url("about:blank"), "");
+    }
+
+    #[::core::prelude::v1::test]
+    fn persisted_chats_roundtrip_preserves_active_conversation() {
+        let store = PersistedChats {
+            active_entries: vec![
+                ChatEntry::User {
+                    id: 1,
+                    text: "Summarize this page".into(),
+                },
+                ChatEntry::Assistant {
+                    id: 2,
+                    text: "Here is the summary.".into(),
+                    prompt_text: Some("Summarize this page".into()),
+                    created_at: "12:34".into(),
+                },
+            ],
+            history: Vec::new(),
+        };
+        let json = serde_json::to_string(&store).unwrap();
+        let parsed: PersistedChats = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.active_entries.len(), 2);
+        assert!(parsed.history.is_empty());
     }
 }
