@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use chrono::Timelike as _;
+
 use agent_host::{
     AgentEvent, AgentKind, AgentSessionHandle, SessionSelector, SessionSelectorRole,
 };
@@ -38,10 +40,14 @@ use webmcp_protocol::{
     BridgeConfig, BridgeToHostMessage, HostToBridgeMessage, TabId, ToolDescriptor,
     ToolInvocationResult, ToolSource, TraceEvent, TraceKind,
 };
-use webview_host::{BrowserShortcut, HostEvent, WebViewHost};
+use webview_host::{
+    BrowserShortcut, DownloadState, HostEvent, PageContextAction, WebViewHost,
+};
 
+use crate::omnibox::{SearchEngine, resolve_omnibox_input};
 use crate::report::WebMcpReport;
 use crate::settings::{AppSettings, Bookmark};
+use crate::storage::{self, HistoryEntry, HistoryStore, NEW_TAB_URL, SavedSession, SavedTab};
 use crate::webview_element::WebViewViewport;
 
 gpui_kit::actions!(
@@ -50,6 +56,8 @@ gpui_kit::actions!(
         OpenCommandPalette,
         FocusUrlBar,
         NewTab,
+        NewInPrivateTab,
+        ReopenClosedTab,
         CloseTab,
         NextTab,
         PrevTab,
@@ -65,9 +73,15 @@ gpui_kit::actions!(
         GoBack,
         GoForward,
         ReloadPage,
+        FindInPage,
+        ToggleDownloads,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         FocusAgentChat,
         OpenToolsInspector,
         ToggleSideDock,
+        ToggleBookmarksBar,
         OpenDevTools,
         EscapePressed,
     ]
@@ -79,6 +93,8 @@ pub fn bind_browser_keys(cx: &mut App) {
         KeyBinding::new("ctrl-l", FocusUrlBar, None),
         KeyBinding::new("alt-d", FocusUrlBar, None),
         KeyBinding::new("ctrl-t", NewTab, None),
+        KeyBinding::new("ctrl-shift-n", NewInPrivateTab, None),
+        KeyBinding::new("ctrl-shift-t", ReopenClosedTab, None),
         KeyBinding::new("ctrl-w", CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
@@ -95,9 +111,15 @@ pub fn bind_browser_keys(cx: &mut App) {
         KeyBinding::new("alt-right", GoForward, None),
         KeyBinding::new("ctrl-r", ReloadPage, None),
         KeyBinding::new("f5", ReloadPage, None),
+        KeyBinding::new("ctrl-f", FindInPage, None),
+        KeyBinding::new("ctrl-j", ToggleDownloads, None),
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
         KeyBinding::new("ctrl-i", FocusAgentChat, None),
         KeyBinding::new("ctrl-shift-i", OpenToolsInspector, None),
         KeyBinding::new("ctrl-b", ToggleSideDock, None),
+        KeyBinding::new("ctrl-shift-b", ToggleBookmarksBar, None),
         KeyBinding::new("f12", OpenDevTools, None),
         KeyBinding::new("escape", EscapePressed, Some("Browser")),
     ]);
@@ -141,6 +163,13 @@ struct TabState {
     can_go_forward: bool,
     loading: bool,
     ready: bool,
+    webview_created: bool,
+    pinned: bool,
+    is_inprivate: bool,
+    zoom_factor: f64,
+    is_playing_audio: bool,
+    is_muted: bool,
+    favicon: Option<Arc<gpui_kit::Image>>,
     native_doc_api: bool,
     native_nav_api: bool,
     tools: Vec<ToolDescriptor>,
@@ -152,6 +181,7 @@ struct TabState {
 
 impl TabState {
     fn new(id: TabId, url: String) -> Self {
+        let is_nt = url == NEW_TAB_URL;
         Self {
             id,
             title: "New Tab".to_string(),
@@ -159,8 +189,15 @@ impl TabState {
             origin: String::new(),
             can_go_back: false,
             can_go_forward: false,
-            loading: true,
-            ready: false,
+            loading: !is_nt,
+            ready: is_nt,
+            webview_created: false,
+            pinned: false,
+            is_inprivate: false,
+            zoom_factor: 1.0,
+            is_playing_audio: false,
+            is_muted: false,
+            favicon: None,
             native_doc_api: false,
             native_nav_api: false,
             tools: Vec::new(),
@@ -170,6 +207,27 @@ impl TabState {
             last_result: None,
         }
     }
+
+    fn is_new_tab(&self) -> bool {
+        self.url == NEW_TAB_URL
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ClosedTab {
+    url: String,
+    title: String,
+    pinned: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DownloadItem {
+    id: String,
+    filename: String,
+    path: String,
+    received_bytes: i64,
+    total_bytes: i64,
+    state: DownloadState,
 }
 
 struct PendingApproval {
@@ -271,11 +329,19 @@ enum PaletteAction {
     SwitchTab(TabId),
     NavigateUrl(String),
     SelectAgent(AgentKind),
+    SetSearchEngine(SearchEngine),
     ToggleTheme,
     ToggleDock,
+    ToggleBookmarksBar,
     ToggleBookmark,
     NewTab,
+    NewInPrivateTab,
+    ReopenClosedTab,
+    ToggleDownloads,
+    FindInPage,
     NewChat,
+    RestoreChat(usize),
+    OpenSettings,
     RescanTools,
     RunCdpProbe,
     OpenDevTools,
@@ -285,7 +351,7 @@ enum PaletteAction {
     FocusAgent,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SavedChatSession {
     id: usize,
     title: String,
@@ -293,7 +359,7 @@ struct SavedChatSession {
     entries: Vec<ChatEntry>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum ChatEntry {
     User {
         id: usize,
@@ -330,8 +396,14 @@ pub struct BrowserApp {
     root_focus: FocusHandle,
     app_logo: Arc<gpui_kit::Image>,
 
+    profile_name: String,
     settings_path: PathBuf,
+    history_path: PathBuf,
+    session_path: PathBuf,
+    chats_path: PathBuf,
     settings: AppSettings,
+    history: HistoryStore,
+    closed_tabs: Vec<ClosedTab>,
     settings_saved_notice: Option<String>,
 
     webview_host: Option<WebViewHost>,
@@ -344,6 +416,11 @@ pub struct BrowserApp {
     next_tab_id: u64,
 
     url_input: Entity<InputState>,
+    start_search_input: Entity<InputState>,
+    find_input: Entity<InputState>,
+    find_bar_open: bool,
+    downloads: Vec<DownloadItem>,
+    downloads_open: bool,
     args_input: Entity<TextareaState>,
     prompt_input: Entity<TextareaState>,
     custom_cmd_input: Entity<InputState>,
@@ -353,6 +430,10 @@ pub struct BrowserApp {
     direct_url_input: Entity<InputState>,
     direct_model_input: Entity<InputState>,
     direct_key_input: Entity<InputState>,
+    cookie_paste_input: Entity<TextareaState>,
+    edge_profiles: Vec<edge_import::EdgeProfile>,
+    selected_edge_profile_idx: usize,
+    edge_import_status: Option<String>,
     chat_scroller: Entity<MessageScrollerState>,
     command_state: Entity<CommandState>,
     command_palette_open: bool,
@@ -367,7 +448,9 @@ pub struct BrowserApp {
 
     // MCP <-> WebView2 bridge routing & HITL
     pending_mcp_calls: HashMap<String, oneshot::Sender<Result<ToolInvocationResult, String>>>,
+    pending_cdp_calls: HashMap<String, oneshot::Sender<Result<String, String>>>,
     pending_approvals: Vec<PendingApproval>,
+    attached_tab_ids: Vec<TabId>,
     copied_notice: Option<String>,
     copied_message_id: Option<usize>,
 
@@ -402,13 +485,52 @@ impl BrowserApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let settings_path = AppSettings::default_path();
-        let settings = AppSettings::load_from(&settings_path);
+        let default_settings_path = AppSettings::default_path();
+        let default_settings = AppSettings::load_from(&default_settings_path);
+        let profile_name = if default_settings.active_profile.trim().is_empty() {
+            "Default".to_string()
+        } else {
+            default_settings.active_profile.clone()
+        };
+        let settings_path = storage::settings_path_for_profile(&profile_name);
+        let settings = if profile_name == "Default" {
+            default_settings
+        } else {
+            AppSettings::load_from(&settings_path)
+        };
+        let history_path = storage::history_path_for_profile(&profile_name);
+        let session_path = storage::session_path_for_profile(&profile_name);
+        let chats_path = storage::chats_path_for_profile(&profile_name);
+        let history = HistoryStore::load(&history_path);
+        let persisted_chats: Vec<SavedChatSession> = std::fs::read_to_string(&chats_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let next_session_id = persisted_chats
+            .iter()
+            .map(|s| s.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
 
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search or enter URL (e.g. https://...)")
-                .default_value(playground_url.clone())
+                .placeholder(format!(
+                    "Search with {} or enter address",
+                    settings.search_engine.label()
+                ))
+        });
+
+        let start_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!(
+                    "Search with {} or enter a URL...",
+                    settings.search_engine.label()
+                ))
+        });
+
+        let find_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Find in page...")
         });
 
         let args_input = cx.new(|cx| {
@@ -473,10 +595,34 @@ impl BrowserApp {
                 .default_value(settings.direct_api.api_key.clone())
         });
 
+        let cookie_paste_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Paste JSON cookies or Netscape cookies.txt here...")
+        });
+        let edge_profiles = edge_import::discover_edge_profiles();
+
         let url_sub = cx.subscribe_in(&url_input, window, |this, state, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 let raw = state.read(cx).value().to_string();
                 this.navigate_active_to(&raw, window, cx);
+            }
+        });
+
+        let start_search_sub = cx.subscribe_in(
+            &start_search_input,
+            window,
+            |this, state, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let raw = state.read(cx).value().to_string();
+                    state.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                    this.navigate_active_to(&raw, window, cx);
+                }
+            },
+        );
+
+        let find_sub = cx.subscribe_in(&find_input, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.run_find_in_page(false, cx);
             }
         });
 
@@ -486,16 +632,66 @@ impl BrowserApp {
             }
         });
 
-        let first_tab_id = TabId(1);
-        let first_tab = TabState::new(first_tab_id, playground_url.clone());
-
         let (webview_host, host_error, event_rx) =
-            init_webview_host(window, settings.bridge_config.clone());
+            init_webview_host(window, &profile_name, settings.bridge_config.clone());
+
+        // Restore previous session if enabled and non-empty; otherwise start on a clean New Tab page.
+        let mut initial_tabs: Vec<TabState> = Vec::new();
+        let mut next_tab_id: u64 = 1;
+        let mut active_tab_index: usize = 0;
+
+        if settings.restore_session {
+            let saved = SavedSession::load(&session_path);
+            let valid_saved: Vec<SavedTab> = saved
+                .tabs
+                .into_iter()
+                .filter(|t| !t.url.trim().is_empty())
+                .collect();
+            if !valid_saved.is_empty() {
+                active_tab_index = saved.active_index.min(valid_saved.len() - 1);
+                for st in valid_saved {
+                    let tid = TabId(next_tab_id);
+                    next_tab_id += 1;
+                    let mut tab = TabState::new(tid, st.url);
+                    if !st.title.trim().is_empty() {
+                        tab.title = st.title;
+                    }
+                    tab.pinned = st.pinned;
+                    initial_tabs.push(tab);
+                }
+            }
+        }
+
+        if initial_tabs.is_empty() {
+            let tid = TabId(next_tab_id);
+            next_tab_id += 1;
+            initial_tabs.push(TabState::new(tid, NEW_TAB_URL.to_string()));
+            active_tab_index = 0;
+        }
+
+        let active_tab_id = initial_tabs[active_tab_index].id;
+        let active_initial_url = initial_tabs[active_tab_index].url.clone();
 
         if let Some(host) = &webview_host {
             host.set_color_scheme(settings.dark_mode);
-            host.create_tab(first_tab_id, playground_url.clone());
-            host.set_active_tab(first_tab_id);
+            for tab in &mut initial_tabs {
+                if !tab.is_new_tab() {
+                    host.create_tab(tab.id, tab.url.clone());
+                    tab.webview_created = true;
+                }
+            }
+            if !initial_tabs[active_tab_index].is_new_tab() {
+                host.set_active_tab(active_tab_id);
+                host.set_viewport_visible(true);
+            } else {
+                host.set_viewport_visible(false);
+            }
+        }
+
+        if active_initial_url != NEW_TAB_URL {
+            url_input.update(cx, |s, cx| {
+                s.set_value(active_initial_url.clone(), window, cx);
+            });
         }
 
         if let Some(mut rx) = event_rx {
@@ -536,17 +732,28 @@ impl BrowserApp {
             mcp_hub,
             root_focus,
             app_logo,
+            profile_name,
             settings_path,
+            history_path,
+            session_path,
+            chats_path,
             settings,
+            history,
+            closed_tabs: Vec::new(),
             settings_saved_notice: None,
             webview_host,
             host_error,
             env_ready: false,
             cdp_probe_output: None,
-            tabs: vec![first_tab],
-            active_tab_id: first_tab_id,
-            next_tab_id: 2,
+            tabs: initial_tabs,
+            active_tab_id,
+            next_tab_id,
             url_input,
+            start_search_input,
+            find_input,
+            find_bar_open: false,
+            downloads: Vec::new(),
+            downloads_open: false,
             args_input,
             prompt_input,
             custom_cmd_input,
@@ -556,10 +763,14 @@ impl BrowserApp {
             direct_url_input,
             direct_model_input,
             direct_key_input,
+            cookie_paste_input,
+            edge_profiles,
+            selected_edge_profile_idx: 0,
+            edge_import_status: None,
             chat_scroller,
             command_state,
             command_palette_open: false,
-            _subscriptions: vec![url_sub, prompt_sub],
+            _subscriptions: vec![url_sub, start_search_sub, find_sub, prompt_sub],
             inspector_open: true,
             inspector_tab: InspectorTab::Agent,
             traces: Vec::new(),
@@ -567,7 +778,9 @@ impl BrowserApp {
             last_action_summary: None,
             status_toast: None,
             pending_mcp_calls: HashMap::new(),
+            pending_cdp_calls: HashMap::new(),
             pending_approvals: Vec::new(),
+            attached_tab_ids: Vec::new(),
             copied_notice: None,
             copied_message_id: None,
             agent_session: None,
@@ -578,8 +791,8 @@ impl BrowserApp {
             queued_prompt: None,
             last_user_prompt: None,
             chat_entries: Vec::new(),
-            chat_history: Vec::new(),
-            next_session_id: 1,
+            chat_history: persisted_chats,
+            next_session_id,
             expanded_tool_calls: HashSet::new(),
             next_chat_id: 1,
             runner_mode: RunnerMode::Form,
@@ -591,10 +804,11 @@ impl BrowserApp {
 
         app.sync_mcp_hub();
         app.push_trace(
-            first_tab_id,
+            active_tab_id,
             TraceKind::BridgeInit,
             format!(
-                "Internal WebMCP bridge ready (external endpoint {})",
+                "WebMCP bridge ready (profile '{}', external endpoint {})",
+                app.profile_name,
                 app.mcp_hub.endpoint_url()
             ),
             None,
@@ -629,6 +843,24 @@ impl BrowserApp {
         });
     }
 
+    fn save_chat_history(&self) {
+        if let Some(parent) = self.chats_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.chat_history) {
+            let _ = std::fs::write(&self.chats_path, json);
+        }
+    }
+
+    fn toggle_attached_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if let Some(pos) = self.attached_tab_ids.iter().position(|id| *id == tab_id) {
+            self.attached_tab_ids.remove(pos);
+        } else {
+            self.attached_tab_ids.push(tab_id);
+        }
+        cx.notify();
+    }
+
     fn archive_current_chat(&mut self) {
         if self.chat_entries.is_empty() {
             return;
@@ -652,9 +884,10 @@ impl BrowserApp {
                 entries: std::mem::take(&mut self.chat_entries),
             },
         );
-        if self.chat_history.len() > 12 {
-            self.chat_history.truncate(12);
+        if self.chat_history.len() > 20 {
+            self.chat_history.truncate(20);
         }
+        self.save_chat_history();
     }
 
     fn start_new_chat(&mut self, cx: &mut Context<Self>) {
@@ -962,7 +1195,7 @@ impl BrowserApp {
             return;
         };
         let url = tab.url.trim().to_string();
-        if url.is_empty() || url == "about:blank" {
+        if url.is_empty() || url == "about:blank" || url == NEW_TAB_URL {
             return;
         }
         if let Some(pos) = self.settings.bookmarks.iter().position(|b| b.url == url) {
@@ -978,16 +1211,79 @@ impl BrowserApp {
             self.settings.bookmarks.push(Bookmark {
                 title: title.clone(),
                 url,
+                folder: None,
+                on_bar: true,
             });
             self.save_settings();
             self.set_status_toast(format!("Bookmarked · {title}"), false, cx);
         }
     }
 
-    fn remove_bookmark(&mut self, url: &str, cx: &mut Context<Self>) {
-        self.settings.bookmarks.retain(|b| b.url != url);
+    fn active_tab_is_new_tab(&self) -> bool {
+        self.active_tab().is_some_and(|t| t.is_new_tab())
+    }
+
+    fn sync_viewport_visibility(&self) {
+        if let Some(host) = &self.webview_host {
+            let visible = !self.command_palette_open && !self.active_tab_is_new_tab();
+            host.set_viewport_visible(visible);
+        }
+    }
+
+    fn save_session(&self) {
+        let active_index = self
+            .tabs
+            .iter()
+            .position(|t| t.id == self.active_tab_id)
+            .unwrap_or(0);
+        let session = SavedSession {
+            tabs: self
+                .tabs
+                .iter()
+                .filter(|t| !t.is_inprivate)
+                .map(|t| SavedTab {
+                    url: t.url.clone(),
+                    title: t.title.clone(),
+                    pinned: t.pinned,
+                })
+                .collect(),
+            active_index,
+        };
+        session.save(&self.session_path);
+    }
+
+    fn sync_url_input_for_tab(&self, tab: &TabState, window: &mut Window, cx: &mut Context<Self>) {
+        let display = if tab.is_new_tab() {
+            String::new()
+        } else {
+            tab.url.clone()
+        };
+        self.url_input.update(cx, |s, cx| {
+            s.set_value(display, window, cx);
+        });
+    }
+
+    fn set_search_engine(&mut self, engine: SearchEngine, cx: &mut Context<Self>) {
+        self.settings.search_engine = engine;
         self.save_settings();
-        self.set_status_toast("Bookmark removed", false, cx);
+        self.set_status_toast(format!("Search engine -> {}", engine.label()), false, cx);
+    }
+
+    fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(closed) = self.closed_tabs.pop() else {
+            self.set_status_toast("No recently closed tabs", false, cx);
+            return;
+        };
+        let url = closed.url.clone();
+        self.open_new_tab(url, window, cx);
+        if let Some(tab) = self.active_tab_mut() {
+            tab.pinned = closed.pinned;
+            if !closed.title.trim().is_empty() {
+                tab.title = closed.title;
+            }
+        }
+        self.save_session();
+        cx.notify();
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1014,9 +1310,7 @@ impl BrowserApp {
             return;
         }
         self.command_palette_open = false;
-        if let Some(host) = &self.webview_host {
-            host.set_viewport_visible(true);
-        }
+        self.sync_viewport_visibility();
         cx.notify();
     }
 
@@ -1051,19 +1345,50 @@ impl BrowserApp {
                 self.inspector_tab = InspectorTab::Agent;
                 self.set_status_toast(format!("Agent -> {}", kind.display_name()), false, cx);
             }
+            PaletteAction::SetSearchEngine(engine) => {
+                self.set_search_engine(engine, cx);
+            }
             PaletteAction::ToggleTheme => self.toggle_theme(window, cx),
             PaletteAction::ToggleDock => {
                 self.inspector_open = !self.inspector_open;
                 cx.notify();
             }
+            PaletteAction::ToggleBookmarksBar => {
+                self.settings.show_bookmarks_bar = !self.settings.show_bookmarks_bar;
+                self.save_settings();
+                cx.notify();
+            }
             PaletteAction::ToggleBookmark => self.toggle_bookmark_active(cx),
             PaletteAction::NewTab => {
-                let url = self.playground_url.clone();
-                self.open_new_tab(url, window, cx);
+                self.open_new_tab(NEW_TAB_URL.to_string(), window, cx);
+            }
+            PaletteAction::NewInPrivateTab => {
+                self.open_inprivate_tab("https://duckduckgo.com".to_string(), window, cx);
+            }
+            PaletteAction::ReopenClosedTab => {
+                self.reopen_closed_tab(window, cx);
+            }
+            PaletteAction::ToggleDownloads => {
+                self.downloads_open = !self.downloads_open;
+                cx.notify();
+            }
+            PaletteAction::FindInPage => {
+                self.open_find_bar(window, cx);
             }
             PaletteAction::NewChat => {
                 self.start_new_chat(cx);
                 self.focus_agent_chat(window, cx);
+            }
+            PaletteAction::RestoreChat(sid) => {
+                self.restore_chat_session(sid, cx);
+                self.inspector_open = true;
+                self.inspector_tab = InspectorTab::Agent;
+                cx.notify();
+            }
+            PaletteAction::OpenSettings => {
+                self.inspector_open = true;
+                self.inspector_tab = InspectorTab::Settings;
+                cx.notify();
             }
             PaletteAction::RescanTools => {
                 self.refresh_active_tools(cx);
@@ -1091,6 +1416,15 @@ impl BrowserApp {
             self.close_command_palette(window, cx);
             return;
         }
+        if self.find_bar_open {
+            self.close_find_bar(cx);
+            return;
+        }
+        if self.downloads_open {
+            self.downloads_open = false;
+            cx.notify();
+            return;
+        }
         if self.agent_busy {
             if let Some(handle) = &self.agent_session {
                 handle.cancel_turn();
@@ -1113,8 +1447,13 @@ impl BrowserApp {
             }
             BrowserShortcut::FocusUrlBar => self.focus_url_bar(window, cx),
             BrowserShortcut::NewTab => {
-                let url = self.playground_url.clone();
-                self.open_new_tab(url, window, cx);
+                self.open_new_tab(NEW_TAB_URL.to_string(), window, cx);
+            }
+            BrowserShortcut::NewInPrivateTab => {
+                self.open_inprivate_tab("https://duckduckgo.com".to_string(), window, cx);
+            }
+            BrowserShortcut::ReopenClosedTab => {
+                self.reopen_closed_tab(window, cx);
             }
             BrowserShortcut::CloseTab => self.close_tab(active_id, window, cx),
             BrowserShortcut::NextTab => self.switch_tab_by_offset(1, window, cx),
@@ -1135,6 +1474,16 @@ impl BrowserApp {
                     host.reload(active_id);
                 }
             }
+            BrowserShortcut::FindInPage => {
+                self.open_find_bar(window, cx);
+            }
+            BrowserShortcut::Downloads => {
+                self.downloads_open = !self.downloads_open;
+                cx.notify();
+            }
+            BrowserShortcut::ZoomIn => self.adjust_zoom(Some(0.1), cx),
+            BrowserShortcut::ZoomOut => self.adjust_zoom(Some(-0.1), cx),
+            BrowserShortcut::ZoomReset => self.adjust_zoom(None, cx),
             BrowserShortcut::FocusAgent => self.focus_agent_chat(window, cx),
             BrowserShortcut::OpenTools => {
                 if let Some(host) = &self.webview_host {
@@ -1148,11 +1497,185 @@ impl BrowserApp {
                 self.inspector_open = !self.inspector_open;
                 cx.notify();
             }
+            BrowserShortcut::ToggleBookmarksBar => {
+                self.settings.show_bookmarks_bar = !self.settings.show_bookmarks_bar;
+                self.save_settings();
+                cx.notify();
+            }
             BrowserShortcut::OpenDevTools => {
                 if let Some(host) = &self.webview_host {
                     host.open_devtools(active_id);
                 }
             }
+        }
+    }
+
+    fn open_inprivate_tab(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        let resolved = self.resolve_url(&url);
+        let mut tab = TabState::new(tab_id, resolved.clone());
+        tab.is_inprivate = true;
+        tab.webview_created = true;
+
+        if let Some(host) = &self.webview_host {
+            host.create_tab_with_options(tab_id, resolved.clone(), true);
+            host.set_active_tab(tab_id);
+        }
+
+        self.tabs.push(tab);
+        self.active_tab_id = tab_id;
+        self.url_input.update(cx, |s, cx| {
+            s.set_value(resolved.clone(), window, cx);
+        });
+        self.sync_viewport_visibility();
+        self.sync_mcp_hub();
+        self.set_status_toast("Opened InPrivate tab (no history or cookies saved)", false, cx);
+        cx.notify();
+    }
+
+    fn toggle_tab_mute(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let new_muted = if let Some(tab) = self.tab_mut(tab_id) {
+            tab.is_muted = !tab.is_muted;
+            tab.is_muted
+        } else {
+            return;
+        };
+        if let Some(host) = &self.webview_host {
+            host.set_tab_muted(tab_id, new_muted);
+        }
+        self.set_status_toast(
+            if new_muted { "Tab muted" } else { "Tab unmuted" },
+            false,
+            cx,
+        );
+    }
+
+    fn toggle_pin_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.pinned = !tab.pinned;
+        }
+        // Keep pinned tabs ordered on the left while preserving relative order
+        self.tabs.sort_by_key(|t| !t.pinned);
+        self.save_session();
+        cx.notify();
+    }
+
+    fn duplicate_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(url) = self.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()) {
+            self.open_new_tab(url, window, cx);
+        }
+    }
+
+    fn close_other_tabs(&mut self, keep_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let to_close: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id && !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        for tid in to_close {
+            self.close_tab(tid, window, cx);
+        }
+        if self.active_tab_id != keep_id {
+            self.switch_tab(keep_id, window, cx);
+        }
+    }
+
+    fn adjust_zoom(&mut self, delta: Option<f64>, cx: &mut Context<Self>) {
+        let tab_id = self.active_tab_id;
+        let next_zoom = if let Some(tab) = self.tab_mut(tab_id) {
+            if tab.is_new_tab() {
+                return;
+            }
+            let z = match delta {
+                Some(d) => ((tab.zoom_factor + d) * 10.0).round() / 10.0,
+                None => 1.0,
+            }
+            .clamp(0.5, 3.0);
+            tab.zoom_factor = z;
+            z
+        } else {
+            return;
+        };
+        if let Some(host) = &self.webview_host {
+            host.set_zoom_factor(tab_id, next_zoom);
+        }
+        self.set_status_toast(format!("Zoom {}%", (next_zoom * 100.0).round() as i32), false, cx);
+    }
+
+    fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab_is_new_tab() {
+            return;
+        }
+        if let Some(host) = &self.webview_host {
+            host.focus_host_window();
+        }
+        self.find_bar_open = true;
+        window.activate_window();
+        let inp = self.find_input.clone();
+        cx.defer_in(window, move |_, window, cx| {
+            inp.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.select_all(window, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    fn close_find_bar(&mut self, cx: &mut Context<Self>) {
+        self.find_bar_open = false;
+        if let Some(host) = &self.webview_host {
+            host.execute_script(self.active_tab_id, "window.getSelection && window.getSelection().removeAllRanges();");
+        }
+        cx.notify();
+    }
+
+    fn run_find_in_page(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        let query = self.find_input.read(cx).value().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let quoted = serde_json::to_string(&query).unwrap_or_else(|_| "\"\"".to_string());
+        let dir = if backwards { "true" } else { "false" };
+        let script = format!("window.find({quoted}, false, {dir}, true, false, false, false);");
+        if let Some(host) = &self.webview_host {
+            host.execute_script(self.active_tab_id, &script);
+        }
+    }
+
+    fn switch_profile_preference(&mut self, next_profile: String, cx: &mut Context<Self>) {
+        let clean = next_profile.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let _ = std::fs::create_dir_all(storage::profile_dir(&clean));
+        let default_path = AppSettings::default_path();
+        let mut root_settings = AppSettings::load_from(&default_path);
+        root_settings.active_profile = clean.clone();
+        root_settings.save_to(&default_path);
+        self.settings.active_profile = clean.clone();
+        self.save_settings();
+        self.set_status_toast(
+            format!("Profile '{clean}' selected — restart mcpbrowser to switch WebView2 session"),
+            false,
+            cx,
+        );
+    }
+
+    fn open_download_file(path: &str) {
+        if !path.is_empty() {
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", path])
+                .spawn();
+        }
+    }
+
+    fn reveal_download_in_folder(path: &str) {
+        if !path.is_empty() {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{path}"))
+                .spawn();
         }
     }
 
@@ -1219,40 +1742,51 @@ impl BrowserApp {
         }
     }
 
-    fn normalize_url(raw: &str) -> String {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return "about:blank".to_string();
-        }
-        if trimmed.starts_with("http://")
-            || trimmed.starts_with("https://")
-            || trimmed.starts_with("file://")
-            || trimmed.starts_with("about:")
-        {
-            trimmed.to_string()
-        } else if trimmed.starts_with("localhost") || trimmed.starts_with("127.0.0.1") {
-            format!("http://{trimmed}")
-        } else {
-            format!("https://{trimmed}")
-        }
+    fn resolve_url(&self, raw: &str) -> String {
+        resolve_omnibox_input(raw, self.settings.search_engine)
     }
 
     fn navigate_active_to(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let url = Self::normalize_url(raw_url);
+        let url = self.resolve_url(raw_url);
         let tab_id = self.active_tab_id;
+        let is_nt = url == NEW_TAB_URL;
+        let mut needs_create = false;
+
         if let Some(tab) = self.tab_mut(tab_id) {
             tab.url = url.clone();
-            tab.loading = true;
+            tab.loading = !is_nt;
             tab.tools.clear();
             tab.selected_tool = None;
             tab.pending_hitl = None;
+            if is_nt {
+                tab.title = "New Tab".to_string();
+                tab.origin.clear();
+            } else if !tab.webview_created {
+                tab.webview_created = true;
+                needs_create = true;
+            }
         }
+
         self.url_input.update(cx, |s, cx| {
-            s.set_value(url.clone(), window, cx);
+            s.set_value(
+                if is_nt { String::new() } else { url.clone() },
+                window,
+                cx,
+            );
         });
-        if let Some(host) = &self.webview_host {
-            host.navigate(tab_id, &url);
+
+        if !is_nt {
+            if let Some(host) = &self.webview_host {
+                if needs_create {
+                    host.create_tab(tab_id, url.clone());
+                    host.set_active_tab(tab_id);
+                } else {
+                    host.navigate(tab_id, &url);
+                }
+            }
         }
+        self.sync_viewport_visibility();
+        self.save_session();
         self.sync_mcp_hub();
         self.push_trace(
             tab_id,
@@ -1266,25 +1800,46 @@ impl BrowserApp {
     fn open_new_tab(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
-        let normalized = Self::normalize_url(&url);
-        self.tabs.push(TabState::new(tab_id, normalized.clone()));
-        self.active_tab_id = tab_id;
+        let resolved = self.resolve_url(&url);
+        let is_nt = resolved == NEW_TAB_URL;
+        let mut tab = TabState::new(tab_id, resolved.clone());
 
-        if let Some(host) = &self.webview_host {
-            host.create_tab(tab_id, normalized.clone());
-            host.set_active_tab(tab_id);
+        if !is_nt {
+            if let Some(host) = &self.webview_host {
+                host.create_tab(tab_id, resolved.clone());
+                host.set_active_tab(tab_id);
+            }
+            tab.webview_created = true;
         }
 
+        self.tabs.push(tab);
+        self.active_tab_id = tab_id;
+
         self.url_input.update(cx, |s, cx| {
-            s.set_value(normalized.clone(), window, cx);
+            s.set_value(
+                if is_nt { String::new() } else { resolved.clone() },
+                window,
+                cx,
+            );
         });
+        self.sync_viewport_visibility();
+        self.save_session();
         self.sync_mcp_hub();
         self.push_trace(
             tab_id,
             TraceKind::Navigation,
-            format!("Opened tab -> {normalized}"),
+            format!("Opened tab -> {resolved}"),
             None,
         );
+        if is_nt {
+            if let Some(host) = &self.webview_host {
+                host.focus_host_window();
+            }
+            let input = self.url_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                input.update(cx, |s, cx| s.focus(window, cx));
+            });
+        }
         cx.notify();
     }
 
@@ -1293,13 +1848,13 @@ impl BrowserApp {
             return;
         }
         self.active_tab_id = tab_id;
-        if let Some(host) = &self.webview_host {
-            host.set_active_tab(tab_id);
-        }
         if let Some(tab) = self.active_tab().cloned() {
-            self.url_input.update(cx, |s, cx| {
-                s.set_value(tab.url.clone(), window, cx);
-            });
+            if tab.webview_created {
+                if let Some(host) = &self.webview_host {
+                    host.set_active_tab(tab_id);
+                }
+            }
+            self.sync_url_input_for_tab(&tab, window, cx);
             if let Some(tool_name) = &tab.selected_tool {
                 if let Some(tool) = tab.tools.iter().find(|t| &t.name == tool_name) {
                     self.sync_form_from_tool(tool, None, window, cx);
@@ -1316,24 +1871,43 @@ impl BrowserApp {
                 self.form_enum_values.clear();
             }
         }
+        self.sync_viewport_visibility();
+        self.save_session();
         self.sync_mcp_hub();
         cx.notify();
     }
 
     fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.len() <= 1 {
+            // Closing the last tab resets it to a fresh New Tab page rather than leaving empty chrome.
+            self.navigate_active_to(NEW_TAB_URL, window, cx);
             return;
         }
         let idx = self.tabs.iter().position(|t| t.id == tab_id);
-        self.tabs.retain(|t| t.id != tab_id);
-        if let Some(host) = &self.webview_host {
-            host.close_tab(tab_id);
+        if let Some(pos) = idx {
+            let removed = self.tabs.remove(pos);
+            if !removed.is_new_tab() && !removed.is_inprivate {
+                self.closed_tabs.push(ClosedTab {
+                    url: removed.url.clone(),
+                    title: removed.title.clone(),
+                    pinned: removed.pinned,
+                });
+                if self.closed_tabs.len() > 25 {
+                    self.closed_tabs.remove(0);
+                }
+            }
+            if removed.webview_created {
+                if let Some(host) = &self.webview_host {
+                    host.close_tab(tab_id);
+                }
+            }
         }
         if self.active_tab_id == tab_id {
             let next_idx = idx.unwrap_or(0).min(self.tabs.len() - 1);
             let next_id = self.tabs[next_idx].id;
             self.switch_tab(next_id, window, cx);
         } else {
+            self.save_session();
             self.sync_mcp_hub();
             cx.notify();
         }
@@ -1612,12 +2186,154 @@ impl BrowserApp {
         self.set_status_toast("Settings saved", false, cx);
     }
 
+    fn run_edge_profile_import(&mut self, cx: &mut Context<Self>) {
+        let Some(profile) = self.edge_profiles.get(self.selected_edge_profile_idx).cloned() else {
+            self.edge_import_status = Some("No Microsoft Edge profile found on this PC.".to_string());
+            self.set_status_toast("No Edge profile found", true, cx);
+            return;
+        };
+
+        let mut summary_parts = Vec::new();
+
+        // 1. Bookmarks (only top-level Favorites bar entries go onto the bar; folders stay in the All Favorites menu)
+        match edge_import::import_edge_bookmarks(&profile.path) {
+            Ok(bms) => {
+                let mut added = 0usize;
+                let mut bar_count = 0usize;
+                for bm in bms {
+                    if bm.on_bar {
+                        bar_count += 1;
+                    }
+                    if let Some(existing) =
+                        self.settings.bookmarks.iter_mut().find(|b| b.url == bm.url)
+                    {
+                        existing.folder = bm.folder;
+                        existing.on_bar = bm.on_bar;
+                    } else {
+                        self.settings.bookmarks.push(Bookmark {
+                            title: bm.title,
+                            url: bm.url,
+                            folder: bm.folder,
+                            on_bar: bm.on_bar,
+                        });
+                        added += 1;
+                    }
+                }
+                self.save_settings();
+                summary_parts.push(format!("{added} new bookmarks ({bar_count} on bar)"));
+            }
+            Err(err) => {
+                summary_parts.push(format!("bookmarks skipped ({err})"));
+            }
+        }
+
+        // 2. History
+        match edge_import::import_edge_history(&profile.path, 500) {
+            Ok(entries) => {
+                let converted: Vec<HistoryEntry> = entries
+                    .into_iter()
+                    .map(|e| HistoryEntry {
+                        url: e.url,
+                        title: e.title,
+                        visit_count: e.visit_count,
+                        last_visited: e.last_visited,
+                    })
+                    .collect();
+                let added = self.history.merge_imported(converted);
+                self.history.save(&self.history_path);
+                summary_parts.push(format!("{added} history URLs"));
+            }
+            Err(_) => {
+                summary_parts.push("history locked while Edge is open".to_string());
+            }
+        }
+
+        // 3. Cookies (DPAPI v10 + honest guidance for Edge v20 App-Bound Encryption)
+        match edge_import::import_edge_cookies(&profile.user_data_dir, &profile.path) {
+            Ok(report) => {
+                let injected = if let Some(host) = &self.webview_host {
+                    host.inject_cookies(report.cookies)
+                } else {
+                    0
+                };
+                if injected > 0 && report.v20_app_bound_skipped == 0 {
+                    summary_parts.push(format!("{injected} cookies"));
+                } else {
+                    summary_parts.push(format!(
+                        "{injected} offline cookies — Edge encrypts logins with Windows v20; click 'Sync ALL Edge Logins' in Step 2 below"
+                    ));
+                }
+            }
+            Err(_) => {
+                summary_parts.push(
+                    "Edge locks Cookies while running (and encrypts logins with v20) — use 'Sync ALL Edge Logins' in Step 2 below"
+                        .to_string(),
+                );
+            }
+        }
+
+        self.settings.edge_import_dismissed = true;
+        self.save_settings();
+        let summary = format!("Imported from Edge ({}): {}", profile.display_name, summary_parts.join(" · "));
+        self.edge_import_status = Some(summary.clone());
+        self.set_status_toast(format!("Edge import complete ({})", profile.display_name), false, cx);
+    }
+
+    fn import_pasted_cookies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.cookie_paste_input.read(cx).value().to_string();
+        match edge_import::parse_cookies_auto(&raw) {
+            Ok(cookies) if !cookies.is_empty() => {
+                let count = if let Some(host) = &self.webview_host {
+                    host.inject_cookies(cookies)
+                } else {
+                    0
+                };
+                self.cookie_paste_input.update(cx, |s, cx| {
+                    s.set_value(String::new(), window, cx);
+                });
+                let msg = format!("Injected {count} cookies into WebView2 profile");
+                self.edge_import_status = Some(msg.clone());
+                self.set_status_toast(msg, false, cx);
+            }
+            Ok(_) => {
+                self.set_status_toast("Paste JSON cookies or Netscape cookies.txt first", true, cx);
+            }
+            Err(err) => {
+                self.edge_import_status = Some(format!("Cookie import error: {err}"));
+                self.set_status_toast("Invalid cookie format", true, cx);
+            }
+        }
+    }
+
+    fn open_extension_folder(&mut self, cx: &mut Context<Self>) {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("extensions").join("edge-handoff"));
+                if let Some(parent) = dir.parent() {
+                    candidates.push(parent.join("extensions").join("edge-handoff"));
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("extensions").join("edge-handoff"));
+        }
+        if let Some(found) = candidates.into_iter().find(|p| p.is_dir()) {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(&found)
+                .spawn();
+            self.set_status_toast(format!("Opened {}", found.display()), false, cx);
+        } else {
+            self.set_status_toast("extensions/edge-handoff folder not found", true, cx);
+        }
+    }
+
     // --- Internal Bridge Command Handling & HITL Approval ---
 
     fn handle_mcp_command(&mut self, cmd: McpCommand, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             McpCommand::Navigate { url, response_tx } => {
-                let normalized = Self::normalize_url(&url);
+                let normalized = self.resolve_url(&url);
                 self.navigate_active_to(&normalized, window, cx);
                 let _ = response_tx.send(Ok(normalized));
             }
@@ -1630,6 +2346,82 @@ impl BrowserApp {
                     let _ = response_tx.send(Ok(format!("Switched to {tab_id}")));
                 } else {
                     let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
+                }
+            }
+            McpCommand::HandoffSession {
+                url,
+                cookies,
+                response_tx,
+            } => {
+                let injected = if let Some(host) = &self.webview_host {
+                    host.inject_cookies(cookies)
+                } else {
+                    0
+                };
+                self.open_new_tab(url.clone(), window, cx);
+                if let Some(host) = &self.webview_host {
+                    host.bring_to_front();
+                }
+                window.activate_window();
+                let msg = format!("Continued in mcpbrowser with {injected} cookies");
+                self.set_status_toast(msg.clone(), false, cx);
+                self.push_trace(
+                    self.active_tab_id,
+                    TraceKind::Navigation,
+                    format!("Edge handoff -> {url} ({injected} cookies)"),
+                    None,
+                );
+                let _ = response_tx.send(Ok(msg));
+            }
+            McpCommand::SyncCookies {
+                cookies,
+                response_tx,
+            } => {
+                let unique_domains: HashSet<String> = cookies
+                    .iter()
+                    .map(|c| c.domain.trim_start_matches('.').to_ascii_lowercase())
+                    .collect();
+                let domain_count = unique_domains.len();
+                let injected = if let Some(host) = &self.webview_host {
+                    host.inject_cookies(cookies)
+                } else {
+                    0
+                };
+                // Reload the active web tab (if any) so signed-in state appears immediately!
+                let active_id = self.active_tab_id;
+                let should_reload = self
+                    .active_tab()
+                    .is_some_and(|t| !t.is_new_tab() && t.webview_created);
+                if should_reload {
+                    if let Some(host) = &self.webview_host {
+                        host.reload(active_id);
+                    }
+                }
+                let msg = format!(
+                    "Synced {injected} Edge login cookies across {domain_count} sites!"
+                );
+                self.edge_import_status = Some(msg.clone());
+                self.set_status_toast(msg.clone(), false, cx);
+                self.push_trace(
+                    active_id,
+                    TraceKind::Navigation,
+                    msg.clone(),
+                    None,
+                );
+                let _ = response_tx.send(Ok(msg));
+            }
+            McpCommand::RunCdp {
+                tab_id,
+                method,
+                params_json,
+                response_tx,
+            } => {
+                if let Some(host) = &self.webview_host {
+                    let req_id = Uuid::new_v4().to_string();
+                    self.pending_cdp_calls.insert(req_id.clone(), response_tx);
+                    host.call_devtools_protocol_method(tab_id, req_id, &method, &params_json);
+                } else {
+                    let _ = response_tx.send(Err("WebView2 host is not initialized".to_string()));
                 }
             }
             McpCommand::InvokePageTool {
@@ -1895,7 +2687,8 @@ impl BrowserApp {
         if let Some(tab) = self.active_tab() {
             let names: Vec<&str> = tab.tools.iter().map(|t| t.name.as_str()).collect();
             prefix.push_str(&format!(
-                "[mcpbrowser active page: \"{}\" ({}) | WebMCP tools: {}]\n\n",
+                "[mcpbrowser active tab {}: \"{}\" ({}) | WebMCP tools: {} | Universal tools: browser_read_page, browser_get_selection, browser_extract_links, browser_capture_screenshot]\n",
+                tab.id.0,
                 tab.title,
                 tab.url,
                 if names.is_empty() {
@@ -1905,6 +2698,19 @@ impl BrowserApp {
                 }
             ));
         }
+        let attached: Vec<String> = self
+            .attached_tab_ids
+            .iter()
+            .filter_map(|tid| self.tabs.iter().find(|t| t.id == *tid))
+            .map(|t| format!("tab {} (\"{}\" - {})", t.id.0, t.title, t.url))
+            .collect();
+        if !attached.is_empty() {
+            prefix.push_str(&format!(
+                "[User attached @tab context — call browser_read_page(tabId=...) to inspect these tabs: {}]\n",
+                attached.join("; ")
+            ));
+        }
+        prefix.push('\n');
         format!("{prefix}{trimmed}")
     }
 
@@ -2152,6 +2958,7 @@ impl BrowserApp {
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = true;
                     tab.url = url.clone();
+                    tab.favicon = None;
                     tab.tools.clear();
                     tab.selected_tool = None;
                     tab.pending_hitl = None;
@@ -2165,8 +2972,20 @@ impl BrowserApp {
                 self.sync_mcp_hub();
             }
             HostEvent::NavigationCompleted { tab_id, success } => {
+                let mut completed_url_title: Option<(String, String, bool)> = None;
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = false;
+                    if success {
+                        completed_url_title =
+                            Some((tab.url.clone(), tab.title.clone(), tab.is_inprivate));
+                    }
+                }
+                if let Some((url, title, inprivate)) = completed_url_title {
+                    if !inprivate {
+                        self.history.record_visit(&url, &title);
+                        self.history.save(&self.history_path);
+                    }
+                    self.save_session();
                 }
                 if !success {
                     self.push_trace(
@@ -2186,17 +3005,113 @@ impl BrowserApp {
                         s.set_value(url, window, cx);
                     });
                 }
+                self.save_session();
                 self.sync_mcp_hub();
             }
             HostEvent::TitleChanged { tab_id, title } => {
+                let mut updated: Option<(String, String, bool)> = None;
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.title = if title.trim().is_empty() {
                         tab.url.clone()
                     } else {
                         title
                     };
+                    updated = Some((tab.url.clone(), tab.title.clone(), tab.is_inprivate));
+                }
+                if let Some((url, new_title, inprivate)) = updated {
+                    if !inprivate {
+                        if let Some(entry) =
+                            self.history.entries.iter_mut().find(|e| e.url == url)
+                        {
+                            entry.title = new_title;
+                            self.history.save(&self.history_path);
+                        }
+                    }
+                    self.save_session();
                 }
                 self.sync_mcp_hub();
+            }
+            HostEvent::FaviconChanged { tab_id, png_bytes } => {
+                if !png_bytes.is_empty() {
+                    let image = Arc::new(gpui_kit::Image::from_bytes(
+                        gpui_kit::ImageFormat::Png,
+                        png_bytes,
+                    ));
+                    if let Some(tab) = self.tab_mut(tab_id) {
+                        tab.favicon = Some(image);
+                    }
+                }
+            }
+            HostEvent::AudioStateChanged { tab_id, playing } => {
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.is_playing_audio = playing;
+                }
+            }
+            HostEvent::ZoomFactorChanged {
+                tab_id,
+                zoom_factor,
+            } => {
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.zoom_factor = zoom_factor;
+                }
+            }
+            HostEvent::DownloadUpdated {
+                id,
+                filename,
+                path,
+                received_bytes,
+                total_bytes,
+                state,
+            } => {
+                let is_new = !self.downloads.iter().any(|d| d.id == id);
+                if let Some(existing) = self.downloads.iter_mut().find(|d| d.id == id) {
+                    existing.received_bytes = received_bytes;
+                    existing.total_bytes = total_bytes;
+                    existing.state = state;
+                    if !path.is_empty() {
+                        existing.path = path;
+                    }
+                } else {
+                    self.downloads.insert(
+                        0,
+                        DownloadItem {
+                            id,
+                            filename: filename.clone(),
+                            path,
+                            received_bytes,
+                            total_bytes,
+                            state,
+                        },
+                    );
+                    if self.downloads.len() > 25 {
+                        self.downloads.truncate(25);
+                    }
+                }
+                if is_new {
+                    self.downloads_open = true;
+                    self.set_status_toast(format!("Downloading {filename}..."), false, cx);
+                } else if state == DownloadState::Completed {
+                    self.set_status_toast(format!("Downloaded {filename}"), false, cx);
+                }
+            }
+            HostEvent::ContextMenuAction { tab_id, action } => {
+                if self.active_tab_id != tab_id {
+                    self.switch_tab(tab_id, window, cx);
+                }
+                self.inspector_open = true;
+                self.inspector_tab = InspectorTab::Agent;
+                window.activate_window();
+                let prompt = match action {
+                    PageContextAction::AskAgentSelection(sel) => format!(
+                        "Explain and analyze this selected text from the current webpage:\n\n> {}",
+                        sel.replace('\n', "\n> ")
+                    ),
+                    PageContextAction::SummarizePage => {
+                        "Read and summarize the active webpage concisely with key takeaways."
+                            .to_string()
+                    }
+                };
+                self.send_agent_prompt(Some(prompt), window, cx);
             }
             HostEvent::HistoryChanged {
                 tab_id,
@@ -2214,30 +3129,36 @@ impl BrowserApp {
             }
             HostEvent::CdpResult {
                 tab_id,
+                request_id,
                 method,
                 result,
-                ..
-            } => match result {
-                Ok(raw_json) => {
-                    let formatted = extract_cdp_eval_pretty(&raw_json);
-                    self.cdp_probe_output = Some(formatted);
-                    self.push_trace(
-                        tab_id,
-                        TraceKind::BridgeInit,
-                        format!("CDP {method} succeeded"),
-                        serde_json::from_str(&raw_json).ok(),
-                    );
+            } => {
+                if let Some(tx) = self.pending_cdp_calls.remove(&request_id) {
+                    let _ = tx.send(result);
+                    return;
                 }
-                Err(err) => {
-                    self.cdp_probe_output = Some(format!("CDP {method} error: {err}"));
-                    self.push_trace(
-                        tab_id,
-                        TraceKind::Error,
-                        format!("CDP {method} failed: {err}"),
-                        None,
-                    );
+                match result {
+                    Ok(raw_json) => {
+                        let formatted = extract_cdp_eval_pretty(&raw_json);
+                        self.cdp_probe_output = Some(formatted);
+                        self.push_trace(
+                            tab_id,
+                            TraceKind::BridgeInit,
+                            format!("CDP {method} succeeded"),
+                            serde_json::from_str(&raw_json).ok(),
+                        );
+                    }
+                    Err(err) => {
+                        self.cdp_probe_output = Some(format!("CDP {method} error: {err}"));
+                        self.push_trace(
+                            tab_id,
+                            TraceKind::Error,
+                            format!("CDP {method} failed: {err}"),
+                            None,
+                        );
+                    }
                 }
-            },
+            }
             HostEvent::AcceleratorShortcut(shortcut) => {
                 self.handle_shortcut(shortcut, window, cx);
                 return;
@@ -2419,9 +3340,14 @@ impl BrowserApp {
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let playground_url = self.playground_url.clone();
         let is_dark = self.settings.dark_mode;
         let app_logo = self.app_logo.clone();
+        let app_entity = cx.entity().clone();
+        let profile_name = self.profile_name.clone();
+        let profiles = storage::list_profiles();
+        let active_tab_id = self.active_tab_id;
+        let active_is_pinned = self.active_tab().is_some_and(|t| t.pinned);
+        let active_is_muted = self.active_tab().is_some_and(|t| t.is_muted);
 
         TitleBar::new().child(
             div()
@@ -2432,7 +3358,7 @@ impl BrowserApp {
                 .h_full()
                 .pr_2()
                 .gap_2()
-                // Left: App logo + brand mark + interactive browser tabs (occluded from window drag)
+                // Left: App logo + interactive browser tabs (occluded from window drag)
                 .child(
                     div()
                         .flex()
@@ -2443,13 +3369,8 @@ impl BrowserApp {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
-                                .pr_2()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme.foreground)
-                                .child(img(app_logo).size(px(18.0)).rounded_sm())
-                                .child("mcpbrowser"),
+                                .pr_1()
+                                .child(img(app_logo).size(px(18.0)).rounded_sm()),
                         )
                         .child(
                             div()
@@ -2464,8 +3385,13 @@ impl BrowserApp {
                                     let id = tab.id;
                                     let is_active = id == self.active_tab_id;
                                     let tool_count = tab.tools.len();
-                                    let title = truncate_str(&tab.title, 24);
-                                    let can_close = self.tabs.len() > 1;
+                                    let pinned = tab.pinned;
+                                    let inprivate = tab.is_inprivate;
+                                    let playing_audio = tab.is_playing_audio;
+                                    let muted = tab.is_muted;
+                                    let favicon = tab.favicon.clone();
+                                    let title = truncate_str(&tab.title, if pinned { 10 } else { 22 });
+                                    let can_close = !pinned && self.tabs.len() > 1;
 
                                     div()
                                         .id(SharedString::from(format!("tab-{}", id.0)))
@@ -2479,6 +3405,8 @@ impl BrowserApp {
                                         .text_xs()
                                         .bg(if is_active {
                                             theme.background
+                                        } else if inprivate {
+                                            theme.primary.opacity(0.10)
                                         } else {
                                             gpui_kit::transparent_black()
                                         })
@@ -2494,19 +3422,70 @@ impl BrowserApp {
                                         } else {
                                             theme.muted_foreground
                                         })
+                                        .on_mouse_down(
+                                            MouseButton::Middle,
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                if !pinned {
+                                                    this.close_tab(id, window, cx);
+                                                }
+                                            }),
+                                        )
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.switch_tab(id, window, cx);
                                         }))
-                                        .child(
+                                        .child(if let Some(fav) = favicon {
+                                            img(fav)
+                                                .size(px(13.0))
+                                                .rounded_sm()
+                                                .into_any_element()
+                                        } else if inprivate {
+                                            Icon::new(IconName::EyeOff)
+                                                .size(px(12.0))
+                                                .text_color(theme.primary)
+                                                .into_any_element()
+                                        } else {
                                             Icon::new(IconName::Globe)
                                                 .size(px(12.0))
                                                 .text_color(if is_active {
                                                     theme.primary
                                                 } else {
                                                     theme.muted_foreground
-                                                }),
-                                        )
-                                        .child(title)
+                                                })
+                                                .into_any_element()
+                                        })
+                                        .when(!pinned, |this| this.child(title))
+                                        .when(playing_audio || muted, |this| {
+                                            this.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "tab-mute-{}",
+                                                        id.0
+                                                    )))
+                                                    .p(px(2.0))
+                                                    .rounded_sm()
+                                                    .hover(|s| s.bg(theme.secondary))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.toggle_tab_mute(id, cx);
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        Icon::new(if muted {
+                                                            IconName::VolumeX
+                                                        } else {
+                                                            IconName::Volume2
+                                                        })
+                                                        .size(px(11.0))
+                                                        .text_color(if muted {
+                                                            theme.warning
+                                                        } else {
+                                                            theme.primary
+                                                        }),
+                                                    ),
+                                            )
+                                        })
                                         .when(tool_count > 0, |this| {
                                             this.child(
                                                 div()
@@ -2544,18 +3523,19 @@ impl BrowserApp {
                                         .ghost()
                                         .icon(IconName::Plus)
                                         .tooltip("New Tab (Ctrl+T)")
-                                        .on_click(cx.listener({
-                                            let url = playground_url.clone();
-                                            move |this, _, window, cx| {
-                                                this.open_new_tab(url.clone(), window, cx);
-                                            }
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_new_tab(
+                                                NEW_TAB_URL.to_string(),
+                                                window,
+                                                cx,
+                                            );
                                         })),
                                 ),
                         ),
                 )
                 // Flexible draggable spacer in the center of the title bar
                 .child(div().flex_1().h_full())
-                // Right: Playground shortcut + Light/Dark theme switch (occluded so clicks always fire!)
+                // Right: Tab actions, Profile / InPrivate menu, and Light/Dark theme switch
                 .child(
                     div()
                         .occlude()
@@ -2566,14 +3546,166 @@ impl BrowserApp {
                         .items_center()
                         .gap_1()
                         .child(
-                            Button::new("open-playground")
+                            Button::new("tab-actions-menu")
                                 .xsmall()
                                 .ghost()
-                                .icon(IconName::Compass)
-                                .label("Playground")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.navigate_active_to(&playground_url, window, cx);
-                                })),
+                                .icon(IconName::Ellipsis)
+                                .tooltip("Tab & Window Actions")
+                                .dropdown_menu_with_anchor(Anchor::TopRight, {
+                                    let entity = app_entity.clone();
+                                    move |menu, _, _| {
+                                        let e1 = entity.clone();
+                                        let e2 = entity.clone();
+                                        let e3 = entity.clone();
+                                        let e4 = entity.clone();
+                                        let e5 = entity.clone();
+                                        let e6 = entity.clone();
+                                        menu.min_w(px(200.0))
+                                            .label("Active Tab")
+                                            .item(
+                                                PopupMenuItem::new(if active_is_pinned {
+                                                    "Unpin Tab"
+                                                } else {
+                                                    "Pin Tab"
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    e1.update(cx, |this, cx| {
+                                                        this.toggle_pin_tab(active_tab_id, cx);
+                                                    });
+                                                }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(if active_is_muted {
+                                                    "Unmute Tab"
+                                                } else {
+                                                    "Mute Tab"
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    e2.update(cx, |this, cx| {
+                                                        this.toggle_tab_mute(active_tab_id, cx);
+                                                    });
+                                                }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("Duplicate Tab").on_click(
+                                                    move |_, window, cx| {
+                                                        e3.update(cx, |this, cx| {
+                                                            this.duplicate_tab(
+                                                                active_tab_id,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("Close Other Tabs").on_click(
+                                                    move |_, window, cx| {
+                                                        e4.update(cx, |this, cx| {
+                                                            this.close_other_tabs(
+                                                                active_tab_id,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ),
+                                            )
+                                            .separator()
+                                            .item(
+                                                PopupMenuItem::new("Find in Page (Ctrl+F)")
+                                                    .icon(IconName::Search)
+                                                    .on_click(move |_, window, cx| {
+                                                        e5.update(cx, |this, cx| {
+                                                            this.open_find_bar(window, cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("Reopen Closed Tab (Ctrl+Shift+T)")
+                                                    .icon(IconName::RotateCw)
+                                                    .on_click(move |_, window, cx| {
+                                                        e6.update(cx, |this, cx| {
+                                                            this.reopen_closed_tab(window, cx);
+                                                        });
+                                                    }),
+                                            )
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("profile-menu")
+                                .xsmall()
+                                .ghost()
+                                .dropdown_caret(true)
+                                .label(profile_name.clone())
+                                .tooltip("Profiles & InPrivate")
+                                .dropdown_menu_with_anchor(Anchor::TopRight, {
+                                    let entity = app_entity.clone();
+                                    let current = profile_name.clone();
+                                    let profs = profiles.clone();
+                                    move |menu, _, _| {
+                                        let mut m = menu.min_w(px(210.0)).label("Browsing Mode");
+                                        let e_priv = entity.clone();
+                                        m = m.item(
+                                            PopupMenuItem::new("New InPrivate Tab (Ctrl+Shift+N)")
+                                                .icon(IconName::EyeOff)
+                                                .on_click(move |_, window, cx| {
+                                                    e_priv.update(cx, |this, cx| {
+                                                        this.open_inprivate_tab(
+                                                            "https://duckduckgo.com".to_string(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        );
+                                        m = m.separator().label("Profiles");
+                                        for p in &profs {
+                                            let p_name = p.clone();
+                                            let e = entity.clone();
+                                            m = m.item(
+                                                PopupMenuItem::new(p_name.clone())
+                                                    .checked(p_name == current)
+                                                    .on_click(move |_, _, cx| {
+                                                        e.update(cx, |this, cx| {
+                                                            this.switch_profile_preference(
+                                                                p_name.clone(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        if !profs.iter().any(|p| p.eq_ignore_ascii_case("Work")) {
+                                            let e_work = entity.clone();
+                                            m = m.item(
+                                                PopupMenuItem::new("+ Create 'Work' Profile")
+                                                    .on_click(move |_, _, cx| {
+                                                        e_work.update(cx, |this, cx| {
+                                                            this.switch_profile_preference(
+                                                                "Work".to_string(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        let e_edge = entity.clone();
+                                        m.separator().item(
+                                            PopupMenuItem::new("Continue from Microsoft Edge...")
+                                                .icon(IconName::Download)
+                                                .on_click(move |_, _, cx| {
+                                                    e_edge.update(cx, |this, cx| {
+                                                        this.inspector_open = true;
+                                                        this.inspector_tab = InspectorTab::Settings;
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                    }
+                                }),
                         )
                         .child(
                             Button::new("toggle-theme")
@@ -2593,6 +3725,424 @@ impl BrowserApp {
         )
     }
 
+    fn render_new_tab_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let app_logo = self.app_logo.clone();
+        let engine = self.settings.search_engine;
+        let app_entity = cx.entity().clone();
+        let show_edge_banner = !self.settings.edge_import_dismissed;
+        let playground_url = self.playground_url.clone();
+
+        let hour = chrono::Local::now().hour();
+        let greeting = if hour < 12 {
+            "Good morning"
+        } else if hour < 18 {
+            "Good afternoon"
+        } else {
+            "Good evening"
+        };
+
+        // Build speed-dial items: user bookmarks first, then top visited history, else curated starter sites.
+        let mut tiles: Vec<(String, String, &'static str)> = Vec::new();
+        for bm in self.settings.bookmarks.iter().take(8) {
+            tiles.push((bm.title.clone(), bm.url.clone(), "Bookmark"));
+        }
+        if tiles.len() < 8 {
+            for entry in self.history.top_sites(12) {
+                if tiles.len() >= 8 {
+                    break;
+                }
+                if !tiles.iter().any(|(_, u, _)| u == &entry.url) {
+                    tiles.push((entry.title.clone(), entry.url.clone(), "Frequent"));
+                }
+            }
+        }
+        if tiles.is_empty() {
+            tiles = vec![
+                ("GitHub".into(), "https://github.com".into(), "Starter"),
+                ("Hacker News".into(), "https://news.ycombinator.com".into(), "Starter"),
+                ("MDN Web Docs".into(), "https://developer.mozilla.org".into(), "Starter"),
+                ("Wikipedia".into(), "https://en.wikipedia.org".into(), "Starter"),
+                ("Rust Docs".into(), "https://docs.rs".into(), "Starter"),
+                ("W3C WebMCP".into(), "https://github.com/webmachinelearning/webmcp".into(), "WebMCP"),
+            ];
+        }
+
+        let recent_closed: Vec<ClosedTab> = self
+            .closed_tabs
+            .iter()
+            .rev()
+            .take(4)
+            .cloned()
+            .collect();
+
+        div()
+            .id("new-tab-page-scroll")
+            .absolute()
+            .inset_0()
+            .overflow_y_scroll()
+            .bg(theme.background)
+            .flex()
+            .flex_col()
+            .items_center()
+            .px_8()
+            .py(px(28.0))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(740.0))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    // Hero brand header
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(img(app_logo).size(px(36.0)).rounded_lg())
+                                    .child(
+                                        div()
+                                            .text_2xl()
+                                            .font_semibold()
+                                            .text_color(theme.foreground)
+                                            .child(greeting),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Browse the web with Microsoft Edge WebView2, WebMCP, and your embedded AI agent."),
+                            ),
+                    )
+                    // Centered Smart Omnibox search card
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .p_2()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.sidebar)
+                            .shadow_sm()
+                            .child(
+                                Button::new("ntp-engine-picker")
+                                    .small()
+                                    .ghost()
+                                    .dropdown_caret(true)
+                                    .icon(IconName::Search)
+                                    .label(engine.label())
+                                    .dropdown_menu_with_anchor(Anchor::TopLeft, {
+                                        let entity = app_entity.clone();
+                                        move |menu, _, _| {
+                                            let mut m = menu.min_w(px(170.0)).label("Search Engine");
+                                            for eng in SearchEngine::ALL {
+                                                let e = entity.clone();
+                                                m = m.item(
+                                                    PopupMenuItem::new(eng.label())
+                                                        .checked(engine == eng)
+                                                        .on_click(move |_, _, cx| {
+                                                            e.update(cx, |this, cx| {
+                                                                this.set_search_engine(eng, cx);
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            m
+                                        }
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.start_search_input).cleanable(true)),
+                            )
+                            .child(
+                                Button::new("ntp-search-go")
+                                    .small()
+                                    .primary()
+                                    .icon(IconName::ArrowRight)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let raw = this.start_search_input.read(cx).value().to_string();
+                                        this.start_search_input.update(cx, |s, cx| {
+                                            s.set_value(String::new(), window, cx);
+                                        });
+                                        this.navigate_active_to(&raw, window, cx);
+                                    })),
+                            ),
+                    )
+                    // Dismissible "Continue from Microsoft Edge" card
+                    .when(show_edge_banner, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .px_4()
+                                .py_3()
+                                .rounded_xl()
+                                .border_1()
+                                .border_color(theme.primary.opacity(0.35))
+                                .bg(theme.primary.opacity(0.08))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(32.0))
+                                                .rounded_lg()
+                                                .bg(theme.primary.opacity(0.16))
+                                                .text_color(theme.primary)
+                                                .child(Icon::new(IconName::Download).size(px(16.0))),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .text_color(theme.foreground)
+                                                        .child("Continue from Microsoft Edge"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Bring your Edge bookmarks, browsing history, and signed-in sessions into mcpbrowser."),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("ntp-edge-import-open")
+                                                .xsmall()
+                                                .primary()
+                                                .label("Import from Edge")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.inspector_open = true;
+                                                    this.inspector_tab = InspectorTab::Settings;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("ntp-edge-import-dismiss")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::X)
+                                                .tooltip("Dismiss")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.settings.edge_import_dismissed = true;
+                                                    this.save_settings();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
+                    // Speed Dial: Bookmarks & Top Sites
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme.muted_foreground)
+                                            .child(if !self.settings.bookmarks.is_empty() || !self.history.entries.is_empty() {
+                                                "BOOKMARKS & TOP SITES"
+                                            } else {
+                                                "QUICK LAUNCH"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(Kbd::label("Ctrl+K"))
+                                            .child("Command Palette"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .children(tiles.into_iter().enumerate().map(|(ix, (title, url, tag))| {
+                                        let nav_url = url.clone();
+                                        let host_label = url
+                                            .trim_start_matches("https://")
+                                            .trim_start_matches("http://")
+                                            .split('/')
+                                            .next()
+                                            .unwrap_or(&url)
+                                            .to_string();
+                                        div()
+                                            .id(SharedString::from(format!("ntp-tile-{ix}")))
+                                            .w(px(176.0))
+                                            .p_3()
+                                            .rounded_xl()
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .bg(theme.sidebar)
+                                            .hover(|s| s.border_color(theme.primary.opacity(0.6)).bg(theme.secondary.opacity(0.5)))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.navigate_active_to(&nav_url, window, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        Icon::new(if tag == "Bookmark" {
+                                                            IconName::Star
+                                                        } else {
+                                                            IconName::Globe
+                                                        })
+                                                        .size(px(14.0))
+                                                        .text_color(if tag == "Bookmark" {
+                                                            theme.warning
+                                                        } else {
+                                                            theme.primary
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(tag),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .text_color(theme.foreground)
+                                                    .truncate()
+                                                    .child(truncate_str(&title, 22)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .truncate()
+                                                    .child(truncate_str(&host_label, 24)),
+                                            )
+                                    })),
+                            ),
+                    )
+                    // Recently Closed Tabs
+                    .when(!recent_closed.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.muted_foreground)
+                                                .child("RECENTLY CLOSED"),
+                                        )
+                                        .child(
+                                            Button::new("ntp-reopen-last")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Reopen Last (Ctrl+Shift+T)")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.reopen_closed_tab(window, cx);
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .children(recent_closed.into_iter().enumerate().map(|(ix, closed)| {
+                                            let nav = closed.url.clone();
+                                            Button::new(SharedString::from(format!("ntp-closed-{ix}")))
+                                                .xsmall()
+                                                .outline()
+                                                .icon(IconName::RotateCw)
+                                                .label(truncate_str(&closed.title, 26))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.navigate_active_to(&nav, window, cx);
+                                                }))
+                                        })),
+                                ),
+                        )
+                    })
+                    // Subtle developer footer
+                    .child(
+                        div()
+                            .pt_4()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_4()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Profile: {}", self.profile_name))
+                            .child("·")
+                            .child(
+                                div()
+                                    .id("ntp-dev-fixture")
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(theme.foreground))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.navigate_active_to(&playground_url, window, cx);
+                                    }))
+                                    .child("Open WebMCP Test Fixture"),
+                            ),
+                    ),
+            )
+    }
+
     fn render_nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let active = self.active_tab();
@@ -2600,9 +4150,17 @@ impl BrowserApp {
         let can_fwd = active.is_some_and(|t| t.can_go_forward);
         let tool_count = active.map_or(0, |t| t.tools.len());
         let active_url = active.map(|t| t.url.clone()).unwrap_or_default();
+        let zoom_pct = active
+            .map(|t| (t.zoom_factor * 100.0).round() as i32)
+            .unwrap_or(100);
         let is_bookmarked = self.is_url_bookmarked(&active_url);
         let active_id = self.active_tab_id;
         let inspector_open = self.inspector_open;
+        let active_downloads = self
+            .downloads
+            .iter()
+            .filter(|d| d.state == DownloadState::InProgress)
+            .count();
 
         div()
             .flex()
@@ -2668,6 +4226,18 @@ impl BrowserApp {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .when(zoom_pct != 100, |d| {
+                        d.child(
+                            Button::new("btn-zoom-reset")
+                                .xsmall()
+                                .outline()
+                                .label(format!("{zoom_pct}%"))
+                                .tooltip("Reset Zoom (Ctrl+0)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.adjust_zoom(None, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("btn-bookmark-toggle")
                             .small()
@@ -2686,6 +4256,86 @@ impl BrowserApp {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_bookmark_active(cx);
+                            })),
+                    )
+                    .when(!self.settings.bookmarks.is_empty(), |d| {
+                        let app_entity = cx.entity().clone();
+                        let all_bms = self.settings.bookmarks.clone();
+                        let show_bar = self.settings.show_bookmarks_bar;
+                        d.child(
+                            Button::new("btn-nav-bookmarks-menu")
+                                .small()
+                                .ghost()
+                                .icon(IconName::FolderOpen)
+                                .tooltip(format!("All Favorites ({})", all_bms.len()))
+                                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                    let mut m = menu.min_w(px(260.0)).max_h(px(420.0));
+                                    let mut grouped: Vec<(String, Vec<Bookmark>)> = Vec::new();
+                                    for bm in &all_bms {
+                                        let folder = bm
+                                            .folder
+                                            .clone()
+                                            .unwrap_or_else(|| "Bookmarks".to_string());
+                                        if let Some((_, list)) =
+                                            grouped.iter_mut().find(|(name, _)| *name == folder)
+                                        {
+                                            list.push(bm.clone());
+                                        } else {
+                                            grouped.push((folder, vec![bm.clone()]));
+                                        }
+                                    }
+                                    for (folder_name, items) in grouped {
+                                        m = m.label(folder_name);
+                                        for bm in items.into_iter().take(25) {
+                                            let url = bm.url.clone();
+                                            let e = app_entity.clone();
+                                            m = m.item(
+                                                PopupMenuItem::new(truncate_str(&bm.title, 34))
+                                                    .icon(IconName::Globe)
+                                                    .on_click(move |_, window, cx| {
+                                                        e.update(cx, |this, cx| {
+                                                            this.navigate_active_to(
+                                                                &url, window, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                    }
+                                    let e_bar = app_entity.clone();
+                                    m.separator().item(
+                                        PopupMenuItem::new(if show_bar {
+                                            "Hide Favorites Bar (Ctrl+Shift+B)"
+                                        } else {
+                                            "Show Favorites Bar (Ctrl+Shift+B)"
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            e_bar.update(cx, |this, cx| {
+                                                this.settings.show_bookmarks_bar =
+                                                    !this.settings.show_bookmarks_bar;
+                                                this.save_settings();
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(
+                        Button::new("btn-downloads-toggle")
+                            .small()
+                            .ghost()
+                            .icon(
+                                Icon::new(IconName::Download).text_color(if active_downloads > 0 {
+                                    theme.primary
+                                } else {
+                                    theme.muted_foreground
+                                }),
+                            )
+                            .tooltip("Downloads (Ctrl+J)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.downloads_open = !this.downloads_open;
+                                cx.notify();
                             })),
                     )
                     .child(
@@ -2762,6 +4412,179 @@ impl BrowserApp {
                                 cx.notify();
                             })),
                     ),
+            )
+    }
+
+    fn render_find_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(36.0))
+            .px_3()
+            .gap_2()
+            .bg(theme.sidebar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w(px(320.0))
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size(px(13.0))
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(div().flex_1().child(Input::new(&self.find_input).small())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("find-prev")
+                            .xsmall()
+                            .outline()
+                            .label("Prev")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_find_in_page(true, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("find-next")
+                            .xsmall()
+                            .primary()
+                            .label("Next")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_find_in_page(false, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("find-close")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::X)
+                            .tooltip("Close (Esc)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_find_bar(cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_downloads_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let items = self.downloads.clone();
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .bg(theme.sidebar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child("DOWNLOADS"),
+                    )
+                    .when(items.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("No downloads in this session yet."),
+                        )
+                    })
+                    .children(items.into_iter().take(5).enumerate().map(|(ix, dl)| {
+                        let open_path = dl.path.clone();
+                        let reveal_path = dl.path.clone();
+                        let status_text = match dl.state {
+                            DownloadState::Completed => "Done".to_string(),
+                            DownloadState::Interrupted => "Interrupted".to_string(),
+                            DownloadState::InProgress => {
+                                if dl.total_bytes > 0 {
+                                    let pct = ((dl.received_bytes * 100) / dl.total_bytes).clamp(0, 100);
+                                    format!("{pct}%")
+                                } else {
+                                    format!("{} KB", dl.received_bytes / 1024)
+                                }
+                            }
+                        };
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.background)
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_medium()
+                                    .text_color(theme.foreground)
+                                    .child(truncate_str(&dl.filename, 24)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(match dl.state {
+                                        DownloadState::Completed => theme.success,
+                                        DownloadState::Interrupted => theme.danger,
+                                        DownloadState::InProgress => theme.primary,
+                                    })
+                                    .child(status_text),
+                            )
+                            .when(dl.state == DownloadState::Completed, |d| {
+                                d.child(
+                                    Button::new(SharedString::from(format!("dl-open-{ix}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Open")
+                                        .on_click(move |_, _, _| {
+                                            Self::open_download_file(&open_path);
+                                        }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("dl-folder-{ix}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::FolderOpen)
+                                        .tooltip("Show in Folder")
+                                        .on_click(move |_, _, _| {
+                                            Self::reveal_download_in_folder(&reveal_path);
+                                        }),
+                                )
+                            })
+                    })),
+            )
+            .child(
+                Button::new("btn-close-downloads")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::X)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.downloads_open = false;
+                        cx.notify();
+                    })),
             )
     }
 
@@ -2886,6 +4709,28 @@ impl BrowserApp {
             .chat_history
             .iter()
             .map(|s| (s.id, s.title.clone(), s.agent.short_label(), s.entries.len()))
+            .collect();
+        let attached_chips: Vec<(TabId, String)> = self
+            .attached_tab_ids
+            .iter()
+            .filter_map(|tid| {
+                self.tabs
+                    .iter()
+                    .find(|t| t.id == *tid)
+                    .map(|t| (t.id, truncate_str(&t.title, 20)))
+            })
+            .collect();
+        let open_tabs_for_menu: Vec<(TabId, String, bool)> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_new_tab())
+            .map(|t| {
+                (
+                    t.id,
+                    truncate_str(&t.title, 24),
+                    self.attached_tab_ids.contains(&t.id),
+                )
+            })
             .collect();
 
         div()
@@ -3032,6 +4877,7 @@ impl BrowserApp {
                                                     .on_click(move |_, _, cx| {
                                                         e.update(cx, |this, cx| {
                                                             this.chat_history.clear();
+                                                            this.save_chat_history();
                                                             cx.notify();
                                                         });
                                                     }),
@@ -3224,7 +5070,7 @@ impl BrowserApp {
                                     .text_sm()
                                     .font_semibold()
                                     .text_color(theme.foreground)
-                                    .child("WebMCP Agent Assistant"),
+                                    .child("AI Browser Assistant"),
                             )
                             .child(
                                 div()
@@ -3232,12 +5078,35 @@ impl BrowserApp {
                                     .text_center()
                                     .text_color(theme.muted_foreground)
                                     .child(if is_connected {
-                                        "Connected to the active webpage. Try one of these:"
+                                        "Connected to your open tabs & WebMCP tools. Try one of these:"
                                     } else {
                                         "Pick an agent above and send a prompt — it connects automatically."
                                     }),
                             )
-                            .child(
+                            .child({
+                                let has_webmcp = self
+                                    .active_tab()
+                                    .is_some_and(|t| !t.tools.is_empty());
+                                let (p1_lbl, p1_txt, p2_lbl, p2_txt, p3_lbl, p3_txt) = if has_webmcp
+                                {
+                                    (
+                                        "Discover & explain this page's WebMCP tools",
+                                        "Inspect the active webpage's WebMCP tools and explain what actions you can perform here.",
+                                        "Summarize this page & key data",
+                                        "Read the active webpage and summarize its key information in a clean table.",
+                                        "Run a read-only WebMCP query",
+                                        "Use a read-only WebMCP tool on this page to retrieve the current data and summarize it.",
+                                    )
+                                } else {
+                                    (
+                                        "Summarize this webpage",
+                                        "Use browser_read_page to read the active webpage and summarize the key takeaways concisely.",
+                                        "Extract important links & resources",
+                                        "Use browser_extract_links on the active page and group the most useful links.",
+                                        "Compare my open tabs",
+                                        "List my open tabs with browser_list_tabs and compare what is open across them.",
+                                    )
+                                };
                                 div()
                                     .flex()
                                     .flex_col()
@@ -3248,10 +5117,10 @@ impl BrowserApp {
                                         Button::new("quick-prompt-1")
                                             .small()
                                             .outline()
-                                            .label("Filter headphones under $400")
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                            .label(p1_lbl)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.send_agent_prompt(
-                                                    Some("Use the active webpage's WebMCP tools to filter headphones under $400 and summarize the results in a neat table.".into()),
+                                                    Some(p1_txt.into()),
                                                     window,
                                                     cx,
                                                 );
@@ -3261,10 +5130,10 @@ impl BrowserApp {
                                         Button::new("quick-prompt-2")
                                             .small()
                                             .outline()
-                                            .label("Add Oslo ANC to cart & check total")
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                            .label(p2_lbl)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.send_agent_prompt(
-                                                    Some("Add 2 units of SKU NA-BT400 to the shopping cart using WebMCP tools, then read the cart total.".into()),
+                                                    Some(p2_txt.into()),
                                                     window,
                                                     cx,
                                                 );
@@ -3274,16 +5143,16 @@ impl BrowserApp {
                                         Button::new("quick-prompt-3")
                                             .small()
                                             .outline()
-                                            .label("Search high-priority support tickets")
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                            .label(p3_lbl)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.send_agent_prompt(
-                                                    Some("Use the declarative search_support_tickets WebMCP form tool to find high-priority open tickets.".into()),
+                                                    Some(p3_txt.into()),
                                                     window,
                                                     cx,
                                                 );
                                             })),
-                                    ),
-                            ),
+                                    )
+                            }),
                     )
                     .into_any_element()
             } else {
@@ -3318,7 +5187,16 @@ impl BrowserApp {
                                             MessageContent::new().bubble(
                                                 Bubble::new()
                                                     .with_variant(BubbleVariant::Tinted)
-                                                    .child(div().text_sm().child(text)),
+                                                    .child(
+                                                        TextView::markdown(
+                                                            SharedString::from(format!(
+                                                                "user-md-{id}"
+                                                            )),
+                                                            text,
+                                                        )
+                                                        .selectable(true)
+                                                        .text_sm(),
+                                                    ),
                                             ),
                                         ),
                                 )
@@ -3385,10 +5263,10 @@ impl BrowserApp {
                                                         } else {
                                                             IconName::Copy
                                                         })
-                                                        .tooltip(if is_copied {
+                                                        .label(if is_copied {
                                                             "Copied"
                                                         } else {
-                                                            "Copy Markdown"
+                                                            "Copy"
                                                         })
                                                         .on_click(move |_, _, cx| {
                                                             cx.write_to_clipboard(
@@ -3411,7 +5289,7 @@ impl BrowserApp {
                                                             .ghost()
                                                             .icon(IconName::RotateCw)
                                                             .disabled(is_busy)
-                                                            .tooltip("Retry prompt")
+                                                            .tooltip("Retry")
                                                             .on_click(move |_, window, cx| {
                                                                 let p = prompt.clone();
                                                                 entity_retry.update(
@@ -3740,6 +5618,37 @@ impl BrowserApp {
                             .border_1()
                             .border_color(theme.border)
                             .bg(theme.background)
+                            .when(!attached_chips.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .pb_1()
+                                        .children(attached_chips.into_iter().map(|(tid, title)| {
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "attached-tab-{}",
+                                                    tid.0
+                                                )))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .bg(theme.primary.opacity(0.14))
+                                                .text_color(theme.primary)
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_attached_tab(tid, cx);
+                                                }))
+                                                .child(format!("@Tab {}: {title}", tid.0))
+                                                .child(Icon::new(IconName::X).size(px(10.0)))
+                                        })),
+                                )
+                            })
                             .child(
                                 Textarea::new(&self.prompt_input)
                                     .appearance(false)
@@ -3766,17 +5675,20 @@ impl BrowserApp {
                                                     .xsmall()
                                                     .ghost()
                                                     .icon(IconName::Plus)
-                                                    .tooltip("Actions & Agents")
+                                                    .tooltip("Actions, @tab Context & Agents")
                                                     .dropdown_menu_with_anchor(
                                                         Anchor::BottomLeft,
                                                         {
                                                             let entity = app_entity.clone();
+                                                            let tab_choices =
+                                                                open_tabs_for_menu.clone();
                                                             move |menu, _, _| {
                                                                 let e_new = entity.clone();
                                                                 let e_scan = entity.clone();
                                                                 let e_tools = entity.clone();
                                                                 let mut m = menu
-                                                                    .min_w(px(210.0))
+                                                                    .min_w(px(220.0))
+                                                                    .max_h(px(380.0))
                                                                     .item(
                                                                         PopupMenuItem::new(
                                                                             "New Chat",
@@ -3830,9 +5742,38 @@ impl BrowserApp {
                                                                                 );
                                                                             },
                                                                         ),
-                                                                    )
-                                                                    .separator()
-                                                                    .label("AI Agent");
+                                                                    );
+                                                                if !tab_choices.is_empty() {
+                                                                    m = m
+                                                                        .separator()
+                                                                        .label("Attach Tab Context (@tab)");
+                                                                    for (tid, ttitle, attached) in
+                                                                        &tab_choices
+                                                                    {
+                                                                        let tid = *tid;
+                                                                        let e = entity.clone();
+                                                                        m = m.item(
+                                                                            PopupMenuItem::new(
+                                                                                format!(
+                                                                                    "@Tab {}: {ttitle}",
+                                                                                    tid.0
+                                                                                ),
+                                                                            )
+                                                                            .checked(*attached)
+                                                                            .on_click(
+                                                                                move |_, _, cx| {
+                                                                                    e.update(
+                                                                                        cx,
+                                                                                        |this, cx| {
+                                                                                            this.toggle_attached_tab(tid, cx);
+                                                                                        },
+                                                                                    );
+                                                                                },
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                }
+                                                                m = m.separator().label("AI Agent");
                                                                 for kind in all_agents {
                                                                     let e = entity.clone();
                                                                     m = m.item(
@@ -4993,6 +6934,11 @@ impl BrowserApp {
         let saved_notice = self.settings_saved_notice.clone();
         let mcp_url = self.mcp_hub.endpoint_url().to_string();
         let mcp_json = self.mcp_hub.mcp_json_snippet();
+        let handoff_url = self.mcp_hub.handoff_url().to_string();
+        let handoff_token = self.mcp_hub.handoff_token().to_string();
+        let edge_profiles = self.edge_profiles.clone();
+        let selected_edge_idx = self.selected_edge_profile_idx;
+        let edge_import_status = self.edge_import_status.clone();
         let copied_notice = self.copied_notice.clone();
 
         div()
@@ -5003,6 +6949,295 @@ impl BrowserApp {
             .overflow_y_scroll()
             .p_3()
             .gap_3()
+            // Section -1: Continue from Microsoft Edge
+            .child(
+                div()
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.primary.opacity(0.35))
+                    .bg(theme.background)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.primary)
+                                    .child("CONTINUE FROM MICROSOFT EDGE"),
+                            )
+                            .child(
+                                Button::new("btn-refresh-edge")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::RefreshCw)
+                                    .tooltip("Re-scan Edge profiles")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.edge_profiles = edge_import::discover_edge_profiles();
+                                        this.selected_edge_profile_idx = 0;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Step 1 imports Bookmarks & History from Edge. Because Edge encrypts logins with Windows v20 App-Bound Encryption, Step 2 uses the 1-click Edge Companion Extension to sync 100% of your logins (YouTube, Google, GitHub, M365) at once."),
+                    )
+                    .when(!edge_profiles.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(edge_profiles.iter().enumerate().map(|(ix, prof)| {
+                                    let label = if let Some(user) = &prof.user_name {
+                                        format!("{} ({})", prof.display_name, truncate_str(user, 18))
+                                    } else {
+                                        prof.display_name.clone()
+                                    };
+                                    Button::new(SharedString::from(format!("edge-prof-{ix}")))
+                                        .xsmall()
+                                        .when(ix == selected_edge_idx, |b| b.primary())
+                                        .when(ix != selected_edge_idx, |b| b.outline())
+                                        .label(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selected_edge_profile_idx = ix;
+                                            cx.notify();
+                                        }))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    Button::new("btn-run-edge-import")
+                                        .xsmall()
+                                        .primary()
+                                        .icon(IconName::Download)
+                                        .label("1. Import Bookmarks & History")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_edge_profile_import(cx);
+                                        })),
+                                )
+                                .when(!self.settings.bookmarks.is_empty(), |row| {
+                                    row.child(
+                                        Button::new("btn-clear-all-bookmarks")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Clear Bookmarks")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.bookmarks.clear();
+                                                this.save_settings();
+                                                this.set_status_toast(
+                                                    "Cleared all saved bookmarks",
+                                                    false,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(edge_profiles.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("No Microsoft Edge profile directory detected in %LOCALAPPDATA%."),
+                        )
+                    })
+                    .when_some(edge_import_status, |d, note| {
+                        d.child(
+                            div()
+                                .p_2()
+                                .rounded_md()
+                                .bg(theme.secondary.opacity(0.6))
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(note),
+                        )
+                    })
+                    // Step 2: Live Edge Companion Extension (Sync ALL logins in 1 click)
+                    .child(
+                        div()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme.foreground)
+                                    .child("2. Sync ALL Edge Logins (1-Time Extension Setup)"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!(
+                                        "Load the extension folder in edge://extensions (Developer Mode), paste the persistent token once (server {}), and click 'Sync ALL Edge Logins'.",
+                                        handoff_url
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("btn-copy-handoff-token")
+                                            .xsmall()
+                                            .primary()
+                                            .icon(IconName::Copy)
+                                            .label("Copy Pairing Token")
+                                            .on_click(cx.listener({
+                                                let tok = handoff_token.clone();
+                                                move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                                        tok.clone(),
+                                                    ));
+                                                    this.set_status_toast(
+                                                        "Copied persistent Pairing Token",
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-open-ext-folder")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::FolderOpen)
+                                            .label("Extension Folder")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_extension_folder(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-copy-handoff-url")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Copy)
+                                            .label("Copy Server URL")
+                                            .on_click(cx.listener({
+                                                let url = handoff_url.clone();
+                                                move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                                        url.clone(),
+                                                    ));
+                                                    this.set_status_toast(
+                                                        "Copied local handoff server URL",
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // Manual Cookie Paste (JSON or Netscape cookies.txt)
+                    .child(
+                        div()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Or paste Cookie JSON / Netscape cookies.txt"),
+                            )
+                            .child(Textarea::new(&self.cookie_paste_input).small().h(px(56.0)))
+                            .child(
+                                Button::new("btn-paste-cookies")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Inject Pasted Cookies")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.import_pasted_cookies(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Section 0: General & Smart Omnibox
+            .child(
+                div()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(theme.background)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child("GENERAL & OMNIBOX"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Default Search Engine"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(SearchEngine::ALL.into_iter().map(|eng| {
+                                let is_sel = self.settings.search_engine == eng;
+                                Button::new(SharedString::from(format!("set-eng-{}", eng.label())))
+                                    .xsmall()
+                                    .when(is_sel, |b| b.primary())
+                                    .when(!is_sel, |b| b.outline())
+                                    .label(eng.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_search_engine(eng, cx);
+                                    }))
+                            })),
+                    )
+                    .child(
+                        Switch::new("set-restore-session")
+                            .small()
+                            .checked(self.settings.restore_session)
+                            .label("Restore previous tabs on startup")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.settings.restore_session = *checked;
+                                this.save_settings();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Switch::new("set-show-bookmarks-bar")
+                            .small()
+                            .checked(self.settings.show_bookmarks_bar)
+                            .label("Show Favorites Bar (Ctrl+Shift+B)")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.settings.show_bookmarks_bar = *checked;
+                                this.save_settings();
+                                cx.notify();
+                            })),
+                    ),
+            )
             // Section 1: Appearance & WebMCP Engine
             .child(
                 div()
@@ -5064,14 +7299,33 @@ impl BrowserApp {
                         )
                     })
                     .child(
-                        Button::new("btn-cdp-probe")
-                            .xsmall()
-                            .outline()
-                            .icon(IconName::Activity)
-                            .label("Probe Native WebMCP via CDP")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.run_cdp_webmcp_probe(cx);
-                            })),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(
+                                Button::new("btn-cdp-probe")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::Activity)
+                                    .label("Probe Native WebMCP")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_cdp_webmcp_probe(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-open-test-fixture")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Compass)
+                                    .label("Open WebMCP Test Fixture")
+                                    .on_click(cx.listener({
+                                        let url = self.playground_url.clone();
+                                        move |this, _, window, cx| {
+                                            this.navigate_active_to(&url, window, cx);
+                                        }
+                                    })),
+                            ),
                     )
                     .when_some(cdp_output, |d, out| {
                         d.child(
@@ -5391,57 +7645,115 @@ impl BrowserApp {
 
     fn render_bookmarks_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let bookmarks = self.settings.bookmarks.clone();
+        let app_entity = cx.entity().clone();
+        let bar_items: Vec<Bookmark> = self
+            .settings
+            .bookmarks
+            .iter()
+            .filter(|b| b.on_bar)
+            .take(10)
+            .cloned()
+            .collect();
+        let all_bookmarks = self.settings.bookmarks.clone();
+        let total_count = all_bookmarks.len();
 
         div()
             .flex()
             .items_center()
+            .justify_between()
             .h(px(28.0))
             .px_3()
-            .gap_1()
+            .gap_2()
             .bg(theme.background)
             .border_b_1()
             .border_color(theme.border)
             .overflow_hidden()
-            .children(bookmarks.into_iter().enumerate().map(|(ix, bm)| {
-                let url_nav = bm.url.clone();
-                let url_rm = bm.url.clone();
-                let label = truncate_str(&bm.title, 26);
-
+            .child(
                 div()
-                    .id(SharedString::from(format!("bm-chip-{ix}")))
                     .flex()
                     .items_center()
                     .gap_1()
-                    .px_2()
-                    .py(px(2.0))
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .hover(|s| s.bg(theme.secondary).text_color(theme.foreground))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.navigate_active_to(&url_nav, window, cx);
-                    }))
-                    .child(
-                        Icon::new(IconName::Star)
-                            .size(px(11.0))
-                            .text_color(theme.warning),
-                    )
-                    .child(label)
-                    .child(
+                    .min_w_0()
+                    .overflow_hidden()
+                    .children(bar_items.into_iter().enumerate().map(|(ix, bm)| {
+                        let url_nav = bm.url.clone();
+                        let label = truncate_str(&bm.title, 22);
+
                         div()
-                            .id(SharedString::from(format!("bm-rm-{ix}")))
-                            .p(px(1.0))
-                            .rounded_sm()
-                            .hover(|s| s.bg(theme.danger.opacity(0.2)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.remove_bookmark(&url_rm, cx);
+                            .id(SharedString::from(format!("bm-chip-{ix}")))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .hover(|s| s.bg(theme.secondary).text_color(theme.foreground))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.navigate_active_to(&url_nav, window, cx);
                             }))
-                            .child(Icon::new(IconName::X).size(px(10.0))),
-                    )
-            }))
+                            .child(
+                                Icon::new(IconName::Star)
+                                    .size(px(11.0))
+                                    .text_color(theme.warning),
+                            )
+                            .child(label)
+                    })),
+            )
+            .child(
+                Button::new("btn-all-bookmarks-menu")
+                    .xsmall()
+                    .ghost()
+                    .dropdown_caret(true)
+                    .icon(IconName::FolderOpen)
+                    .label(format!("Favorites ({total_count})"))
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        let mut m = menu.min_w(px(260.0)).max_h(px(420.0));
+                        let mut grouped: Vec<(String, Vec<Bookmark>)> = Vec::new();
+                        for bm in &all_bookmarks {
+                            let folder = bm
+                                .folder
+                                .clone()
+                                .unwrap_or_else(|| "Bookmarks".to_string());
+                            if let Some((_, list)) =
+                                grouped.iter_mut().find(|(name, _)| *name == folder)
+                            {
+                                list.push(bm.clone());
+                            } else {
+                                grouped.push((folder, vec![bm.clone()]));
+                            }
+                        }
+                        for (folder_name, items) in grouped {
+                            m = m.label(folder_name);
+                            for bm in items.into_iter().take(25) {
+                                let url = bm.url.clone();
+                                let e = app_entity.clone();
+                                m = m.item(
+                                    PopupMenuItem::new(truncate_str(&bm.title, 34))
+                                        .icon(IconName::Globe)
+                                        .on_click(move |_, window, cx| {
+                                            e.update(cx, |this, cx| {
+                                                this.navigate_active_to(&url, window, cx);
+                                            });
+                                        }),
+                                );
+                            }
+                        }
+                        let e_hide = app_entity.clone();
+                        m.separator().item(
+                            PopupMenuItem::new("Hide Favorites Bar (Ctrl+Shift+B)")
+                                .on_click(move |_, _, cx| {
+                                    e_hide.update(cx, |this, cx| {
+                                        this.settings.show_bookmarks_bar = false;
+                                        this.save_settings();
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    }),
+            )
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5449,13 +7761,15 @@ impl BrowserApp {
         let tab = self.active_tab();
         let origin_label = tab
             .map(|t| {
-                if !t.origin.is_empty() {
+                if t.is_new_tab() {
+                    "New Tab".to_string()
+                } else if !t.origin.is_empty() {
                     t.origin.clone()
                 } else {
                     t.url.clone()
                 }
             })
-            .unwrap_or_else(|| "about:blank".to_string());
+            .unwrap_or_else(|| "New Tab".to_string());
         let is_https = tab.is_some_and(|t| t.url.starts_with("https://"));
         let native_active = self
             .webview_host
@@ -5674,18 +7988,10 @@ impl BrowserApp {
             action_matrix.push(actions);
         }
 
-        // Section: Bookmarks & Playground
-        {
-            let mut group = CommandGroup::new().label("Bookmarks & Pages");
+        // Section: Bookmarks
+        if !self.settings.bookmarks.is_empty() {
+            let mut group = CommandGroup::new().label("Bookmarks");
             let mut actions = Vec::new();
-            group = group.item(
-                CommandItem::new()
-                    .label("Open WebMCP Playground (Nordic Audio Studio)")
-                    .icon(IconName::Compass)
-                    .keywords(["playground", "fixture", "demo", "nordic"]),
-            );
-            actions.push(PaletteAction::NavigateUrl(self.playground_url.clone()));
-
             for bm in &self.settings.bookmarks {
                 group = group.item(
                     CommandItem::new()
@@ -5694,6 +8000,68 @@ impl BrowserApp {
                         .keywords([bm.url.clone(), "bookmark".into()]),
                 );
                 actions.push(PaletteAction::NavigateUrl(bm.url.clone()));
+            }
+            command = command.group(group);
+            action_matrix.push(actions);
+        }
+
+        // Section: Browsing History
+        let top_history = self.history.search("", 8);
+        if !top_history.is_empty() {
+            let mut group = CommandGroup::new().label("History");
+            let mut actions = Vec::new();
+            for item in top_history {
+                group = group.item(
+                    CommandItem::new()
+                        .label(format!(
+                            "{} ({})",
+                            truncate_str(&item.title, 34),
+                            truncate_str(&item.url, 34)
+                        ))
+                        .icon(IconName::Globe)
+                        .keywords([item.url.clone(), "history".into()]),
+                );
+                actions.push(PaletteAction::NavigateUrl(item.url.clone()));
+            }
+            command = command.group(group);
+            action_matrix.push(actions);
+        }
+
+        // Section: Saved AI Chats
+        if !self.chat_history.is_empty() {
+            let mut group = CommandGroup::new().label("Saved AI Chats");
+            let mut actions = Vec::new();
+            for chat in self.chat_history.iter().take(6) {
+                group = group.item(
+                    CommandItem::new()
+                        .label(format!(
+                            "{} · {} ({} msgs)",
+                            chat.title,
+                            chat.agent.short_label(),
+                            chat.entries.len()
+                        ))
+                        .icon(IconName::Bot)
+                        .keywords(["chat", "history", "session"]),
+                );
+                actions.push(PaletteAction::RestoreChat(chat.id));
+            }
+            command = command.group(group);
+            action_matrix.push(actions);
+        }
+
+        // Section: Search Engine
+        {
+            let mut group = CommandGroup::new().label("Search Engine");
+            let mut actions = Vec::new();
+            for eng in SearchEngine::ALL {
+                group = group.item(
+                    CommandItem::new()
+                        .label(format!("Search with {}", eng.label()))
+                        .icon(IconName::Search)
+                        .checked(self.settings.search_engine == eng)
+                        .keywords(["search", "engine", eng.label()]),
+                );
+                actions.push(PaletteAction::SetSearchEngine(eng));
             }
             command = command.group(group);
             action_matrix.push(actions);
@@ -5768,6 +8136,42 @@ impl BrowserApp {
                     PaletteAction::NewTab,
                 ),
                 (
+                    "New InPrivate Tab (Ctrl+Shift+N)".to_string(),
+                    IconName::EyeOff,
+                    vec!["private", "incognito", "inprivate", "tab"],
+                    PaletteAction::NewInPrivateTab,
+                ),
+                (
+                    "Reopen Closed Tab (Ctrl+Shift+T)".to_string(),
+                    IconName::RotateCw,
+                    vec!["reopen", "undo", "closed", "tab"],
+                    PaletteAction::ReopenClosedTab,
+                ),
+                (
+                    "Find in Page (Ctrl+F)".to_string(),
+                    IconName::Search,
+                    vec!["find", "search", "page"],
+                    PaletteAction::FindInPage,
+                ),
+                (
+                    "Toggle Downloads (Ctrl+J)".to_string(),
+                    IconName::Download,
+                    vec!["downloads", "files"],
+                    PaletteAction::ToggleDownloads,
+                ),
+                (
+                    "Open Settings & Edge Import".to_string(),
+                    IconName::Settings,
+                    vec!["settings", "edge", "import", "cookies", "bookmarks"],
+                    PaletteAction::OpenSettings,
+                ),
+                (
+                    "Open Built-in WebMCP Test Fixture".to_string(),
+                    IconName::Compass,
+                    vec!["fixture", "playground", "webmcp", "test", "demo"],
+                    PaletteAction::NavigateUrl(self.playground_url.clone()),
+                ),
+                (
                     "Toggle Bookmark for Current Page".to_string(),
                     IconName::Star,
                     vec!["bookmark", "star", "favorite"],
@@ -5778,6 +8182,12 @@ impl BrowserApp {
                     IconName::PanelRightClose,
                     vec!["sidebar", "dock", "panel"],
                     PaletteAction::ToggleDock,
+                ),
+                (
+                    "Toggle Favorites Bar (Ctrl+Shift+B)".to_string(),
+                    IconName::Star,
+                    vec!["bookmarks", "favorites", "bar"],
+                    PaletteAction::ToggleBookmarksBar,
                 ),
                 (
                     "Rescan Page WebMCP Tools".to_string(),
@@ -5903,11 +8313,15 @@ impl Render for BrowserApp {
         let host_error = self.host_error.clone();
         let env_ready = self.env_ready;
 
+        let is_new_tab = self.active_tab_is_new_tab();
         let viewport_panel = div()
             .relative()
             .size_full()
             .bg(theme.background)
             .child(WebViewViewport::new(webview_host))
+            .when(is_new_tab, |this| {
+                this.child(self.render_new_tab_page(cx))
+            })
             .when_some(host_error, |this, err| {
                 this.child(
                     div()
@@ -5930,7 +8344,7 @@ impl Render for BrowserApp {
                         ),
                 )
             })
-            .when(!env_ready && self.host_error.is_none(), |this| {
+            .when(!is_new_tab && !env_ready && self.host_error.is_none(), |this| {
                 this.child(
                     div()
                         .absolute()
@@ -5947,6 +8361,13 @@ impl Render for BrowserApp {
         div()
             .key_context("Browser")
             .track_focus(&self.root_focus)
+            // Capture-phase hook: fires BEFORE Textarea/Input/TextView can stop propagation,
+            // guaranteeing Win32 keyboard focus returns from WebView2 to GPUI on every GPUI click.
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                if let Some(host) = &this.webview_host {
+                    host.focus_host_window();
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.handle_shortcut(BrowserShortcut::CommandPalette, window, cx);
             }))
@@ -5955,6 +8376,12 @@ impl Render for BrowserApp {
             }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 this.handle_shortcut(BrowserShortcut::NewTab, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewInPrivateTab, window, cx| {
+                this.handle_shortcut(BrowserShortcut::NewInPrivateTab, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
+                this.handle_shortcut(BrowserShortcut::ReopenClosedTab, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 this.handle_shortcut(BrowserShortcut::CloseTab, window, cx);
@@ -6001,6 +8428,21 @@ impl Render for BrowserApp {
             .on_action(cx.listener(|this, _: &ReloadPage, window, cx| {
                 this.handle_shortcut(BrowserShortcut::Reload, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &FindInPage, window, cx| {
+                this.handle_shortcut(BrowserShortcut::FindInPage, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDownloads, window, cx| {
+                this.handle_shortcut(BrowserShortcut::Downloads, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
+                this.handle_shortcut(BrowserShortcut::ZoomIn, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
+                this.handle_shortcut(BrowserShortcut::ZoomOut, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, window, cx| {
+                this.handle_shortcut(BrowserShortcut::ZoomReset, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusAgentChat, window, cx| {
                 this.handle_shortcut(BrowserShortcut::FocusAgent, window, cx);
             }))
@@ -6009,6 +8451,9 @@ impl Render for BrowserApp {
             }))
             .on_action(cx.listener(|this, _: &ToggleSideDock, window, cx| {
                 this.handle_shortcut(BrowserShortcut::ToggleDock, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBookmarksBar, window, cx| {
+                this.handle_shortcut(BrowserShortcut::ToggleBookmarksBar, window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenDevTools, window, cx| {
                 this.handle_shortcut(BrowserShortcut::OpenDevTools, window, cx);
@@ -6024,8 +8469,16 @@ impl Render for BrowserApp {
             .text_color(theme.foreground)
             .child(self.render_title_bar(cx))
             .child(self.render_nav_bar(cx))
-            .when(!self.settings.bookmarks.is_empty(), |d| {
-                d.child(self.render_bookmarks_bar(cx))
+            .when(
+                self.settings.show_bookmarks_bar
+                    && self.settings.bookmarks.iter().any(|b| b.on_bar),
+                |d| d.child(self.render_bookmarks_bar(cx)),
+            )
+            .when(self.find_bar_open, |d| {
+                d.child(self.render_find_bar(cx))
+            })
+            .when(self.downloads_open, |d| {
+                d.child(self.render_downloads_bar(cx))
             })
             .child(
                 div().flex_1().w_full().overflow_hidden().child(if self.inspector_open {
@@ -6087,6 +8540,7 @@ fn extract_cdp_eval_pretty(raw_json: &str) -> String {
 
 fn init_webview_host(
     window: &Window,
+    profile_name: &str,
     config: BridgeConfig,
 ) -> (
     Option<WebViewHost>,
@@ -6113,9 +8567,8 @@ fn init_webview_host(
         }
     };
 
-    let user_data_dir = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".mcpbrowser-userdata");
+    let user_data_dir = storage::webview_userdata_dir_for_profile(profile_name);
+    let _ = std::fs::create_dir_all(&user_data_dir);
 
     match WebViewHost::new(raw_hwnd, user_data_dir, config) {
         Ok((host, rx)) => (Some(host), None, Some(rx)),

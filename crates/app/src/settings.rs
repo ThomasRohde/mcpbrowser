@@ -6,20 +6,38 @@ use mcp_hub::TabExposurePolicy;
 use serde::{Deserialize, Serialize};
 use webmcp_protocol::BridgeConfig;
 
-/// A saved WebMCP site bookmark.
+use crate::omnibox::SearchEngine;
+use crate::storage;
+
+/// A saved site bookmark (created in mcpbrowser or imported from Microsoft Edge).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bookmark {
     pub title: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Whether this bookmark appears directly on the horizontal Favorites Bar.
+    #[serde(default)]
+    pub on_bar: bool,
 }
 
-/// Persistent user settings & origin-scoped permission memory stored in `.mcpbrowser-settings.json`.
+/// Persistent user settings & origin-scoped permission memory stored in `%LOCALAPPDATA%\mcpbrowser\Profiles\<profile>\settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     #[serde(default = "default_true")]
     pub dark_mode: bool,
+    #[serde(default)]
+    pub search_engine: SearchEngine,
+    #[serde(default = "default_true")]
+    pub restore_session: bool,
+    #[serde(default = "default_true")]
+    pub show_bookmarks_bar: bool,
+    #[serde(default = "default_profile_name")]
+    pub active_profile: String,
+    #[serde(default)]
+    pub edge_import_dismissed: bool,
     #[serde(default)]
     pub bridge_config: BridgeConfig,
     #[serde(default)]
@@ -44,6 +62,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_profile_name() -> String {
+    "Default".to_string()
+}
+
 fn default_agent_kind() -> AgentKind {
     if AgentKind::Antigravity.is_installed() {
         AgentKind::Antigravity
@@ -62,6 +84,11 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             dark_mode: true,
+            search_engine: SearchEngine::default(),
+            restore_session: true,
+            show_bookmarks_bar: true,
+            active_profile: default_profile_name(),
+            edge_import_dismissed: false,
             bridge_config: BridgeConfig::default(),
             tab_exposure_policy: TabExposurePolicy::ActiveTabOnly,
             auto_approve_readonly: true,
@@ -77,9 +104,7 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn default_path() -> PathBuf {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(".mcpbrowser-settings.json")
+        storage::settings_path_for_profile("Default")
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -90,6 +115,9 @@ impl AppSettings {
     }
 
     pub fn save_to(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, json);
         }
@@ -114,6 +142,8 @@ mod tests {
         s.bookmarks.push(Bookmark {
             title: "WebMCP Demo".into(),
             url: "https://demo.webmcp.dev".into(),
+            folder: Some("Favorites".into()),
+            on_bar: true,
         });
 
         let json = serde_json::to_string(&s).unwrap();

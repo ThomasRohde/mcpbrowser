@@ -8,6 +8,7 @@ license.workspace = true
 agent-host.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
+edge-import.workspace = true
 gpui-kit.workspace = true
 mcp-hub.workspace = true
 raw-window-handle.workspace = true

@@ -4,25 +4,37 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-15
+
+### Added
+- **Real Daily-Driver Browser Foundation:**
+  - Native GPU-rendered **New Tab / Start Page** (`mcpbrowser://newtab`) with time-of-day greeting, centered Smart Omnibox search card, dismissible **Continue from Microsoft Edge** banner, Bookmarks & Top Sites speed dial, and Recently Closed Tabs quick restore.
+  - **Smart Omnibox** distinguishing URLs, `localhost`, IPv4 addresses, and web search queries across **Google, DuckDuckGo, Bing, Perplexity, and Kagi**.
+  - Per-profile persistent storage under `%LOCALAPPDATA%\mcpbrowser\Profiles\<profile>\` (`settings.json`, `history.json`, `session.json`, `chats.json`, `webview-userdata/`) with automatic one-time migration from legacy `.mcpbrowser-settings.json`.
+  - **Session Restore** on startup and **`Ctrl+Shift+T` Closed-Tab Recovery**.
+- **Continue from Microsoft Edge (`edge-import` + `extensions/edge-handoff`):**
+  - Automatic **Windows OS Primary Account SSO** (`AllowSingleSignOnUsingOSPrimaryAccount = true`) for seamless Microsoft 365 / Entra ID sign-in.
+  - New `edge-import` crate discovering local Edge profiles (`Local State`), importing Bookmarks (preserving folders), shadow-copying SQLite History, decrypting DPAPI `v10` cookies into WebView2's `ICoreWebView2CookieManager`, and transparently reporting Edge 127+ `v20` App-Bound Encrypted cookies.
+  - **Bundled Manifest V3 Edge Companion Extension** (`extensions/edge-handoff/`) + authenticated localhost `POST /handoff` endpoint (`Bearer` pairing token) for 1-click transfer of any live Edge tab — including `HttpOnly` and `v20` cookies — straight into `mcpbrowser`.
+  - Clipboard / text importer supporting Cookie-Editor JSON and Netscape `cookies.txt` format.
+- **Everyday Browser Superpowers:**
+  - Real tab **Favicons** (`ICoreWebView2_15::GetFavicon`), live **Audio indicator & click-to-mute** (`ICoreWebView2_8`), **Pinned Tabs**, middle-click tab close, Duplicate / Close Other Tabs menu.
+  - **Per-Tab Zoom** (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`) with URL-bar zoom reset pill.
+  - **Find in Page** (`Ctrl+F`) inline bar with Next / Prev / Esc.
+  - **Download Manager** (`Ctrl+J`) hooked via `ICoreWebView2_4::add_DownloadStarting` with live progress, Open File, and Show in Folder.
+  - **Multi-Profile Switcher** & ephemeral **InPrivate Tabs** (`Ctrl+Shift+N`) via `ICoreWebView2Environment10::CreateCoreWebView2ControllerOptions`.
+- **Universal AI Browsing & Context Menu:**
+  - Built-in universal web tools (`browser_read_page`, `browser_get_selection`, `browser_extract_links`, `browser_capture_screenshot`) so every embedded AI agent works on *any* website, not only WebMCP-enabled pages.
+  - Native webpage right-click menu entries (**Ask AI Agent about selection** and **Summarize page with AI Agent**) via `ICoreWebView2_11::add_ContextMenuRequested`.
+  - **`@tab` multi-tab context chips** in the Agent composer for cross-tab comparisons.
+  - **Persistent AI Chat History** per profile (`chats.json`), searchable from `Ctrl+K`.
+- **v1.0.0 Packaging:**
+  - Lightweight Inno Setup 6 installer (`mcpbrowser-Setup-1.0.0-x64.exe`) bundling `extensions/edge-handoff/` and registering the per-user `mcpbrowser://` URI protocol handler while continuing to reuse the system Evergreen WebView2 Runtime.
+
+### Changed
+- Removed the `Playground` button from the TitleBar and switched startup from the demo Playground to the native New Tab / Start Page. The built-in WebMCP Test Fixture remains available under `Ctrl+K → Open Built-in WebMCP Test Fixture` and Settings.
+
 ## [0.1.0] - 2026-12-15
 
 ### Added
-- **Windows-Native GPU Browser Shell (`GPUI` + `gpui-kit` 1.0 + Edge WebView2):**
-  - Multi-tab browser reusing the system Evergreen Microsoft Edge WebView2 Runtime (no bundled Chromium).
-  - Custom frameless `TitleBar` with embedded app logo, Taskbar/Alt+Tab Win32 icon, and synced Dark / Light theme switching across GPUI, Windows DWM border, WebView2 `prefers-color-scheme`, and the built-in Playground.
-  - Persistent Bookmarks (`Ctrl+K` + URL-bar star + slim bookmark bar) and a 3-region bottom `StatusBar`.
-  - Global keyboard shortcuts (`Ctrl+K`, `Ctrl+L`/`Alt+D`, `Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`, `Ctrl+1..9`, `Alt+Left/Right`, `Ctrl+R`/`F5`, `Ctrl+I`, `Ctrl+Shift+I`, `Ctrl+B`, `F12`, `Esc`) forwarded cleanly from WebView2 via `AcceleratorKeyPressed`.
-- **Dual-Mode WebMCP Runtime (`webmcp-bridge-js` + `webview-host`):**
-  - Current W3C draft `document.modelContext.registerTool(..., { signal })`, `waitForToolsUntil`, `outputSchema`, `annotations.readOnlyHint`, and `client.requestUserInteraction`.
-  - Toggleable legacy `navigator.modelContext` compatibility (`provideContext`, `clearContext`, `unregisterTool`).
-  - Zero-JS declarative `<form toolname="..." tooldescription="..." toolautosubmit>` scanner with `SubmitEvent.agentInvoked` and `event.respondWith(...)`, plus in-page form highlighting.
-  - Optional `--enable-features=WebMCPTesting` native Chromium flag toggle and live CDP probing.
-- **Developer-Grade WebMCP Tools Inspector & Bundled Playground:**
-  - Bundled local **Nordic Audio Studio Playground** exercising imperative tools, declarative forms, `AbortSignal`, legacy compat, and in-page HITL confirmation modals.
-  - Auto-generated **Schema Form Mode** (`Input`, `Switch`, enum chips) alongside **Raw JSON Mode**, `tree-sitter-json` syntax-highlighted schemas and results, live **Conformance Scorecards**, and Markdown / JSON report export.
-- **Embedded Multi-Agent Workspace (`agent-host` + `mcp-hub`):**
-  - Supports **Antigravity (`agy acp --stdio`)**, **GitHub Copilot (`copilot --acp`)**, **Claude Code**, **OpenAI Codex**, **Direct LLM API** (OpenAI-compatible `/v1/chat/completions`), **Gemini CLI**, and **Custom ACP** profiles.
-  - Local `rmcp` Streamable HTTP MCP server (`127.0.0.1:<port>/mcp`) + built-in `--mcp-stdio-bridge` with `notifications/tools/list_changed` and Active-Tab / All-Tabs-Namespaced exposure policies.
-  - Antigravity/Codex-inspired spacious Agent panel with upward composer menus (Agent, live ACP Model / Thinking Level, Mode / Tool Safety), `Enter`-to-send / `Shift+Enter` newline, zero-friction auto-connect, `MessageScroller` auto-scroll, spring-animated `Collapsible` tool-call cards, inline HITL approval cards with persistent Origin Permission Memory, and Multi-Chat Session History.
-- **Lightweight Windows Packaging:**
-  - Single stripped `mcpbrowser.exe` GUI binary (no console window) and ~11 MB Inno Setup 6 Windows installer (`mcpbrowser-Setup-0.1.0-x64.exe`) with SHA-256 checksums.
+- Initial Windows-native GPU WebMCP test browser (`GPUI` + `gpui-kit` 1.0 + Edge WebView2), dual-mode WebMCP runtime, Tools Inspector & Schema Form Runner, embedded multi-agent workspace (Antigravity, GitHub Copilot, Claude Code, OpenAI Codex, Direct LLM API, Custom ACP), and lightweight Inno Setup 6 installer.

@@ -290,6 +290,41 @@ impl TraceEvent {
     }
 }
 
+/// SameSite attribute for a browser cookie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CookieSameSite {
+    None,
+    #[default]
+    Lax,
+    Strict,
+}
+
+/// Canonical browser cookie descriptor used by Edge import, companion extension handoff,
+/// and WebView2 `ICoreWebView2CookieManager` injection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieSpec {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    #[serde(default = "default_cookie_path")]
+    pub path: String,
+    /// Unix timestamp in seconds (fractional allowed), or `None` for a session cookie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_unix: Option<f64>,
+    #[serde(default)]
+    pub is_http_only: bool,
+    #[serde(default)]
+    pub is_secure: bool,
+    #[serde(default)]
+    pub same_site: CookieSameSite,
+}
+
+fn default_cookie_path() -> String {
+    "/".to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
