@@ -2429,6 +2429,8 @@ impl BrowserApp {
     }
 
     fn select_tool(&mut self, tool_name: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Every explicit selection (row, command palette, "Open in Tools") shows the form.
+        self.tool_runner_collapsed = false;
         let mut selected_desc = None;
         if let Some(tab) = self.active_tab_mut() {
             tab.selected_tool = Some(tool_name.clone());
@@ -8548,7 +8550,6 @@ impl BrowserApp {
                     this.tool_runner_collapsed = !this.tool_runner_collapsed;
                     cx.notify();
                 } else {
-                    this.tool_runner_collapsed = false;
                     this.select_tool(name.clone(), window, cx);
                 }
             }))
