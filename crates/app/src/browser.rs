@@ -37,8 +37,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 use webmcp_protocol::{
-    BridgeConfig, BridgeToHostMessage, HostToBridgeMessage, TabId, ToolDescriptor,
-    ToolInvocationResult, ToolSource, TraceEvent, TraceKind,
+    BridgeConfig, BridgeToHostMessage, CustomToolSpec, HostToBridgeMessage, TabId,
+    ToolContentBlock, ToolDescriptor, ToolInvocationResult, ToolSource, TraceEvent, TraceKind,
 };
 use webview_host::{
     BrowserShortcut, DownloadState, HostEvent, NativeMenuItem, PageContextAction, WebViewHost,
@@ -47,7 +47,10 @@ use webview_host::{
 use crate::omnibox::{SearchEngine, resolve_omnibox_input};
 use crate::report::WebMcpReport;
 use crate::settings::{AppSettings, Bookmark};
-use crate::storage::{self, HistoryEntry, HistoryStore, NEW_TAB_URL, SavedSession, SavedTab};
+use crate::storage::{
+    self, CustomToolSkillStore, CustomToolStore, HistoryEntry, HistoryStore, NEW_TAB_URL,
+    SavedSession, SavedTab, SiteToolMode,
+};
 use crate::webview_element::WebViewViewport;
 
 gpui_kit::actions!(
@@ -172,6 +175,9 @@ struct TabState {
     favicon: Option<Arc<gpui_kit::Image>>,
     native_doc_api: bool,
     native_nav_api: bool,
+    /// Native WebMCP tools reported live by `bridge.js` on the page.
+    native_tools: Vec<ToolDescriptor>,
+    /// Effective tools currently active on the tab (either `native_tools` or cached `CustomCached` tools).
     tools: Vec<ToolDescriptor>,
     selected_tool: Option<String>,
     in_flight_call_id: Option<String>,
@@ -200,6 +206,7 @@ impl TabState {
             favicon: None,
             native_doc_api: false,
             native_nav_api: false,
+            native_tools: Vec::new(),
             tools: Vec::new(),
             selected_tool: None,
             in_flight_call_id: None,
@@ -230,6 +237,14 @@ struct DownloadItem {
     state: DownloadState,
 }
 
+struct PendingCustomExec {
+    call_id: String,
+    tab_id: TabId,
+    tool_name: String,
+    started_at: std::time::Instant,
+    response_tx: Option<oneshot::Sender<Result<ToolInvocationResult, String>>>,
+}
+
 enum PendingApprovalAction {
     WebMcp {
         response_tx: oneshot::Sender<Result<ToolInvocationResult, String>>,
@@ -237,6 +252,21 @@ enum PendingApprovalAction {
     Cdp {
         method: String,
         params_json: String,
+        response_tx: oneshot::Sender<Result<String, String>>,
+    },
+    SaveCustomTools {
+        replace_all: bool,
+        tools: Vec<CustomToolSpec>,
+        response_tx: oneshot::Sender<Result<String, String>>,
+    },
+    DeleteCustomTools {
+        tool_name: Option<String>,
+        response_tx: oneshot::Sender<Result<String, String>>,
+    },
+    SkillUpdate {
+        title: String,
+        rationale: String,
+        rule_markdown: String,
         response_tx: oneshot::Sender<Result<String, String>>,
     },
 }
@@ -440,8 +470,14 @@ pub struct BrowserApp {
     history_path: PathBuf,
     session_path: PathBuf,
     chats_path: PathBuf,
+    custom_tools_path: PathBuf,
+    skill_path: PathBuf,
     settings: AppSettings,
     history: HistoryStore,
+    custom_tools: CustomToolStore,
+    custom_skill_text: String,
+    native_banner_dismissed_origins: HashSet<String>,
+    native_toast_shown_origins: HashSet<String>,
     closed_tabs: Vec<ClosedTab>,
     settings_saved_notice: Option<String>,
 
@@ -470,6 +506,7 @@ pub struct BrowserApp {
     direct_model_input: Entity<InputState>,
     direct_key_input: Entity<InputState>,
     cookie_paste_input: Entity<TextareaState>,
+    skill_editor_input: Entity<TextareaState>,
     edge_profiles: Vec<edge_import::EdgeProfile>,
     selected_edge_profile_idx: usize,
     edge_import_status: Option<String>,
@@ -488,6 +525,7 @@ pub struct BrowserApp {
     // MCP <-> WebView2 bridge routing & HITL
     pending_mcp_calls: HashMap<String, oneshot::Sender<Result<ToolInvocationResult, String>>>,
     pending_cdp_calls: HashMap<String, oneshot::Sender<Result<String, String>>>,
+    pending_custom_execs: HashMap<String, PendingCustomExec>,
     pending_approvals: Vec<PendingApproval>,
     attached_tab_ids: Vec<TabId>,
     copied_notice: Option<String>,
@@ -540,7 +578,11 @@ impl BrowserApp {
         let history_path = storage::history_path_for_profile(&profile_name);
         let session_path = storage::session_path_for_profile(&profile_name);
         let chats_path = storage::chats_path_for_profile(&profile_name);
+        let custom_tools_path = storage::custom_tools_path_for_profile(&profile_name);
+        let skill_path = storage::custom_tools_skill_path_for_profile(&profile_name);
         let history = HistoryStore::load(&history_path);
+        let custom_tools = CustomToolStore::load(&custom_tools_path);
+        let custom_skill_text = CustomToolSkillStore::load_or_seed(&skill_path);
         let persisted_store = PersistedChats::load(&chats_path);
         let persisted_active_chat = persisted_store.active_entries;
         let persisted_chats = persisted_store.history;
@@ -649,6 +691,11 @@ impl BrowserApp {
         let cookie_paste_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Paste JSON cookies or Netscape cookies.txt here...")
+        });
+        let skill_editor_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Custom WebMCP Tool Authoring Skill (Markdown)...")
+                .default_value(custom_skill_text.clone())
         });
         let edge_profiles = edge_import::discover_edge_profiles();
 
@@ -790,8 +837,14 @@ impl BrowserApp {
             history_path,
             session_path,
             chats_path,
+            custom_tools_path,
+            skill_path,
             settings,
             history,
+            custom_tools,
+            custom_skill_text,
+            native_banner_dismissed_origins: HashSet::new(),
+            native_toast_shown_origins: HashSet::new(),
             closed_tabs: Vec::new(),
             settings_saved_notice: None,
             webview_host,
@@ -817,6 +870,7 @@ impl BrowserApp {
             direct_model_input,
             direct_key_input,
             cookie_paste_input,
+            skill_editor_input,
             edge_profiles,
             selected_edge_profile_idx: 0,
             edge_import_status: None,
@@ -832,6 +886,7 @@ impl BrowserApp {
             status_toast: None,
             pending_mcp_calls: HashMap::new(),
             pending_cdp_calls: HashMap::new(),
+            pending_custom_execs: HashMap::new(),
             pending_approvals: Vec::new(),
             attached_tab_ids: Vec::new(),
             copied_notice: None,
@@ -1834,6 +1889,7 @@ impl BrowserApp {
             is_inprivate = tab.is_inprivate;
             tab.url = url.clone();
             tab.loading = !is_nt;
+            tab.native_tools.clear();
             tab.tools.clear();
             tab.selected_tool = None;
             tab.pending_hitl = None;
@@ -2096,6 +2152,25 @@ impl BrowserApp {
         };
 
         let call_id = Uuid::new_v4().to_string();
+        let is_custom = tab
+            .tools
+            .iter()
+            .find(|t| t.name == tool_name)
+            .is_some_and(|t| t.source.is_custom());
+
+        if is_custom {
+            self.dispatch_custom_tool_call(
+                call_id,
+                tab.id,
+                tool_name,
+                parsed_args,
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
         let msg = HostToBridgeMessage::InvokeTool {
             call_id: call_id.clone(),
             tool_name: tool_name.clone(),
@@ -2206,7 +2281,7 @@ impl BrowserApp {
 
     fn run_cdp_webmcp_probe(&mut self, cx: &mut Context<Self>) {
         let tab_id = self.active_tab_id;
-        let Some(host) = &self.webview_host else {
+        let Some(host) = self.webview_host.clone() else {
             self.cdp_probe_output = Some("WebView2 host not ready.".to_string());
             cx.notify();
             return;
@@ -2680,7 +2755,520 @@ impl BrowserApp {
                 }
                 cx.notify();
             }
+            McpCommand::SaveCustomTools {
+                tab_id,
+                replace_all,
+                tools,
+                response_tx,
+            } => {
+                let Some(target_tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+                    let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
+                    return;
+                };
+                if target_tab.is_inprivate {
+                    let _ = response_tx.send(Err(
+                        "Custom tools cannot be saved or used in InPrivate tabs.".to_string(),
+                    ));
+                    return;
+                }
+                let origin = if !target_tab.origin.is_empty() {
+                    target_tab.origin.clone()
+                } else {
+                    origin_from_url(&target_tab.url)
+                };
+                if !origin.starts_with("http://") && !origin.starts_with("https://") {
+                    let _ = response_tx.send(Err(
+                        "Custom tools can only be saved for http:// or https:// websites."
+                            .to_string(),
+                    ));
+                    return;
+                }
+
+                // Always require explicit human code review before saving custom JS tools.
+                let call_id = Uuid::new_v4().to_string();
+                let summary_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+                self.push_trace(
+                    tab_id,
+                    TraceKind::UserInteraction,
+                    format!(
+                        "Review requested to cache {} custom tool(s) for {origin}: {}",
+                        tools.len(),
+                        summary_names.join(", ")
+                    ),
+                    None,
+                );
+                let preview = serde_json::json!({
+                    "origin": origin,
+                    "replaceAll": replace_all,
+                    "tools": tools.iter().map(|t| serde_json::json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "readOnly": t.annotations.read_only_hint.unwrap_or(false),
+                        "code": t.code,
+                    })).collect::<Vec<_>>()
+                });
+                self.pending_approvals.push(PendingApproval {
+                    call_id,
+                    tab_id,
+                    tool_name: format!("Save {} custom tool(s)", tools.len()),
+                    origin,
+                    arguments: preview,
+                    action: PendingApprovalAction::SaveCustomTools {
+                        replace_all,
+                        tools,
+                        response_tx,
+                    },
+                });
+                self.inspector_open = true;
+                self.inspector_tab = InspectorTab::Agent;
+                cx.notify();
+            }
+            McpCommand::DeleteCustomTools {
+                tab_id,
+                tool_name,
+                response_tx,
+            } => {
+                let Some(target_tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+                    let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
+                    return;
+                };
+                if target_tab.is_inprivate {
+                    let _ = response_tx.send(Err(
+                        "Custom tools cannot be modified from InPrivate tabs.".to_string(),
+                    ));
+                    return;
+                }
+                let origin = if !target_tab.origin.is_empty() {
+                    target_tab.origin.clone()
+                } else {
+                    origin_from_url(&target_tab.url)
+                };
+                let label = match &tool_name {
+                    Some(n) => format!("Delete custom tool '{n}'"),
+                    None => "Delete all custom tools for site".to_string(),
+                };
+                let call_id = Uuid::new_v4().to_string();
+                self.pending_approvals.push(PendingApproval {
+                    call_id,
+                    tab_id,
+                    tool_name: label,
+                    origin: origin.clone(),
+                    arguments: serde_json::json!({
+                        "origin": origin,
+                        "toolName": tool_name,
+                    }),
+                    action: PendingApprovalAction::DeleteCustomTools {
+                        tool_name,
+                        response_tx,
+                    },
+                });
+                self.inspector_open = true;
+                self.inspector_tab = InspectorTab::Agent;
+                cx.notify();
+            }
+            McpCommand::GetAuthoringSkill { response_tx } => {
+                let _ = response_tx.send(Ok(self.custom_skill_text.clone()));
+            }
+            McpCommand::ProposeSkillUpdate {
+                title,
+                rationale,
+                rule_markdown,
+                response_tx,
+            } => {
+                let call_id = Uuid::new_v4().to_string();
+                self.push_trace(
+                    self.active_tab_id,
+                    TraceKind::UserInteraction,
+                    format!("Agent proposed skill update: {title}"),
+                    None,
+                );
+                self.pending_approvals.push(PendingApproval {
+                    call_id,
+                    tab_id: TabId(0),
+                    tool_name: format!("Skill Update: {title}"),
+                    origin: "custom-webmcp-authoring.md".to_string(),
+                    arguments: serde_json::json!({
+                        "title": title,
+                        "rationale": rationale,
+                        "ruleMarkdown": rule_markdown,
+                    }),
+                    action: PendingApprovalAction::SkillUpdate {
+                        title,
+                        rationale,
+                        rule_markdown,
+                        response_tx,
+                    },
+                });
+                self.inspector_open = true;
+                self.inspector_tab = InspectorTab::Agent;
+                cx.notify();
+            }
         }
+    }
+
+    /// Reconcile a tab's effective `tools` list from its live `native_tools` and any cached
+    /// `SiteCustomToolPack` for its origin (InPrivate tabs always stay native-only).
+    fn reconcile_tab_tools(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_active_tab = tab_id == self.active_tab_id;
+        let mut auto_selected_tool = None;
+        let mut native_available_origin: Option<(String, usize)> = None;
+
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            let origin = if !tab.origin.is_empty() {
+                tab.origin.clone()
+            } else {
+                origin_from_url(&tab.url)
+            };
+            if tab.origin.is_empty() && !origin.is_empty() {
+                tab.origin = origin.clone();
+            }
+
+            let custom_pack = if tab.is_inprivate || origin.is_empty() {
+                None
+            } else {
+                self.custom_tools.get(&origin)
+            };
+
+            let effective = match custom_pack {
+                Some(pack) if pack.mode == SiteToolMode::UseCustom && !pack.tools.is_empty() => {
+                    if !tab.native_tools.is_empty() {
+                        native_available_origin = Some((origin.clone(), tab.native_tools.len()));
+                    }
+                    pack.tools
+                        .iter()
+                        .map(|spec| spec.to_descriptor(&origin))
+                        .collect()
+                }
+                _ => tab.native_tools.clone(),
+            };
+
+            tab.tools = effective;
+            let still_valid = tab
+                .selected_tool
+                .as_ref()
+                .is_some_and(|name| tab.tools.iter().any(|t| &t.name == name));
+            if !still_valid {
+                tab.selected_tool = tab.tools.first().map(|t| t.name.clone());
+                if is_active_tab {
+                    auto_selected_tool = tab.tools.first().cloned();
+                }
+            }
+        }
+
+        if let Some(first) = auto_selected_tool {
+            self.sync_form_from_tool(&first, None, window, cx);
+            if let Ok(sample) = serde_json::to_string_pretty(&first.sample_arguments()) {
+                self.args_input.update(cx, |s, cx| {
+                    s.set_value(sample, window, cx);
+                });
+            }
+        }
+
+        if let Some((origin, native_count)) = native_available_origin {
+            if self.native_toast_shown_origins.insert(origin.clone()) {
+                self.set_status_toast(
+                    format!(
+                        "Native WebMCP ({native_count} tools) detected on {origin} — open Tools to revert"
+                    ),
+                    false,
+                    cx,
+                );
+            }
+        }
+
+        self.sync_mcp_hub();
+    }
+
+    fn reconcile_tabs_for_origin(
+        &mut self,
+        origin: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let matching: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                let tab_origin = if !t.origin.is_empty() {
+                    t.origin.as_str()
+                } else {
+                    ""
+                };
+                tab_origin.eq_ignore_ascii_case(origin)
+                    || origin_from_url(&t.url).eq_ignore_ascii_case(origin)
+            })
+            .map(|t| t.id)
+            .collect();
+        for tid in matching {
+            self.reconcile_tab_tools(tid, window, cx);
+        }
+    }
+
+    fn set_origin_tool_mode(
+        &mut self,
+        origin: &str,
+        mode: SiteToolMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.custom_tools.set_mode(origin, mode) {
+            self.custom_tools.save(&self.custom_tools_path);
+            if mode == SiteToolMode::UseCustom {
+                self.native_banner_dismissed_origins.remove(origin);
+            }
+            self.reconcile_tabs_for_origin(origin, window, cx);
+            let msg = match mode {
+                SiteToolMode::PreferNative => {
+                    format!("Switched {origin} back to native WebMCP tools")
+                }
+                SiteToolMode::UseCustom => {
+                    format!("Activated cached custom AI tools for {origin}")
+                }
+            };
+            self.set_status_toast(msg, false, cx);
+            cx.notify();
+        }
+    }
+
+    fn delete_custom_tools_for_origin(
+        &mut self,
+        origin: &str,
+        tool_name: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.custom_tools.delete(origin, tool_name) {
+            self.custom_tools.save(&self.custom_tools_path);
+            self.reconcile_tabs_for_origin(origin, window, cx);
+            let msg = match tool_name {
+                Some(n) => format!("Deleted custom tool '{n}' from {origin}"),
+                None => format!("Deleted all cached custom tools for {origin}"),
+            };
+            self.set_status_toast(msg, false, cx);
+            cx.notify();
+        }
+    }
+
+    fn start_generate_custom_tools_flow(
+        &mut self,
+        refine_tool_name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab().cloned() else {
+            return;
+        };
+        if tab.is_new_tab() {
+            self.set_status_toast(
+                "Navigate to a website first before generating custom tools",
+                true,
+                cx,
+            );
+            return;
+        }
+        if tab.is_inprivate {
+            self.set_status_toast(
+                "Custom tools cannot be generated or cached for InPrivate tabs",
+                true,
+                cx,
+            );
+            return;
+        }
+
+        let origin = if !tab.origin.is_empty() {
+            tab.origin.clone()
+        } else {
+            origin_from_url(&tab.url)
+        };
+        self.inspector_open = true;
+        self.inspector_tab = InspectorTab::Agent;
+
+        let prompt = match refine_tool_name {
+            Some(tool_name) => format!(
+                "Inspect the active page ({} — {}) using `browser_inspect_dom` and read `browser_get_authoring_skill`. Then fix or improve the cached custom WebMCP tool `{tool_name}` using `browser_save_custom_tools` and verify it live. If you learn a reusable cross-site web pattern, propose adding it via `browser_propose_skill_update`.",
+                tab.title, origin
+            ),
+            None => format!(
+                "This site ({} — {}) has no native WebMCP tools. First read `browser_get_authoring_skill`, then analyze the live page with `browser_inspect_dom` and design clean, reusable custom WebMCP tools (read-only state tools + focused action tools). Save them via `browser_save_custom_tools`, immediately test them live once approved, and if you discover a generalizable web pattern propose a concise rule via `browser_propose_skill_update`.",
+                tab.title, origin
+            ),
+        };
+        self.send_agent_prompt(Some(prompt), window, cx);
+    }
+
+    /// Execute an approved cached custom tool via CSP-proof CDP `Runtime.evaluate`.
+    fn dispatch_custom_tool_call(
+        &mut self,
+        call_id: String,
+        tab_id: TabId,
+        tool_name: String,
+        arguments: serde_json::Value,
+        response_tx: Option<oneshot::Sender<Result<ToolInvocationResult, String>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            if let Some(tx) = response_tx {
+                let _ = tx.send(Err(format!("Tab {tab_id} does not exist")));
+            }
+            return;
+        };
+        if tab.is_inprivate {
+            if let Some(tx) = response_tx {
+                let _ = tx.send(Err(
+                    "Custom tools cannot execute in InPrivate tabs.".to_string(),
+                ));
+            }
+            return;
+        }
+        let origin = if !tab.origin.is_empty() {
+            tab.origin.clone()
+        } else {
+            origin_from_url(&tab.url)
+        };
+        let Some(spec) = self
+            .custom_tools
+            .get(&origin)
+            .filter(|p| p.mode == SiteToolMode::UseCustom)
+            .and_then(|p| p.tools.iter().find(|t| t.name == tool_name))
+            .cloned()
+        else {
+            if let Some(tx) = response_tx {
+                let _ = tx.send(Err(format!(
+                    "Custom tool '{tool_name}' is not active for {origin}."
+                )));
+            }
+            return;
+        };
+
+        let Some(host) = self.webview_host.clone() else {
+            if let Some(tx) = response_tx {
+                let _ = tx.send(Err("WebView2 host is not initialized".to_string()));
+            }
+            return;
+        };
+
+        let args_json = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_string());
+        let expr = format!(
+            "(async (__args) => {{\n  try {{\n    const __fn = async (args) => {{\n{}\n    }};\n    const __res = await __fn(__args);\n    return JSON.stringify({{ ok: true, result: __res === undefined ? null : __res }});\n  }} catch (err) {{\n    return JSON.stringify({{ ok: false, error: err && err.message ? String(err.message) : String(err) }});\n  }}\n}})({})",
+            spec.code, args_json
+        );
+        let params = serde_json::json!({
+            "expression": expr,
+            "awaitPromise": true,
+            "returnByValue": true,
+            "userGesture": true,
+        })
+        .to_string();
+
+        let req_id = Uuid::new_v4().to_string();
+        self.pending_custom_execs.insert(
+            req_id.clone(),
+            PendingCustomExec {
+                call_id: call_id.clone(),
+                tab_id,
+                tool_name: tool_name.clone(),
+                started_at: std::time::Instant::now(),
+                response_tx,
+            },
+        );
+        if let Some(t) = self.tab_mut(tab_id) {
+            t.in_flight_call_id = Some(call_id);
+            t.pending_hitl = None;
+        }
+        self.push_trace(
+            tab_id,
+            TraceKind::InvocationStart,
+            format!("Custom invoke '{tool_name}'"),
+            Some(arguments),
+        );
+        host.call_devtools_protocol_method(tab_id, req_id, "Runtime.evaluate", &params);
+        cx.notify();
+    }
+
+    fn finish_tool_invocation(
+        &mut self,
+        tab_id: TabId,
+        res: ToolInvocationResult,
+        direct_response_tx: Option<oneshot::Sender<Result<ToolInvocationResult, String>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let summary = if res.ok {
+            format!("'{}' succeeded ({} ms)", res.tool_name, res.duration_ms)
+        } else {
+            format!(
+                "'{}' failed ({} ms): {}",
+                res.tool_name,
+                res.duration_ms,
+                res.error.as_deref().unwrap_or("unknown error")
+            )
+        };
+        let detail = res.raw_result.clone();
+        self.last_action_summary = Some(format!("{} · {} ms", res.tool_name, res.duration_ms));
+
+        let formatted_output = if let Some(err) = &res.error {
+            err.clone()
+        } else if let Some(raw) = &res.raw_result {
+            serde_json::to_string_pretty(raw).unwrap_or_else(|_| raw.to_string())
+        } else {
+            serde_json::to_string_pretty(&res.content).unwrap_or_default()
+        };
+
+        let mut matched_row_ix = None;
+        for (ix, entry) in self.chat_entries.iter_mut().enumerate().rev() {
+            if let ChatEntry::ToolCall {
+                bridge_call_id,
+                raw_tool_name,
+                result,
+                duration_ms,
+                ok,
+                status,
+                ..
+            } = entry
+            {
+                let matches_call = bridge_call_id.as_deref() == Some(res.call_id.as_str());
+                let matches_name = result.is_none()
+                    && (raw_tool_name == &res.tool_name || raw_tool_name.ends_with(&res.tool_name));
+                if matches_call || matches_name {
+                    *result = Some(formatted_output.clone());
+                    *duration_ms = Some(res.duration_ms);
+                    *ok = Some(res.ok);
+                    if status == "Running" {
+                        *status = if res.ok {
+                            "Completed".to_string()
+                        } else {
+                            "Failed".to_string()
+                        };
+                    }
+                    matched_row_ix = Some(ix);
+                    break;
+                }
+            }
+        }
+        if let Some(ix) = matched_row_ix {
+            self.chat_scroller.update(cx, |scroller, cx| {
+                if ix < scroller.item_count() {
+                    scroller.remeasure_items(ix..ix + 1, cx);
+                }
+            });
+        }
+
+        if let Some(tx) = direct_response_tx.or_else(|| self.pending_mcp_calls.remove(&res.call_id))
+        {
+            let _ = tx.send(Ok(res.clone()));
+        }
+        if let Some(tab) = self.tab_mut(tab_id) {
+            if tab.in_flight_call_id.as_deref() == Some(res.call_id.as_str()) {
+                tab.in_flight_call_id = None;
+            }
+            tab.pending_hitl = None;
+            tab.last_result = Some(res);
+        }
+        self.push_trace(tab_id, TraceKind::InvocationResult, summary, detail);
     }
 
     fn dispatch_cdp_call(
@@ -2736,6 +3324,25 @@ impl BrowserApp {
             });
         }
 
+        let is_custom = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.tools.iter().find(|tool| tool.name == tool_name))
+            .is_some_and(|tool| tool.source.is_custom());
+
+        if is_custom {
+            self.dispatch_custom_tool_call(
+                call_id,
+                tab_id,
+                tool_name,
+                arguments,
+                Some(response_tx),
+                cx,
+            );
+            return;
+        }
+
         let msg = HostToBridgeMessage::InvokeTool {
             call_id: call_id.clone(),
             tool_name: tool_name.clone(),
@@ -2784,7 +3391,10 @@ impl BrowserApp {
                     PendingApprovalAction::WebMcp { response_tx } => {
                         let _ = response_tx.send(Err(err_msg));
                     }
-                    PendingApprovalAction::Cdp { response_tx, .. } => {
+                    PendingApprovalAction::Cdp { response_tx, .. }
+                    | PendingApprovalAction::SaveCustomTools { response_tx, .. }
+                    | PendingApprovalAction::DeleteCustomTools { response_tx, .. }
+                    | PendingApprovalAction::SkillUpdate { response_tx, .. } => {
                         let _ = response_tx.send(Err(err_msg));
                     }
                 }
@@ -2800,6 +3410,7 @@ impl BrowserApp {
         call_id: &str,
         approve: bool,
         remember_origin: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(pos) = self
@@ -2812,16 +3423,48 @@ impl BrowserApp {
         let req = self.pending_approvals.remove(pos);
 
         if approve {
-            // Revalidate that the target tab still exists, has not navigated to another origin,
-            // and is not now on a denied origin before executing the approved call.
+            // Profile-wide skill updates are not bound to a tab origin.
+            if let PendingApprovalAction::SkillUpdate {
+                title,
+                rationale,
+                rule_markdown,
+                response_tx,
+            } = req.action
+            {
+                let updated = CustomToolSkillStore::append_lesson(
+                    &self.skill_path,
+                    &self.custom_skill_text,
+                    &title,
+                    &rationale,
+                    &rule_markdown,
+                );
+                self.custom_skill_text = updated.clone();
+                self.skill_editor_input.update(cx, |s, cx| {
+                    s.set_value(updated, window, cx);
+                });
+                let msg = format!("Added lesson '{title}' to custom-webmcp-authoring.md");
+                self.set_status_toast(msg.clone(), false, cx);
+                let _ = response_tx.send(Ok(msg));
+                cx.notify();
+                return;
+            }
+
+            // Revalidate that the target tab still exists, is not InPrivate, has not navigated
+            // to another origin, and is not now on a denied origin before executing.
+            let target_inprivate = self
+                .tabs
+                .iter()
+                .find(|t| t.id == req.tab_id)
+                .is_some_and(|t| t.is_inprivate);
             let current_origin = self.current_tab_origin(req.tab_id);
-            let origin_valid = match &current_origin {
-                Some(cur) => {
-                    cur == &req.origin
-                        && (cur.is_empty() || !self.settings.denied_origins.contains(cur))
-                }
-                None => false,
-            };
+            let origin_valid = !target_inprivate
+                && match &current_origin {
+                    Some(cur) => {
+                        cur == &req.origin
+                            && (cur.is_empty() || !self.settings.denied_origins.contains(cur))
+                    }
+                    None => false,
+                };
             if !origin_valid {
                 let err_msg = format!(
                     "Cancelled '{}': tab closed or navigated away from {} before approval completed.",
@@ -2837,7 +3480,10 @@ impl BrowserApp {
                     PendingApprovalAction::WebMcp { response_tx } => {
                         let _ = response_tx.send(Err(err_msg));
                     }
-                    PendingApprovalAction::Cdp { response_tx, .. } => {
+                    PendingApprovalAction::Cdp { response_tx, .. }
+                    | PendingApprovalAction::SaveCustomTools { response_tx, .. }
+                    | PendingApprovalAction::DeleteCustomTools { response_tx, .. }
+                    | PendingApprovalAction::SkillUpdate { response_tx, .. } => {
                         let _ = response_tx.send(Err(err_msg));
                     }
                 }
@@ -2845,7 +3491,13 @@ impl BrowserApp {
                 return;
             }
 
-            if remember_origin && !req.origin.is_empty() {
+            if remember_origin
+                && !req.origin.is_empty()
+                && matches!(
+                    req.action,
+                    PendingApprovalAction::WebMcp { .. } | PendingApprovalAction::Cdp { .. }
+                )
+            {
                 self.settings.denied_origins.remove(&req.origin);
                 self.settings.approved_origins.insert(req.origin.clone());
                 self.save_settings();
@@ -2868,19 +3520,80 @@ impl BrowserApp {
                 } => {
                     self.dispatch_cdp_call(req.tab_id, &method, &params_json, response_tx);
                 }
+                PendingApprovalAction::SaveCustomTools {
+                    replace_all,
+                    tools,
+                    response_tx,
+                } => {
+                    let author = self.settings.selected_agent.display_name();
+                    let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+                    let total = self.custom_tools.upsert_tools(
+                        &req.origin,
+                        author,
+                        tools,
+                        replace_all,
+                    );
+                    self.custom_tools.save(&self.custom_tools_path);
+                    self.native_banner_dismissed_origins.remove(&req.origin);
+                    self.reconcile_tabs_for_origin(&req.origin, window, cx);
+                    let msg = format!(
+                        "Cached {} custom tool(s) for {} (total active: {}). You can now call and verify them live: {}",
+                        names.len(),
+                        req.origin,
+                        total,
+                        names.join(", ")
+                    );
+                    self.set_status_toast(
+                        format!("Saved {total} custom tool(s) for {}", req.origin),
+                        false,
+                        cx,
+                    );
+                    self.push_trace(req.tab_id, TraceKind::ToolRegistered, msg.clone(), None);
+                    let _ = response_tx.send(Ok(msg));
+                }
+                PendingApprovalAction::DeleteCustomTools {
+                    tool_name,
+                    response_tx,
+                } => {
+                    let removed = self.custom_tools.delete(&req.origin, tool_name.as_deref());
+                    if removed {
+                        self.custom_tools.save(&self.custom_tools_path);
+                        self.reconcile_tabs_for_origin(&req.origin, window, cx);
+                    }
+                    let msg = if removed {
+                        match tool_name {
+                            Some(n) => format!("Deleted custom tool '{n}' from {}", req.origin),
+                            None => format!("Deleted all cached custom tools for {}", req.origin),
+                        }
+                    } else {
+                        format!("No matching custom tools found for {}", req.origin)
+                    };
+                    self.set_status_toast(msg.clone(), false, cx);
+                    let _ = response_tx.send(Ok(msg));
+                }
+                PendingApprovalAction::SkillUpdate { .. } => {}
             }
         } else {
-            if remember_origin && !req.origin.is_empty() {
+            if remember_origin
+                && !req.origin.is_empty()
+                && matches!(
+                    req.action,
+                    PendingApprovalAction::WebMcp { .. } | PendingApprovalAction::Cdp { .. }
+                )
+            {
                 self.settings.approved_origins.remove(&req.origin);
                 self.settings.denied_origins.insert(req.origin.clone());
                 self.save_settings();
             }
-            let err_msg = format!("User denied execution of tool '{}'", req.tool_name);
+            let err_msg = format!("User declined '{}'", req.tool_name);
             match req.action {
                 PendingApprovalAction::WebMcp { response_tx } => {
                     let _ = response_tx.send(Err(err_msg));
                 }
-                PendingApprovalAction::Cdp { response_tx, .. } => {
+                PendingApprovalAction::Cdp { response_tx, .. }
+                | PendingApprovalAction::SaveCustomTools { response_tx, .. }
+                | PendingApprovalAction::DeleteCustomTools { response_tx, .. }
+                | PendingApprovalAction::SkillUpdate { response_tx, .. } => {
                     let _ = response_tx.send(Err(err_msg));
                 }
             }
@@ -3259,7 +3972,9 @@ impl BrowserApp {
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = true;
                     tab.url = url.clone();
+                    tab.origin = origin_from_url(&url);
                     tab.favicon = None;
+                    tab.native_tools.clear();
                     tab.tools.clear();
                     tab.selected_tool = None;
                     tab.pending_hitl = None;
@@ -3287,6 +4002,7 @@ impl BrowserApp {
                         self.history.save(&self.history_path);
                     }
                     self.save_session();
+                    self.reconcile_tab_tools(tab_id, window, cx);
                 }
                 if !success {
                     self.push_trace(
@@ -3446,6 +4162,18 @@ impl BrowserApp {
                 method,
                 result,
             } => {
+                if let Some(pending) = self.pending_custom_execs.remove(&request_id) {
+                    let duration_ms = pending.started_at.elapsed().as_millis() as u64;
+                    let inv = parse_cdp_custom_tool_result(
+                        pending.call_id,
+                        pending.tool_name,
+                        duration_ms,
+                        result,
+                    );
+                    self.finish_tool_invocation(pending.tab_id, inv, pending.response_tx, cx);
+                    cx.notify();
+                    return;
+                }
                 if let Some(tx) = self.pending_cdp_calls.remove(&request_id) {
                     let _ = tx.send(result);
                     return;
@@ -3506,7 +4234,7 @@ impl BrowserApp {
                     tab.native_doc_api = native_document_model_context;
                     tab.native_nav_api = native_navigator_model_context;
                 }
-                self.sync_mcp_hub();
+                self.reconcile_tab_tools(tab_id, window, cx);
                 self.push_trace(
                     tab_id,
                     TraceKind::BridgeInit,
@@ -3515,107 +4243,15 @@ impl BrowserApp {
                 );
             }
             BridgeToHostMessage::ToolsSnapshot { url, origin, tools } => {
-                let is_active_tab = tab_id == self.active_tab_id;
-                let mut auto_selected_tool = None;
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.url = url;
                     tab.origin = origin;
-                    tab.tools = tools;
-                    let still_valid = tab
-                        .selected_tool
-                        .as_ref()
-                        .is_some_and(|name| tab.tools.iter().any(|t| &t.name == name));
-                    if !still_valid {
-                        tab.selected_tool = tab.tools.first().map(|t| t.name.clone());
-                        if is_active_tab {
-                            auto_selected_tool = tab.tools.first().cloned();
-                        }
-                    }
+                    tab.native_tools = tools;
                 }
-                if let Some(first) = auto_selected_tool {
-                    self.sync_form_from_tool(&first, None, window, cx);
-                    if let Ok(sample) = serde_json::to_string_pretty(&first.sample_arguments()) {
-                        self.args_input.update(cx, |s, cx| {
-                            s.set_value(sample, window, cx);
-                        });
-                    }
-                }
-                self.sync_mcp_hub();
+                self.reconcile_tab_tools(tab_id, window, cx);
             }
             BridgeToHostMessage::InvocationResult(res) => {
-                let summary = if res.ok {
-                    format!("'{}' succeeded ({} ms)", res.tool_name, res.duration_ms)
-                } else {
-                    format!(
-                        "'{}' failed ({} ms): {}",
-                        res.tool_name,
-                        res.duration_ms,
-                        res.error.as_deref().unwrap_or("unknown error")
-                    )
-                };
-                let detail = res.raw_result.clone();
-                self.last_action_summary = Some(format!("{} · {} ms", res.tool_name, res.duration_ms));
-
-                let formatted_output = if let Some(err) = &res.error {
-                    err.clone()
-                } else if let Some(raw) = &res.raw_result {
-                    serde_json::to_string_pretty(raw).unwrap_or_else(|_| raw.to_string())
-                } else {
-                    serde_json::to_string_pretty(&res.content).unwrap_or_default()
-                };
-
-                let mut matched_row_ix = None;
-                for (ix, entry) in self.chat_entries.iter_mut().enumerate().rev() {
-                    if let ChatEntry::ToolCall {
-                        bridge_call_id,
-                        raw_tool_name,
-                        result,
-                        duration_ms,
-                        ok,
-                        status,
-                        ..
-                    } = entry
-                    {
-                        let matches_call = bridge_call_id.as_deref() == Some(res.call_id.as_str());
-                        let matches_name = result.is_none()
-                            && (raw_tool_name == &res.tool_name
-                                || raw_tool_name.ends_with(&res.tool_name));
-                        if matches_call || matches_name {
-                            *result = Some(formatted_output.clone());
-                            *duration_ms = Some(res.duration_ms);
-                            *ok = Some(res.ok);
-                            if status == "Running" {
-                                *status = if res.ok {
-                                    "Completed".to_string()
-                                } else {
-                                    "Failed".to_string()
-                                };
-                            }
-                            matched_row_ix = Some(ix);
-                            break;
-                        }
-                    }
-                }
-                if let Some(ix) = matched_row_ix {
-                    self.chat_scroller.update(cx, |scroller, cx| {
-                        if ix < scroller.item_count() {
-                            scroller.remeasure_items(ix..ix + 1, cx);
-                        }
-                    });
-                }
-
-                if let Some(tx) = self.pending_mcp_calls.remove(&res.call_id) {
-                    let _ = tx.send(Ok(res.clone()));
-                }
-
-                if let Some(tab) = self.tab_mut(tab_id) {
-                    if tab.in_flight_call_id.as_deref() == Some(res.call_id.as_str()) {
-                        tab.in_flight_call_id = None;
-                    }
-                    tab.pending_hitl = None;
-                    tab.last_result = Some(res);
-                }
-                self.push_trace(tab_id, TraceKind::InvocationResult, summary, detail);
+                self.finish_tool_invocation(tab_id, res, None, cx);
             }
             BridgeToHostMessage::UserInteractionRequested {
                 tool_name, message, ..
@@ -4569,6 +5205,9 @@ impl BrowserApp {
         let can_back = active.is_some_and(|t| t.can_go_back);
         let can_fwd = active.is_some_and(|t| t.can_go_forward);
         let tool_count = active.map_or(0, |t| t.tools.len());
+        let has_custom_tools = active.is_some_and(|t| t.tools.iter().any(|tool| tool.source.is_custom()));
+        let has_native_available_while_custom = has_custom_tools
+            && active.is_some_and(|t| !t.native_tools.is_empty());
         let active_url = active.map(|t| t.url.clone()).unwrap_or_default();
         let zoom_pct = active
             .map(|t| (t.zoom_factor * 100.0).round() as i32)
@@ -4730,12 +5369,16 @@ impl BrowserApp {
                             .cursor_pointer()
                             .text_xs()
                             .font_medium()
-                            .bg(if tool_count > 0 {
+                            .bg(if has_custom_tools {
+                                theme.warning.opacity(0.16)
+                            } else if tool_count > 0 {
                                 theme.success.opacity(0.14)
                             } else {
                                 theme.secondary
                             })
-                            .text_color(if tool_count > 0 {
+                            .text_color(if has_custom_tools {
+                                theme.warning
+                            } else if tool_count > 0 {
                                 theme.success
                             } else {
                                 theme.muted_foreground
@@ -4745,11 +5388,26 @@ impl BrowserApp {
                                 this.inspector_tab = InspectorTab::Tools;
                                 cx.notify();
                             }))
-                            .child(Icon::new(IconName::Sparkles).size(px(12.0)))
-                            .child(format!(
-                                "{tool_count} {}",
-                                if tool_count == 1 { "tool" } else { "tools" }
-                            )),
+                            .child(
+                                Icon::new(if has_custom_tools {
+                                    IconName::Wrench
+                                } else {
+                                    IconName::Sparkles
+                                })
+                                .size(px(12.0)),
+                            )
+                            .child(if has_custom_tools {
+                                if has_native_available_while_custom {
+                                    format!("{tool_count} custom · native ready")
+                                } else {
+                                    format!("{tool_count} custom")
+                                }
+                            } else {
+                                format!(
+                                    "{tool_count} {}",
+                                    if tool_count == 1 { "tool" } else { "tools" }
+                                )
+                            }),
                     )
                     .child(
                         Button::new("btn-devtools")
@@ -5288,7 +5946,8 @@ impl BrowserApp {
                             }),
                     ),
             )
-            // Inline HITL Approval Cards (surface above transcript when a mutating tool needs approval)
+            // Inline HITL Approval Cards (surface above transcript when a mutating tool,
+            // custom tool save, or skill update proposal needs explicit human approval)
             .when(!self.pending_approvals.is_empty(), |this| {
                 this.child(
                     div()
@@ -5299,14 +5958,152 @@ impl BrowserApp {
                         .pt_2()
                         .children(self.pending_approvals.iter().map(|req| {
                             let call_id = req.call_id.clone();
-                            let args_pretty = serde_json::to_string_pretty(&req.arguments)
-                                .unwrap_or_else(|_| "{}".to_string());
+                            let is_save_custom = matches!(
+                                req.action,
+                                PendingApprovalAction::SaveCustomTools { .. }
+                            );
+                            let is_delete_custom = matches!(
+                                req.action,
+                                PendingApprovalAction::DeleteCustomTools { .. }
+                            );
+                            let is_skill_update =
+                                matches!(req.action, PendingApprovalAction::SkillUpdate { .. });
+
+                            let accent = if is_skill_update {
+                                theme.primary
+                            } else {
+                                theme.warning
+                            };
+
+                            let header_text = match &req.action {
+                                PendingApprovalAction::SaveCustomTools { tools, .. } => format!(
+                                    "Review & cache {} custom JS tool(s) for {}?",
+                                    tools.len(),
+                                    req.origin
+                                ),
+                                PendingApprovalAction::DeleteCustomTools { .. } => format!(
+                                    "{} on {}?",
+                                    req.tool_name, req.origin
+                                ),
+                                PendingApprovalAction::SkillUpdate { title, .. } => {
+                                    format!("Add lesson to Custom Tools Skill: {title}")
+                                }
+                                _ => format!("Allow `{}` on {}?", req.tool_name, req.origin),
+                            };
+
+                            let body_element = match &req.action {
+                                PendingApprovalAction::SaveCustomTools { tools, .. } => div()
+                                    .id(SharedString::from(format!("approve-tools-scroll-{call_id}")))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .max_h(px(220.0))
+                                    .overflow_y_scroll()
+                                    .children(tools.iter().map(|t| {
+                                        let code_md = format!("```js\n{}\n```", t.code);
+                                        div()
+                                            .p_2()
+                                            .rounded_md()
+                                            .bg(theme.background)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .text_xs()
+                                                    .child(
+                                                        div()
+                                                            .font_semibold()
+                                                            .text_color(theme.foreground)
+                                                            .child(t.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(
+                                                                if t.annotations
+                                                                    .read_only_hint
+                                                                    .unwrap_or(false)
+                                                                {
+                                                                    "readOnly"
+                                                                } else {
+                                                                    "action"
+                                                                },
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(t.description.clone()),
+                                            )
+                                            .child(
+                                                TextView::markdown(
+                                                    SharedString::from(format!(
+                                                        "approve-code-{}-{}",
+                                                        call_id, t.name
+                                                    )),
+                                                    code_md,
+                                                )
+                                                .selectable(true)
+                                                .text_xs(),
+                                            )
+                                    }))
+                                    .into_any_element(),
+                                PendingApprovalAction::SkillUpdate {
+                                    rationale,
+                                    rule_markdown,
+                                    ..
+                                } => div()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(theme.background)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .when(!rationale.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("Why: {rationale}")),
+                                        )
+                                    })
+                                    .child(
+                                        TextView::markdown(
+                                            SharedString::from(format!("skill-prop-{call_id}")),
+                                            rule_markdown.clone(),
+                                        )
+                                        .selectable(true)
+                                        .text_xs(),
+                                    )
+                                    .into_any_element(),
+                                _ => {
+                                    let args_pretty = serde_json::to_string_pretty(&req.arguments)
+                                        .unwrap_or_else(|_| "{}".to_string());
+                                    div()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(theme.background)
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(args_pretty)
+                                        .into_any_element()
+                                }
+                            };
+
                             div()
                                 .p_3()
                                 .rounded_lg()
                                 .border_1()
-                                .border_color(theme.warning.opacity(0.55))
-                                .bg(theme.warning.opacity(0.10))
+                                .border_color(accent.opacity(0.55))
+                                .bg(accent.opacity(0.10))
                                 .flex()
                                 .flex_col()
                                 .gap_2()
@@ -5317,22 +6114,15 @@ impl BrowserApp {
                                         .gap_1()
                                         .text_xs()
                                         .font_semibold()
-                                        .text_color(theme.warning)
-                                        .child(Icon::new(IconName::Shield).size(px(13.0)))
-                                        .child(format!(
-                                            "Allow `{}` on {}?",
-                                            req.tool_name, req.origin
-                                        )),
+                                        .text_color(accent)
+                                        .child(Icon::new(if is_skill_update {
+                                            IconName::Sparkles
+                                        } else {
+                                            IconName::Shield
+                                        }).size(px(13.0)))
+                                        .child(header_text),
                                 )
-                                .child(
-                                    div()
-                                        .p_2()
-                                        .rounded_md()
-                                        .bg(theme.background)
-                                        .text_xs()
-                                        .text_color(theme.foreground)
-                                        .child(args_pretty),
-                                )
+                                .child(body_element)
                                 .child(
                                     div()
                                         .flex()
@@ -5345,28 +6135,45 @@ impl BrowserApp {
                                             )))
                                             .xsmall()
                                             .primary()
-                                            .label("Allow Once")
+                                            .label(if is_save_custom {
+                                                "Approve & Cache Tools"
+                                            } else if is_skill_update {
+                                                "Add to Skill"
+                                            } else if is_delete_custom {
+                                                "Confirm Delete"
+                                            } else {
+                                                "Allow Once"
+                                            })
                                             .on_click(cx.listener({
                                                 let cid = call_id.clone();
-                                                move |this, _, _, cx| {
-                                                    this.resolve_approval(&cid, true, false, cx);
+                                                move |this, _, window, cx| {
+                                                    this.resolve_approval(
+                                                        &cid, true, false, window, cx,
+                                                    );
                                                 }
                                             })),
                                         )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "allow-origin-{}",
-                                                call_id
-                                            )))
-                                            .xsmall()
-                                            .outline()
-                                            .label("Always Allow Origin")
-                                            .on_click(cx.listener({
-                                                let cid = call_id.clone();
-                                                move |this, _, _, cx| {
-                                                    this.resolve_approval(&cid, true, true, cx);
-                                                }
-                                            })),
+                                        .when(
+                                            !is_save_custom && !is_delete_custom && !is_skill_update,
+                                            |row| {
+                                                row.child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "allow-origin-{}",
+                                                        call_id
+                                                    )))
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label("Always Allow Origin")
+                                                    .on_click(cx.listener({
+                                                        let cid = call_id.clone();
+                                                        move |this, _, window, cx| {
+                                                            this.resolve_approval(
+                                                                &cid, true, true, window, cx,
+                                                            );
+                                                        }
+                                                    })),
+                                                )
+                                            },
                                         )
                                         .child(
                                             Button::new(SharedString::from(format!(
@@ -5375,28 +6182,43 @@ impl BrowserApp {
                                             )))
                                             .xsmall()
                                             .danger()
-                                            .label("Deny")
+                                            .label(if is_skill_update {
+                                                "Dismiss"
+                                            } else if is_save_custom {
+                                                "Reject"
+                                            } else {
+                                                "Deny"
+                                            })
                                             .on_click(cx.listener({
                                                 let cid = call_id.clone();
-                                                move |this, _, _, cx| {
-                                                    this.resolve_approval(&cid, false, false, cx);
+                                                move |this, _, window, cx| {
+                                                    this.resolve_approval(
+                                                        &cid, false, false, window, cx,
+                                                    );
                                                 }
                                             })),
                                         )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "deny-origin-{}",
-                                                call_id
-                                            )))
-                                            .xsmall()
-                                            .ghost()
-                                            .label("Block Origin")
-                                            .on_click(cx.listener({
-                                                let cid = call_id.clone();
-                                                move |this, _, _, cx| {
-                                                    this.resolve_approval(&cid, false, true, cx);
-                                                }
-                                            })),
+                                        .when(
+                                            !is_save_custom && !is_delete_custom && !is_skill_update,
+                                            |row| {
+                                                row.child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "deny-origin-{}",
+                                                        call_id
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Block Origin")
+                                                    .on_click(cx.listener({
+                                                        let cid = call_id.clone();
+                                                        move |this, _, window, cx| {
+                                                            this.resolve_approval(
+                                                                &cid, false, true, window, cx,
+                                                            );
+                                                        }
+                                                    })),
+                                                )
+                                            },
                                         ),
                                 )
                         })),
@@ -6506,18 +7328,55 @@ impl BrowserApp {
         let theme = cx.theme().clone();
         let tab = self.active_tab();
         let tools = tab.map(|t| t.tools.clone()).unwrap_or_default();
+        let native_tools_count = tab.map_or(0, |t| t.native_tools.len());
+        let is_inprivate_tab = tab.is_some_and(|t| t.is_inprivate);
+        let is_new_tab = tab.is_none_or(|t| t.is_new_tab());
+        let tab_origin = tab
+            .map(|t| {
+                if !t.origin.is_empty() {
+                    t.origin.clone()
+                } else {
+                    origin_from_url(&t.url)
+                }
+            })
+            .unwrap_or_default();
+        let custom_pack = if !is_inprivate_tab && !tab_origin.is_empty() {
+            self.custom_tools.get(&tab_origin).cloned()
+        } else {
+            None
+        };
+        let custom_active = custom_pack
+            .as_ref()
+            .is_some_and(|p| p.mode == SiteToolMode::UseCustom && !p.tools.is_empty());
+        let show_native_revert_banner = custom_active
+            && native_tools_count > 0
+            && !self.native_banner_dismissed_origins.contains(&tab_origin);
+        let archived_custom_count = custom_pack
+            .as_ref()
+            .filter(|p| p.mode == SiteToolMode::PreferNative)
+            .map_or(0, |p| p.tools.len());
+
         let selected_name = tab.and_then(|t| t.selected_tool.clone());
         let selected_tool = selected_name
             .as_ref()
             .and_then(|name| tools.iter().find(|t| &t.name == name))
             .cloned();
+        let selected_custom_code = selected_tool
+            .as_ref()
+            .filter(|t| t.source.is_custom())
+            .and_then(|t| {
+                custom_pack
+                    .as_ref()
+                    .and_then(|p| p.tools.iter().find(|spec| spec.name == t.name))
+                    .map(|spec| spec.code.clone())
+            });
         let pending_hitl = tab.and_then(|t| t.pending_hitl.clone());
         let in_flight = tab.and_then(|t| t.in_flight_call_id.clone());
         let last_result = tab.and_then(|t| t.last_result.clone());
         let runner_mode = self.runner_mode;
         let has_form_fields = !self.form_fields.is_empty();
 
-        let report_summary = if !tools.is_empty() {
+        let report_summary = if !tools.is_empty() && !custom_active {
             let r = self.build_current_report();
             let pass = r.findings.iter().filter(|f| f.severity == "PASS").count();
             let warn = r.findings.iter().filter(|f| f.severity == "WARN").count();
@@ -6534,6 +7393,214 @@ impl BrowserApp {
             .overflow_y_scroll()
             .p_3()
             .gap_3()
+            // Native WebMCP Available Banner (shown when cached custom tools are active but site now exposes native tools)
+            .when(show_native_revert_banner, |this| {
+                let origin_revert = tab_origin.clone();
+                let origin_del = tab_origin.clone();
+                let origin_keep = tab_origin.clone();
+                this.child(
+                    div()
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.success.opacity(0.65))
+                        .bg(theme.success.opacity(0.10))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.success)
+                                .child(Icon::new(IconName::Sparkles).size(px(13.0)))
+                                .child(format!(
+                                    "Native WebMCP detected ({native_tools_count} tools available)!"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(format!(
+                                    "{tab_origin} now exposes native WebMCP tools while your cached custom tools are active."
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    Button::new("btn-revert-to-native")
+                                        .xsmall()
+                                        .primary()
+                                        .label("Revert to Native Tools")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.set_origin_tool_mode(
+                                                &origin_revert,
+                                                SiteToolMode::PreferNative,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-delete-custom-on-native")
+                                        .xsmall()
+                                        .danger()
+                                        .label("Delete Custom Cache")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_custom_tools_for_origin(
+                                                &origin_del,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-keep-custom-tools")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Keep Custom")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.native_banner_dismissed_origins
+                                                .insert(origin_keep.clone());
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // Active Custom AI Tools status strip
+            .when(custom_active, |this| {
+                let origin_del = tab_origin.clone();
+                let author = custom_pack
+                    .as_ref()
+                    .map(|p| p.created_by.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "AI Agent".to_string());
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.warning.opacity(0.45))
+                        .bg(theme.warning.opacity(0.10))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(theme.warning)
+                                .min_w_0()
+                                .child(Icon::new(IconName::Wrench).size(px(13.0)))
+                                .child(format!("Custom AI tools · cached by {author}")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("btn-add-more-custom")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::Sparkles)
+                                        .label("Refine / Add")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_generate_custom_tools_flow(None, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-clear-site-custom")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Trash)
+                                        .tooltip("Delete cached custom tools for this site")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_custom_tools_for_origin(
+                                                &origin_del,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // Archived Custom Tools strip (when user reverted to Native WebMCP)
+            .when(archived_custom_count > 0, |this| {
+                let origin_use = tab_origin.clone();
+                let origin_del = tab_origin.clone();
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary.opacity(0.4))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "Using native WebMCP · {archived_custom_count} archived custom tool(s)"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("btn-use-archived-custom")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Use Custom")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.set_origin_tool_mode(
+                                                &origin_use,
+                                                SiteToolMode::UseCustom,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-del-archived-custom")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Delete")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_custom_tools_for_origin(
+                                                &origin_del,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        ),
+                )
+            })
             // Live Conformance Scorecard strip
             .when_some(report_summary, |this, (pass, warn)| {
                 let all_good = warn == 0;
@@ -6643,8 +7710,22 @@ impl BrowserApp {
                                 .text_xs()
                                 .text_center()
                                 .text_color(theme.muted_foreground)
-                                .child("Expose tools via document.modelContext.registerTool() or declarative <form toolname=\"...\">."),
-                        ),
+                                .child("This site doesn't expose native WebMCP tools yet. Let your embedded AI agent analyze the page and synthesize reusable cached tools."),
+                        )
+                        .when(!is_new_tab && !is_inprivate_tab, |d| {
+                            d.child(
+                                div().pt_2().child(
+                                    Button::new("btn-generate-custom-tools")
+                                        .small()
+                                        .primary()
+                                        .icon(IconName::Sparkles)
+                                        .label("Generate Custom Tools with AI")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_generate_custom_tools_flow(None, window, cx);
+                                        })),
+                                ),
+                            )
+                        }),
                 )
             })
             .when(!tools.is_empty(), |this| {
@@ -6713,9 +7794,17 @@ impl BrowserApp {
                                                         .px(px(6.0))
                                                         .py(px(1.0))
                                                         .rounded_full()
-                                                        .bg(theme.secondary)
+                                                        .bg(if tool.source.is_custom() {
+                                                            theme.warning.opacity(0.18)
+                                                        } else {
+                                                            theme.secondary
+                                                        })
                                                         .text_xs()
-                                                        .text_color(theme.muted_foreground)
+                                                        .text_color(if tool.source.is_custom() {
+                                                            theme.warning
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
                                                         .child(source_label),
                                                 )
                                                 .when(read_only, |d| {
@@ -6761,7 +7850,14 @@ impl BrowserApp {
                 let schema_md = format!("```json\n{schema_pretty}\n```");
                 let is_running = in_flight.is_some();
                 let is_declarative = tool.source == ToolSource::DeclarativeForm;
+                let is_custom_tool = tool.source.is_custom();
                 let tool_name_for_hi = tool.name.clone();
+                let tool_name_for_refine = tool.name.clone();
+                let tool_name_for_del = tool.name.clone();
+                let origin_for_del = tab_origin.clone();
+                let custom_code_md = selected_custom_code
+                    .as_ref()
+                    .map(|c| format!("```js\n{c}\n```"));
                 let tool_for_reset = tool.clone();
                 let show_form = runner_mode == RunnerMode::Form && has_form_fields;
                 let form_fields = self.form_fields.clone();
@@ -6884,6 +7980,42 @@ impl BrowserApp {
                                                             cx,
                                                         );
                                                     })),
+                                            )
+                                        })
+                                        .when(is_custom_tool, |d| {
+                                            d.child(
+                                                Button::new("btn-refine-custom-tool")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Sparkles)
+                                                    .tooltip("Ask AI agent to refine or fix this custom tool")
+                                                    .label("Refine")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.start_generate_custom_tools_flow(
+                                                                Some(tool_name_for_refine.clone()),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("btn-delete-custom-tool")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Trash)
+                                                    .tooltip("Delete this custom tool from cache")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.delete_custom_tools_for_origin(
+                                                                &origin_for_del,
+                                                                Some(&tool_name_for_del),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
                                             )
                                         })
                                         .child(
@@ -7073,7 +8205,38 @@ impl BrowserApp {
                                     .selectable(true)
                                     .text_xs(),
                                 ),
-                        ),
+                        )
+                        .when_some(custom_code_md, |d, code_md| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.warning)
+                                    .child("Custom JS Implementation (CSP-proof CDP)"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "custom-code-scroll-{}",
+                                        tool.name
+                                    )))
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(theme.secondary.opacity(0.45))
+                                    .max_h(px(180.0))
+                                    .overflow_y_scroll()
+                                    .child(
+                                        TextView::markdown(
+                                            SharedString::from(format!(
+                                                "custom-code-md-{}",
+                                                tool.name
+                                            )),
+                                            code_md,
+                                        )
+                                        .selectable(true)
+                                        .text_xs(),
+                                    ),
+                            )
+                        }),
                 )
             })
             .when_some(last_result, |this, res| {
@@ -8028,6 +9191,205 @@ impl BrowserApp {
                         d.child(div().text_xs().text_color(theme.primary).child(note))
                     }),
             )
+            // Custom Tools Authoring Skill & Cached Sites Manager
+            .child({
+                let skill_bytes = self.custom_skill_text.len();
+                let cached_packs = self.custom_tools.packs.clone();
+                div()
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child("CUSTOM TOOLS AUTHORING SKILL"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if skill_bytes > 6144 {
+                                        theme.warning
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(format!("{:.1} KB", skill_bytes as f64 / 1024.0)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Living Markdown playbook (`custom-webmcp-authoring.md`) used by embedded AI agents when synthesizing custom site tools. Agents can propose new reusable lessons as you browse."),
+                    )
+                    .child(Textarea::new(&self.skill_editor_input).small().h(px(140.0)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("btn-save-custom-skill")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Save Skill")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let next = this.skill_editor_input.read(cx).value().to_string();
+                                        CustomToolSkillStore::save(&this.skill_path, &next);
+                                        this.custom_skill_text = next;
+                                        this.set_status_toast(
+                                            "Saved custom-webmcp-authoring.md",
+                                            false,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-reset-custom-skill")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Reset to Default")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let reset =
+                                            CustomToolSkillStore::reset_to_default(&this.skill_path);
+                                        this.custom_skill_text = reset.clone();
+                                        this.skill_editor_input.update(cx, |s, cx| {
+                                            s.set_value(reset, window, cx);
+                                        });
+                                        this.set_status_toast(
+                                            "Reset Custom Tools Skill to default",
+                                            false,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .when(!cached_packs.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.foreground)
+                                        .child(format!(
+                                            "Cached Custom Tool Sites ({})",
+                                            cached_packs.len()
+                                        )),
+                                )
+                                .children(cached_packs.into_iter().enumerate().map(|(ix, pack)| {
+                                    let origin_toggle = pack.origin.clone();
+                                    let origin_del = pack.origin.clone();
+                                    let next_mode = if pack.mode == SiteToolMode::UseCustom {
+                                        SiteToolMode::PreferNative
+                                    } else {
+                                        SiteToolMode::UseCustom
+                                    };
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(theme.secondary.opacity(0.45))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(pack.origin.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format!(
+                                                            "{} tool(s) · {}",
+                                                            pack.tools.len(),
+                                                            if pack.mode == SiteToolMode::UseCustom
+                                                            {
+                                                                "Custom active"
+                                                            } else {
+                                                                "Native preferred"
+                                                            }
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "toggle-pack-mode-{ix}"
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(if pack.mode == SiteToolMode::UseCustom {
+                                                        "Prefer Native"
+                                                    } else {
+                                                        "Use Custom"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.set_origin_tool_mode(
+                                                                &origin_toggle,
+                                                                next_mode,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "del-pack-{ix}"
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Trash)
+                                                    .tooltip("Delete cached custom tools")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.delete_custom_tools_for_origin(
+                                                                &origin_del,
+                                                                None,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                ),
+                                        )
+                                })),
+                        )
+                    })
+            })
     }
 
     fn render_bookmarks_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -8881,6 +10243,110 @@ fn clean_tool_display_name(name: Option<&str>, title: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+fn parse_cdp_custom_tool_result(
+    call_id: String,
+    tool_name: String,
+    duration_ms: u64,
+    cdp_result: Result<String, String>,
+) -> ToolInvocationResult {
+    let raw_cdp = match cdp_result {
+        Ok(s) => s,
+        Err(err) => {
+            return ToolInvocationResult {
+                call_id,
+                tool_name,
+                ok: false,
+                content: vec![ToolContentBlock::Text {
+                    text: format!("CDP error: {err}"),
+                }],
+                raw_result: None,
+                error: Some(err),
+                duration_ms,
+            };
+        }
+    };
+
+    let cdp_val: serde_json::Value = serde_json::from_str(&raw_cdp).unwrap_or(serde_json::Value::Null);
+    if let Some(exc) = cdp_val.get("exceptionDetails") {
+        let msg = exc
+            .get("exception")
+            .and_then(|e| e.get("description"))
+            .and_then(|d| d.as_str())
+            .or_else(|| exc.get("text").and_then(|t| t.as_str()))
+            .unwrap_or("Uncaught JS exception in custom tool")
+            .to_string();
+        return ToolInvocationResult {
+            call_id,
+            tool_name,
+            ok: false,
+            content: vec![ToolContentBlock::Text {
+                text: format!("Error: {msg}"),
+            }],
+            raw_result: None,
+            error: Some(msg),
+            duration_ms,
+        };
+    }
+
+    let returned_str = cdp_val
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if let Ok(envelope) = serde_json::from_str::<serde_json::Value>(returned_str) {
+        let ok = envelope.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        if ok {
+            let res_val = envelope
+                .get("result")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let block = match &res_val {
+                serde_json::Value::String(s) => ToolContentBlock::Text { text: s.clone() },
+                other => ToolContentBlock::Json {
+                    data: other.clone(),
+                },
+            };
+            return ToolInvocationResult {
+                call_id,
+                tool_name,
+                ok: true,
+                content: vec![block],
+                raw_result: Some(res_val),
+                error: None,
+                duration_ms,
+            };
+        }
+        let err = envelope
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Custom tool failed")
+            .to_string();
+        return ToolInvocationResult {
+            call_id,
+            tool_name,
+            ok: false,
+            content: vec![ToolContentBlock::Text {
+                text: format!("Error: {err}"),
+            }],
+            raw_result: None,
+            error: Some(err),
+            duration_ms,
+        };
+    }
+
+    ToolInvocationResult {
+        call_id,
+        tool_name,
+        ok: true,
+        content: vec![ToolContentBlock::Text {
+            text: returned_str.to_string(),
+        }],
+        raw_result: Some(serde_json::Value::String(returned_str.to_string())),
+        error: None,
+        duration_ms,
+    }
 }
 
 fn extract_cdp_eval_pretty(raw_json: &str) -> String {

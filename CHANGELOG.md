@@ -4,6 +4,22 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-16
+
+### Added
+- **AI-Synthesized Custom WebMCP Tools (Site Tool Cache):**
+  - Turn any non-WebMCP website (verified live on [`play2048.co`](https://play2048.co/)) into a WebMCP-enabled site: click **Generate Custom Tools with AI** in the Tools panel (or ask any embedded agent) to analyze the live DOM, synthesize reusable JS tools, verify them live, and cache them per origin under `%LOCALAPPDATA%\mcpbrowser\Profiles\<profile>\custom-tools.json`.
+  - **CSP-Proof Execution:** Cached custom tools execute via WebView2 CDP `Runtime.evaluate` (`awaitPromise: true`, `userGesture: true`), working cleanly even on strict-CSP sites while remaining strictly isolated from InPrivate tabs.
+  - **Mandatory Human Code Review:** `browser_save_custom_tools` always surfaces an in-app approval card displaying the target origin and full JS implementation before caching.
+  - **Clear Custom vs. Native Distinction & 1-Click Native Revert:** Custom tools display a distinct amber **`N custom`** URL pill, **`Custom (AI)`** tool badges, and a collapsible JS code viewer with **Refine** / **Delete** controls. Whenever a site later ships native WebMCP tools, a prominent banner offers 1-click **Revert to Native Tools**, **Delete Custom Cache**, or **Keep Custom**.
+- **Built-In Self-Improving Custom Tool Authoring Skill:**
+  - Ships a curated Markdown playbook (`skills/custom-webmcp-authoring.md`) readable via `browser_get_authoring_skill` and editable in **Settings → Custom Tools Authoring Skill** (with live size indicator, **Reset to Default**, and a **Cached Custom Tool Sites** manager).
+  - Agents can suggest reusable cross-site lessons via `browser_propose_skill_update`, surfaced as an explicit **[Add to Skill] / [Dismiss]** approval card.
+- **New Built-In MCP Tools:** `browser_inspect_dom`, `browser_save_custom_tools`, `browser_delete_custom_tools`, `browser_get_authoring_skill`, and `browser_propose_skill_update`.
+
+### Fixed
+- Increased Windows main-thread stack reserve to 8 MB (`/STACK:8388608`) in `crates/app/build.rs` to prevent debug-build stack overflows on deep GPUI builder trees.
+
 ## [1.0.1] - 2026-12-16
 
 ### Fixed

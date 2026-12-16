@@ -61,7 +61,7 @@ impl WebMcpReport {
                     });
                 }
                 ToolSource::DeclarativeForm => declarative_form_count += 1,
-                ToolSource::NativeCdp => {}
+                ToolSource::NativeCdp | ToolSource::CustomCached => {}
             }
 
             if tool.description.trim().is_empty() {

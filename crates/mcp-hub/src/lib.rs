@@ -28,7 +28,9 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
-use webmcp_protocol::{CookieSpec, TabId, ToolContentBlock, ToolDescriptor, ToolInvocationResult};
+use webmcp_protocol::{
+    CookieSpec, CustomToolSpec, TabId, ToolContentBlock, ToolDescriptor, ToolInvocationResult,
+};
 
 /// Controls which open tabs' WebMCP tools are exposed to connected agents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -129,6 +131,26 @@ pub enum McpCommand {
         tool_name: String,
         method: String,
         params_json: String,
+        response_tx: oneshot::Sender<Result<String, String>>,
+    },
+    SaveCustomTools {
+        tab_id: TabId,
+        replace_all: bool,
+        tools: Vec<CustomToolSpec>,
+        response_tx: oneshot::Sender<Result<String, String>>,
+    },
+    DeleteCustomTools {
+        tab_id: TabId,
+        tool_name: Option<String>,
+        response_tx: oneshot::Sender<Result<String, String>>,
+    },
+    GetAuthoringSkill {
+        response_tx: oneshot::Sender<Result<String, String>>,
+    },
+    ProposeSkillUpdate {
+        title: String,
+        rationale: String,
+        rule_markdown: String,
         response_tx: oneshot::Sender<Result<String, String>>,
     },
 }
@@ -745,9 +767,10 @@ impl ServerHandler for McpHubHandler {
         cfg.server_info = info;
         cfg.instructions = Some(
             "Connected to mcpbrowser (Microsoft Edge WebView2). \
-             Use `browser_get_page_info` to see the active webpage and its WebMCP tools, \
-             `browser_read_page` / `browser_get_selection` / `browser_extract_links` / `browser_capture_screenshot` to read and inspect ANY webpage, \
+             Use `browser_get_page_info` to see the active webpage and its WebMCP tools (native or custom cached), \
+             `browser_read_page` / `browser_inspect_dom` / `browser_get_selection` / `browser_extract_links` / `browser_capture_screenshot` to read and inspect ANY webpage, \
              `browser_list_tabs` / `browser_switch_tab` / `browser_navigate` to manage tabs, \
+             `browser_get_authoring_skill` / `browser_save_custom_tools` / `browser_delete_custom_tools` / `browser_propose_skill_update` to synthesize and cache reusable custom WebMCP tools for sites without native WebMCP, \
              and call any discovered webpage WebMCP tools directly."
                 .to_string(),
         );
@@ -878,6 +901,7 @@ async fn execute_tool_shared(
         "browser_get_page_info" => {
             let snap = shared.snapshot.read().expect("snapshot lock poisoned").clone();
             let active_exposed = snap.tabs.iter().any(|t| t.id == snap.active_tab);
+            let has_custom = active_exposed && snap.active_tools.iter().any(|t| t.source.is_custom());
             let payload = serde_json::json!({
                 "activeTab": if active_exposed { serde_json::json!(snap.active_tab) } else { Value::Null },
                 "title": if active_exposed { snap.active_title.as_str() } else { "" },
@@ -885,11 +909,13 @@ async fn execute_tool_shared(
                 "origin": if active_exposed { snap.active_origin.as_str() } else { "" },
                 "inPrivateActive": !active_exposed && !snap.tabs.is_empty(),
                 "exposurePolicy": snap.exposure_policy,
+                "toolMode": if has_custom { "custom" } else { "native" },
                 "webmcpTools": if active_exposed {
                     snap.active_tools.iter().map(|t| serde_json::json!({
                         "name": t.name,
                         "description": t.description,
                         "source": t.source,
+                        "isCustom": t.source.is_custom(),
                         "readOnly": t.is_read_only(),
                     })).collect::<Vec<_>>()
                 } else {
@@ -1075,6 +1101,202 @@ async fn execute_tool_shared(
                 "bytes": decoded.len(),
             }))
             .unwrap_or_default());
+        }
+        "browser_inspect_dom" => {
+            let tab_id = resolve_target_tab_id(shared, &args)?;
+            let selector = args
+                .get("selector")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("body");
+            let max_nodes = args
+                .get("maxNodes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(140)
+                .clamp(20, 400);
+            let selector_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"body\"".into());
+            let expr = format!(
+                r#"(() => {{
+  const rootSel = {selector_json};
+  const root = document.querySelector(rootSel) || document.body;
+  if (!root) return JSON.stringify({{ error: 'Root element not found for selector: ' + rootSel }});
+  const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','SVG','PATH','META','LINK','TEMPLATE']);
+  const interestingTags = new Set(['BUTTON','A','INPUT','SELECT','TEXTAREA','FORM','CANVAS','TABLE','H1','H2','H3','H4','MAIN','SECTION','ARTICLE','DIALOG','NAV']);
+  const elements = [];
+  let truncated = false;
+  const walk = (el, depth) => {{
+    if (!el || el.nodeType !== 1 || skip.has(el.tagName) || depth > 14) return;
+    if (elements.length >= {max_nodes}) {{ truncated = true; return; }}
+    const style = window.getComputedStyle(el);
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) return;
+    const tag = el.tagName;
+    const id = el.id || '';
+    const cls = typeof el.className === 'string' ? el.className.trim().slice(0, 120) : '';
+    const role = el.getAttribute('role') || '';
+    const aria = el.getAttribute('aria-label') || el.getAttribute('aria-describedby') || '';
+    const dataAttrs = {{}};
+    for (const attr of Array.from(el.attributes || [])) {{
+      if (attr.name.startsWith('data-') && Object.keys(dataAttrs).length < 6) {{
+        dataAttrs[attr.name] = String(attr.value || '').slice(0, 80);
+      }}
+    }}
+    let directText = '';
+    for (const ch of el.childNodes) {{
+      if (ch.nodeType === 3) {{
+        const t = (ch.textContent || '').replace(/\s+/g, ' ').trim();
+        if (t) directText += (directText ? ' ' : '') + t;
+      }}
+    }}
+    directText = directText.slice(0, 120);
+    const hasData = Object.keys(dataAttrs).length > 0;
+    const isInteractive = interestingTags.has(tag) || role || aria || el.hasAttribute('tabindex') || el.hasAttribute('contenteditable');
+    const isInformative = id || hasData || directText || (cls && (el.children.length <= 2 || cls.includes('tile') || cls.includes('grid') || cls.includes('score') || cls.includes('board') || cls.includes('game')));
+    if (isInteractive || isInformative) {{
+      const entry = {{ d: depth, tag: tag.toLowerCase() }};
+      if (id) entry.id = id;
+      if (cls) entry.cls = cls;
+      if (role) entry.role = role;
+      if (aria) entry.aria = aria.slice(0, 100);
+      if (hasData) entry.data = dataAttrs;
+      if (tag === 'INPUT' || tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA') {{
+        if (el.type) entry.type = el.type;
+        if (el.name) entry.name = el.name;
+        if (el.placeholder) entry.placeholder = el.placeholder.slice(0, 80);
+        if (el.disabled) entry.disabled = true;
+      }}
+      if (tag === 'A' && el.getAttribute('href')) entry.href = el.getAttribute('href').slice(0, 120);
+      if (directText) entry.text = directText;
+      if (tag === 'CANVAS') {{ entry.w = el.width; entry.h = el.height; }}
+      elements.push(entry);
+    }}
+    for (const child of el.children) walk(child, depth + 1);
+  }};
+  walk(root, 0);
+  let lsKeys = [];
+  try {{ lsKeys = Object.keys(window.localStorage || {{}}).slice(0, 40); }} catch {{}}
+  return JSON.stringify({{
+    title: document.title || '',
+    url: location.href,
+    origin: location.origin,
+    rootSelector: rootSel,
+    nodeCount: elements.length,
+    truncated,
+    localStorageKeys: lsKeys,
+    elements
+  }}, null, 2);
+}})()"#
+            );
+            return run_cdp_eval_string(shared, tab_id, "browser_inspect_dom", expr).await;
+        }
+        "browser_save_custom_tools" => {
+            let tab_id = resolve_target_tab_id(shared, &args)?;
+            let replace_all = args
+                .get("replaceAll")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let Some(raw_tools) = args.get("tools") else {
+                return Err("Missing required array parameter 'tools'".to_string());
+            };
+            let parsed: Vec<CustomToolSpec> = serde_json::from_value(raw_tools.clone())
+                .map_err(|e| format!("Invalid 'tools' payload: {e}"))?;
+            validate_custom_tool_specs(&parsed)?;
+
+            let (response_tx, response_rx) = oneshot::channel();
+            shared
+                .cmd_tx
+                .send(McpCommand::SaveCustomTools {
+                    tab_id,
+                    replace_all,
+                    tools: parsed,
+                    response_tx,
+                })
+                .map_err(|_| "Browser UI is no longer running".to_string())?;
+            return match tokio::time::timeout(Duration::from_secs(180), response_rx).await {
+                Ok(Ok(Ok(msg))) => Ok(msg),
+                Ok(Ok(Err(err))) => Err(err),
+                Ok(Err(_)) => Err("Custom tool save request was cancelled".to_string()),
+                Err(_) => Err("Timed out waiting for user approval of custom tools (180s)".to_string()),
+            };
+        }
+        "browser_delete_custom_tools" => {
+            let tab_id = resolve_target_tab_id(shared, &args)?;
+            let tool_name = args
+                .get("toolName")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let (response_tx, response_rx) = oneshot::channel();
+            shared
+                .cmd_tx
+                .send(McpCommand::DeleteCustomTools {
+                    tab_id,
+                    tool_name,
+                    response_tx,
+                })
+                .map_err(|_| "Browser UI is no longer running".to_string())?;
+            return match tokio::time::timeout(Duration::from_secs(120), response_rx).await {
+                Ok(Ok(Ok(msg))) => Ok(msg),
+                Ok(Ok(Err(err))) => Err(err),
+                Ok(Err(_)) => Err("Custom tool delete request was cancelled".to_string()),
+                Err(_) => Err("Timed out waiting for custom tool deletion approval".to_string()),
+            };
+        }
+        "browser_get_authoring_skill" => {
+            let (response_tx, response_rx) = oneshot::channel();
+            shared
+                .cmd_tx
+                .send(McpCommand::GetAuthoringSkill { response_tx })
+                .map_err(|_| "Browser UI is no longer running".to_string())?;
+            return match tokio::time::timeout(Duration::from_secs(10), response_rx).await {
+                Ok(Ok(Ok(skill))) => Ok(skill),
+                Ok(Ok(Err(err))) => Err(err),
+                _ => Err("Failed to load custom tools authoring skill".to_string()),
+            };
+        }
+        "browser_propose_skill_update" => {
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let rationale = args
+                .get("rationale")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let rule_markdown = args
+                .get("ruleMarkdown")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if title.is_empty() || rule_markdown.is_empty() {
+                return Err(
+                    "Both 'title' and 'ruleMarkdown' must be non-empty strings.".to_string()
+                );
+            }
+            if rule_markdown.len() > 4096 {
+                return Err("Skill update 'ruleMarkdown' must be <= 4096 bytes.".to_string());
+            }
+            let (response_tx, response_rx) = oneshot::channel();
+            shared
+                .cmd_tx
+                .send(McpCommand::ProposeSkillUpdate {
+                    title,
+                    rationale,
+                    rule_markdown,
+                    response_tx,
+                })
+                .map_err(|_| "Browser UI is no longer running".to_string())?;
+            return match tokio::time::timeout(Duration::from_secs(180), response_rx).await {
+                Ok(Ok(Ok(msg))) => Ok(msg),
+                Ok(Ok(Err(err))) => Err(err),
+                Ok(Err(_)) => Err("Skill update proposal was cancelled".to_string()),
+                Err(_) => Err("Timed out waiting for user approval of skill update (180s)".to_string()),
+            };
         }
         _ => {}
     }
@@ -1301,8 +1523,133 @@ fn builtin_browser_tools() -> Vec<Tool> {
     capture_screenshot.description = Some(Cow::Borrowed(
         "Capture a PNG screenshot of the active or specified tab viewport and return the saved file path.",
     ));
-    capture_screenshot.input_schema = tab_opt_schema;
-    capture_screenshot.annotations = Some(read_only_ann);
+    capture_screenshot.input_schema = tab_opt_schema.clone();
+    capture_screenshot.annotations = Some(read_only_ann.clone());
+
+    let inspect_dom_schema = Arc::new(value_to_json_object(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "tabId": {
+                "type": "integer",
+                "description": "Optional numeric tab ID (defaults to active tab)"
+            },
+            "selector": {
+                "type": "string",
+                "description": "Optional CSS root selector (defaults to 'body')"
+            },
+            "maxNodes": {
+                "type": "integer",
+                "description": "Maximum structural/interactive elements to return (default 140, max 400)"
+            }
+        }
+    })));
+    let mut inspect_dom = Tool::default();
+    inspect_dom.name = Cow::Borrowed("browser_inspect_dom");
+    inspect_dom.description = Some(Cow::Borrowed(
+        "Return a compact structured DOM snapshot (tags, ids, classes, roles, aria/data attributes, canvases, interactive controls, and localStorage key names) to analyze a site and build custom WebMCP tools.",
+    ));
+    inspect_dom.input_schema = inspect_dom_schema;
+    inspect_dom.annotations = Some(read_only_ann.clone());
+
+    let save_custom_schema = Arc::new(value_to_json_object(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "tabId": {
+                "type": "integer",
+                "description": "Optional numeric tab ID (defaults to active tab)"
+            },
+            "replaceAll": {
+                "type": "boolean",
+                "description": "If true, replace all existing custom tools for this origin; otherwise upsert by tool name (default false)"
+            },
+            "tools": {
+                "type": "array",
+                "description": "Custom WebMCP tools to cache for this site's origin (requires user approval)",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Short snake_case tool name (not starting with browser_)" },
+                        "description": { "type": "string", "description": "Clear description of what the tool reads or does" },
+                        "inputSchema": { "type": "object", "description": "JSON Schema object for arguments" },
+                        "annotations": {
+                            "type": "object",
+                            "properties": {
+                                "readOnlyHint": { "type": "boolean" },
+                                "destructiveHint": { "type": "boolean" },
+                                "idempotentHint": { "type": "boolean" }
+                            }
+                        },
+                        "code": { "type": "string", "description": "Async JS function body receiving `args` and returning JSON/string (executed via CSP-proof CDP)" }
+                    },
+                    "required": ["name", "description", "code"]
+                }
+            }
+        },
+        "required": ["tools"]
+    })));
+    let mut save_custom = Tool::default();
+    save_custom.name = Cow::Borrowed("browser_save_custom_tools");
+    save_custom.description = Some(Cow::Borrowed(
+        "Propose and cache reusable custom AI-synthesized WebMCP tools for the active website's origin. Always prompts the user to review and approve the JS code before saving.",
+    ));
+    save_custom.input_schema = save_custom_schema;
+
+    let delete_custom_schema = Arc::new(value_to_json_object(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "tabId": {
+                "type": "integer",
+                "description": "Optional numeric tab ID (defaults to active tab)"
+            },
+            "toolName": {
+                "type": "string",
+                "description": "Optional single custom tool name to remove; omit to delete all custom tools cached for this origin"
+            }
+        }
+    })));
+    let mut delete_custom = Tool::default();
+    delete_custom.name = Cow::Borrowed("browser_delete_custom_tools");
+    delete_custom.description = Some(Cow::Borrowed(
+        "Delete one or all cached custom WebMCP tools for the active site's origin (requires user confirmation).",
+    ));
+    delete_custom.input_schema = delete_custom_schema;
+
+    let empty_skill_schema = Arc::new(value_to_json_object(serde_json::json!({
+        "type": "object",
+        "properties": {}
+    })));
+    let mut get_skill = Tool::default();
+    get_skill.name = Cow::Borrowed("browser_get_authoring_skill");
+    get_skill.description = Some(Cow::Borrowed(
+        "Read the user's living Custom WebMCP Tool Authoring Skill playbook (`custom-webmcp-authoring.md`) before building custom site tools.",
+    ));
+    get_skill.input_schema = empty_skill_schema;
+    get_skill.annotations = Some(read_only_ann);
+
+    let propose_skill_schema = Arc::new(value_to_json_object(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "title": {
+                "type": "string",
+                "description": "Short descriptive title for the reusable lesson"
+            },
+            "rationale": {
+                "type": "string",
+                "description": "Brief explanation of what prompted this lesson (e.g. learned while building tools on play2048.co)"
+            },
+            "ruleMarkdown": {
+                "type": "string",
+                "description": "Concise, generalizable Markdown bullet(s) or pattern to append to the authoring skill (avoid site-specific selectors)"
+            }
+        },
+        "required": ["title", "rationale", "ruleMarkdown"]
+    })));
+    let mut propose_skill = Tool::default();
+    propose_skill.name = Cow::Borrowed("browser_propose_skill_update");
+    propose_skill.description = Some(Cow::Borrowed(
+        "Suggest a reusable improvement to the user's Custom WebMCP Tool Authoring Skill after discovering a generalizable web pattern or pitfall. Always requires user approval.",
+    ));
+    propose_skill.input_schema = propose_skill_schema;
 
     vec![
         page_info,
@@ -1313,7 +1660,60 @@ fn builtin_browser_tools() -> Vec<Tool> {
         get_selection,
         extract_links,
         capture_screenshot,
+        inspect_dom,
+        save_custom,
+        delete_custom,
+        get_skill,
+        propose_skill,
     ]
+}
+
+fn validate_custom_tool_specs(tools: &[CustomToolSpec]) -> Result<(), String> {
+    if tools.is_empty() {
+        return Err("At least one custom tool must be provided.".to_string());
+    }
+    if tools.len() > 20 {
+        return Err("A single save request supports at most 20 custom tools.".to_string());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for t in tools {
+        let name = t.name.trim();
+        if name.is_empty() || name.len() > 64 {
+            return Err(format!("Invalid tool name '{name}': must be 1..=64 chars."));
+        }
+        if name.starts_with("browser_") {
+            return Err(format!(
+                "Custom tool name '{name}' cannot start with reserved prefix 'browser_'."
+            ));
+        }
+        let valid_chars = name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| {
+                if i == 0 {
+                    b.is_ascii_alphabetic()
+                } else {
+                    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+                }
+            });
+        if !valid_chars {
+            return Err(format!(
+                "Invalid tool name '{name}': must start with a letter and contain only ASCII letters, digits, '_' or '-'."
+            ));
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(format!("Duplicate custom tool name '{name}' in payload."));
+        }
+        if t.code.trim().is_empty() {
+            return Err(format!("Custom tool '{name}' has empty JS code."));
+        }
+        if t.code.len() > 65_536 {
+            return Err(format!(
+                "Custom tool '{name}' JS code exceeds 64 KB limit."
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn resolve_target_tab_id(shared: &Arc<SharedHubState>, args: &Value) -> Result<TabId, String> {
@@ -1429,9 +1829,20 @@ fn to_rmcp_tool(desc: &ToolDescriptor, override_name: Option<(String, String)>) 
     ann.idempotent_hint = desc.annotations.idempotent_hint;
     ann.open_world_hint = desc.annotations.open_world_hint;
 
+    let custom_prefix = if desc.source.is_custom() {
+        "[Custom cached] "
+    } else {
+        ""
+    };
     let (name, description) = match override_name {
-        Some((ns_name, prefix)) => (ns_name, format!("{prefix}{}", desc.description)),
-        None => (desc.name.clone(), desc.description.clone()),
+        Some((ns_name, prefix)) => (
+            ns_name,
+            format!("{prefix}{custom_prefix}{}", desc.description),
+        ),
+        None => (
+            desc.name.clone(),
+            format!("{custom_prefix}{}", desc.description),
+        ),
     };
 
     let mut tool = Tool::default();
@@ -1528,7 +1939,42 @@ mod tests {
         assert!(names.contains(&"browser_get_selection"));
         assert!(names.contains(&"browser_extract_links"));
         assert!(names.contains(&"browser_capture_screenshot"));
+        assert!(names.contains(&"browser_inspect_dom"));
+        assert!(names.contains(&"browser_save_custom_tools"));
+        assert!(names.contains(&"browser_delete_custom_tools"));
+        assert!(names.contains(&"browser_get_authoring_skill"));
+        assert!(names.contains(&"browser_propose_skill_update"));
         assert_eq!(parse_namespaced_tool("tab2__get_weather"), Some((TabId(2), "get_weather")));
+    }
+
+    #[test]
+    fn custom_tool_validation_blocks_reserved_prefix_and_empty_code() {
+        let valid = vec![CustomToolSpec {
+            name: "make_move".into(),
+            description: "Slide 2048 tiles".into(),
+            input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+            annotations: WebAnn::default(),
+            code: "return { ok: true };".into(),
+        }];
+        assert!(validate_custom_tool_specs(&valid).is_ok());
+
+        let reserved = vec![CustomToolSpec {
+            name: "browser_hack".into(),
+            description: "Reserved prefix".into(),
+            input_schema: serde_json::json!({}),
+            annotations: WebAnn::default(),
+            code: "return 1;".into(),
+        }];
+        assert!(validate_custom_tool_specs(&reserved).is_err());
+
+        let empty_code = vec![CustomToolSpec {
+            name: "get_state".into(),
+            description: "Empty".into(),
+            input_schema: serde_json::json!({}),
+            annotations: WebAnn::default(),
+            code: "   ".into(),
+        }];
+        assert!(validate_custom_tool_specs(&empty_code).is_err());
     }
 
     #[test]

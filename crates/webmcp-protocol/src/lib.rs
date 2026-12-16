@@ -25,6 +25,8 @@ pub enum ToolSource {
     DeclarativeForm,
     /// Discovered from Chromium's native WebMCP engine via CDP.
     NativeCdp,
+    /// AI-synthesized custom site tool cached per origin and executed via CSP-proof CDP.
+    CustomCached,
 }
 
 impl ToolSource {
@@ -34,6 +36,40 @@ impl ToolSource {
             Self::ImperativeNavigatorLegacy => "navigator (legacy)",
             Self::DeclarativeForm => "<form> declarative",
             Self::NativeCdp => "native CDP",
+            Self::CustomCached => "Custom (AI)",
+        }
+    }
+
+    pub fn is_custom(&self) -> bool {
+        matches!(self, Self::CustomCached)
+    }
+}
+
+/// Authoring payload for an AI-synthesized custom WebMCP tool cached per site origin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomToolSpec {
+    pub name: String,
+    pub description: String,
+    #[serde(default = "default_object_schema")]
+    pub input_schema: Value,
+    #[serde(default)]
+    pub annotations: ToolAnnotations,
+    /// Async JavaScript function body receiving `(args)` and returning a JSON-serializable result.
+    pub code: String,
+}
+
+impl CustomToolSpec {
+    pub fn to_descriptor(&self, origin: &str) -> ToolDescriptor {
+        ToolDescriptor {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            input_schema: self.input_schema.clone(),
+            output_schema: None,
+            annotations: self.annotations.clone(),
+            source: ToolSource::CustomCached,
+            auto_submit: false,
+            origin: origin.to_string(),
         }
     }
 }

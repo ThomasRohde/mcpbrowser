@@ -8,7 +8,7 @@
 
 Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** (reusing the system Evergreen runtime — no bundled Chromium).
 
-[![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-22C55E)](#windows-installer--release)
+[![Release v1.1.0](https://img.shields.io/badge/Release-v1.1.0-22C55E)](#windows-installer--release)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white)](#windows-installer--release)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white)](#building-from-source)
 [![GPUI + gpui-kit](https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit%201.0-3B82F6)](#architecture)
@@ -28,7 +28,7 @@ Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** 
 `mcpbrowser` is an everyday Windows browser built from the ground up for **AI-assisted browsing and WebMCP**:
 
 - **Continue seamlessly from Microsoft Edge:** Built-in Windows Primary Account SSO, 1-click Edge Bookmarks / History / DPAPI Cookie migration, JSON & Netscape `cookies.txt` import, plus a bundled Manifest V3 **Edge Companion Extension** (`extensions/edge-handoff/`) that transfers any live Edge tab — including `HttpOnly` and Edge 127+ App-Bound Encrypted (`v20`) sessions — into `mcpbrowser` in one click.
-- **Universal AI browsing on *every* website:** Built-in `browser_read_page`, `browser_get_selection`, `browser_extract_links`, and `browser_capture_screenshot` tools, native right-click **"Ask AI Agent about selection"** / **"Summarize page with AI Agent"**, `@tab` multi-tab context chips, and persistent per-profile chat history.
+- **Universal AI browsing & AI-Synthesized Custom WebMCP Tools:** Built-in `browser_read_page`, `browser_inspect_dom`, `browser_get_selection`, `browser_extract_links`, and `browser_capture_screenshot` tools, native right-click **"Ask AI Agent about selection"** / **"Summarize page with AI Agent"**, `@tab` multi-tab context chips, and **on-demand Custom WebMCP Tools** — ask any embedded agent to analyze a non-WebMCP site (like `play2048.co`), build & cache CSP-proof custom tools per origin with mandatory code review, evolve its built-in **Custom Tools Authoring Skill**, and revert in 1 click whenever the site adds native WebMCP tools.
 - **First-class WebMCP support:** Native `document.modelContext.registerTool(...)`, declarative `<form toolname="...">`, schema-generated Form Runner, Conformance Scorecards, and multi-tab MCP exposure for **Antigravity, GitHub Copilot, Claude Code, OpenAI Codex, Direct OpenAI-compatible APIs (Gemini / OpenAI / Ollama), and Custom ACP agents**.
 - **Real daily-driver ergonomics:** Native GPUI New Tab / Start Page, Smart Omnibox (URL vs. Google / DuckDuckGo / Bing / Perplexity / Kagi), Session Restore, `Ctrl+Shift+T` closed-tab recovery, real Favicons, Audio/Mute tabs, Pinned Tabs, Per-Tab Zoom, Find in Page (`Ctrl+F`), Download Manager (`Ctrl+J`), Multi-Profile & InPrivate tabs (`Ctrl+Shift+N`).
 
