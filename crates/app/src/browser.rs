@@ -31,7 +31,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mcp_hub::{
-    BrowserSnapshot, McpCommand, McpHubHandle, TabExposurePolicy, TabSummary, TabToolsSnapshot,
+    BrowserSnapshot, McpCommand, McpHubHandle, SkillScope, TabExposurePolicy, TabSummary,
+    TabToolsSnapshot,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::sync::{mpsc, oneshot};
@@ -49,7 +50,7 @@ use crate::report::WebMcpReport;
 use crate::settings::{AppSettings, Bookmark};
 use crate::storage::{
     self, CustomToolSkillStore, CustomToolStore, HistoryEntry, HistoryStore, NEW_TAB_URL,
-    SavedSession, SavedTab, SiteToolMode,
+    SavedSession, SavedTab, SiteSkillStore, SiteToolMode,
 };
 use crate::webview_element::WebViewViewport;
 
@@ -264,6 +265,7 @@ enum PendingApprovalAction {
         response_tx: oneshot::Sender<Result<String, String>>,
     },
     SkillUpdate {
+        scope: SkillScope,
         title: String,
         rationale: String,
         rule_markdown: String,
@@ -507,6 +509,8 @@ pub struct BrowserApp {
     direct_key_input: Entity<InputState>,
     cookie_paste_input: Entity<TextareaState>,
     skill_editor_input: Entity<TextareaState>,
+    site_skill_editor_input: Entity<TextareaState>,
+    editing_site_skill_origin: Option<String>,
     edge_profiles: Vec<edge_import::EdgeProfile>,
     selected_edge_profile_idx: usize,
     edge_import_status: Option<String>,
@@ -694,8 +698,12 @@ impl BrowserApp {
         });
         let skill_editor_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Custom WebMCP Tool Authoring Skill (Markdown)...")
+                .placeholder("Global Custom WebMCP Tool Authoring Skill (Markdown)...")
                 .default_value(custom_skill_text.clone())
+        });
+        let site_skill_editor_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Per-Site Skill playbook (DOM notes, state schemas, strategy)...")
         });
         let edge_profiles = edge_import::discover_edge_profiles();
 
@@ -871,6 +879,8 @@ impl BrowserApp {
             direct_key_input,
             cookie_paste_input,
             skill_editor_input,
+            site_skill_editor_input,
+            editing_site_skill_origin: None,
             edge_profiles,
             selected_edge_profile_idx: 0,
             edge_import_status: None,
@@ -1819,11 +1829,26 @@ impl BrowserApp {
 
     fn sync_mcp_hub(&self) {
         let active = self.active_tab().filter(|t| !t.is_inprivate);
+        let active_origin = active
+            .map(|t| {
+                if !t.origin.is_empty() {
+                    t.origin.clone()
+                } else {
+                    origin_from_url(&t.url)
+                }
+            })
+            .unwrap_or_default();
+        let active_has_site_skill = !active_origin.is_empty()
+            && SiteSkillStore::exists_non_empty(&storage::site_skill_path_for_origin(
+                &self.profile_name,
+                &active_origin,
+            ));
         let snapshot = BrowserSnapshot {
             active_tab: self.active_tab_id,
             active_url: active.map(|t| t.url.clone()).unwrap_or_default(),
             active_title: active.map(|t| t.title.clone()).unwrap_or_default(),
-            active_origin: active.map(|t| t.origin.clone()).unwrap_or_default(),
+            active_origin,
+            active_has_site_skill,
             active_tools: active.map(|t| t.tools.clone()).unwrap_or_default(),
             tabs: self
                 .tabs
@@ -2866,33 +2891,126 @@ impl BrowserApp {
                 self.inspector_tab = InspectorTab::Agent;
                 cx.notify();
             }
-            McpCommand::GetAuthoringSkill { response_tx } => {
-                let _ = response_tx.send(Ok(self.custom_skill_text.clone()));
+            McpCommand::GetAuthoringSkill {
+                tab_id,
+                response_tx,
+            } => {
+                let mut combined = self.custom_skill_text.clone();
+                if let Some(tid) = tab_id {
+                    if let Some(tab) = self.tabs.iter().find(|t| t.id == tid && !t.is_inprivate) {
+                        let origin = if !tab.origin.is_empty() {
+                            tab.origin.clone()
+                        } else {
+                            origin_from_url(&tab.url)
+                        };
+                        if !origin.is_empty() {
+                            let site_path =
+                                storage::site_skill_path_for_origin(&self.profile_name, &origin);
+                            if let Some(site_md) = SiteSkillStore::load(&site_path) {
+                                combined.push_str(&format!(
+                                    "\n\n---\n\n<!-- Active Per-Site Skill for {origin} -->\n\n{site_md}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                let _ = response_tx.send(Ok(combined));
+            }
+            McpCommand::GetSiteSkill {
+                tab_id,
+                response_tx,
+            } => {
+                let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+                    let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
+                    return;
+                };
+                if tab.is_inprivate {
+                    let _ = response_tx.send(Err(
+                        "Per-site skills are disabled in InPrivate tabs.".to_string(),
+                    ));
+                    return;
+                }
+                let origin = if !tab.origin.is_empty() {
+                    tab.origin.clone()
+                } else {
+                    origin_from_url(&tab.url)
+                };
+                if origin.is_empty() {
+                    let _ = response_tx.send(Ok("No website origin on active tab.".to_string()));
+                    return;
+                }
+                let site_path = storage::site_skill_path_for_origin(&self.profile_name, &origin);
+                match SiteSkillStore::load(&site_path) {
+                    Some(md) => {
+                        let _ = response_tx.send(Ok(md));
+                    }
+                    None => {
+                        let _ = response_tx.send(Ok(format!(
+                            "No per-site skill is saved for {origin} yet. Use `browser_propose_skill_update` with `scope: \"site\"` to propose one."
+                        )));
+                    }
+                }
             }
             McpCommand::ProposeSkillUpdate {
+                tab_id,
+                scope,
                 title,
                 rationale,
                 rule_markdown,
                 response_tx,
             } => {
+                let (bound_tab_id, target_origin, trace_label) = match scope {
+                    SkillScope::Global => (
+                        TabId(0),
+                        "custom-webmcp-authoring.md".to_string(),
+                        format!("Agent proposed Global Skill update: {title}"),
+                    ),
+                    SkillScope::Site => {
+                        let tid = tab_id.unwrap_or(self.active_tab_id);
+                        let Some(target_tab) = self.tabs.iter().find(|t| t.id == tid) else {
+                            let _ = response_tx.send(Err(format!("Tab {tid} does not exist")));
+                            return;
+                        };
+                        if target_tab.is_inprivate {
+                            let _ = response_tx.send(Err(
+                                "Per-site skills cannot be saved from InPrivate tabs.".to_string(),
+                            ));
+                            return;
+                        }
+                        let origin = if !target_tab.origin.is_empty() {
+                            target_tab.origin.clone()
+                        } else {
+                            origin_from_url(&target_tab.url)
+                        };
+                        if !origin.starts_with("http://") && !origin.starts_with("https://") {
+                            let _ = response_tx.send(Err(
+                                "Per-site skills can only be saved for http:// or https:// websites."
+                                    .to_string(),
+                            ));
+                            return;
+                        }
+                        (
+                            tid,
+                            origin.clone(),
+                            format!("Agent proposed Site Skill update for {origin}: {title}"),
+                        )
+                    }
+                };
                 let call_id = Uuid::new_v4().to_string();
-                self.push_trace(
-                    self.active_tab_id,
-                    TraceKind::UserInteraction,
-                    format!("Agent proposed skill update: {title}"),
-                    None,
-                );
+                self.push_trace(self.active_tab_id, TraceKind::UserInteraction, trace_label, None);
                 self.pending_approvals.push(PendingApproval {
                     call_id,
-                    tab_id: TabId(0),
+                    tab_id: bound_tab_id,
                     tool_name: format!("Skill Update: {title}"),
-                    origin: "custom-webmcp-authoring.md".to_string(),
+                    origin: target_origin,
                     arguments: serde_json::json!({
+                        "scope": scope,
                         "title": title,
                         "rationale": rationale,
                         "ruleMarkdown": rule_markdown,
                     }),
                     action: PendingApprovalAction::SkillUpdate {
+                        scope,
                         title,
                         rationale,
                         rule_markdown,
@@ -3090,15 +3208,81 @@ impl BrowserApp {
 
         let prompt = match refine_tool_name {
             Some(tool_name) => format!(
-                "Inspect the active page ({} — {}) using `browser_inspect_dom` and read `browser_get_authoring_skill`. Then fix or improve the cached custom WebMCP tool `{tool_name}` using `browser_save_custom_tools` and verify it live. If you learn a reusable cross-site web pattern, propose adding it via `browser_propose_skill_update`.",
+                "Inspect the active page ({} — {}) using `browser_inspect_dom` and read `browser_get_authoring_skill` (which includes both the Global Skill and any Per-Site Skill). Then fix or improve the cached custom WebMCP tool `{tool_name}` (adding batch support if helpful) using `browser_save_custom_tools` and verify it live. Use `browser_propose_skill_update` with `scope: \"site\"` for site-specific schemas/workflows or `scope: \"global\"` for reusable cross-site patterns.",
                 tab.title, origin
             ),
             None => format!(
-                "This site ({} — {}) has no native WebMCP tools. First read `browser_get_authoring_skill`, then analyze the live page with `browser_inspect_dom` and design clean, reusable custom WebMCP tools (read-only state tools + focused action tools). Save them via `browser_save_custom_tools`, immediately test them live once approved, and if you discover a generalizable web pattern propose a concise rule via `browser_propose_skill_update`.",
+                "This site ({} — {}) has no native WebMCP tools. First read `browser_get_authoring_skill` (Global + Per-Site skill), then analyze the live page with `browser_inspect_dom` and design clean, reusable custom WebMCP tools (read-only state tools, focused action tools, AND batch/compound tools where repeated sequential actions make sense). Save them via `browser_save_custom_tools`, immediately test them live once approved, and propose useful lessons via `browser_propose_skill_update` (`scope: \"site\"` for site-specific quirks/strategy, `scope: \"global\"` for generalizable cross-site patterns).",
                 tab.title, origin
             ),
         };
         self.send_agent_prompt(Some(prompt), window, cx);
+    }
+
+    fn open_site_skill_editor(
+        &mut self,
+        origin: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = origin.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path = storage::site_skill_path_for_origin(&self.profile_name, &trimmed);
+        let initial = SiteSkillStore::load(&path).unwrap_or_else(|| {
+            format!(
+                "# Site Skill — {trimmed}\n\nSite-specific DOM notes, state schemas, tool usage tips, and workflows for `{trimmed}`.\n\n## Notes\n- \n"
+            )
+        });
+        self.editing_site_skill_origin = Some(trimmed);
+        self.site_skill_editor_input.update(cx, |s, cx| {
+            s.set_value(initial, window, cx);
+        });
+        self.inspector_open = true;
+        self.inspector_tab = InspectorTab::Settings;
+        cx.notify();
+    }
+
+    fn save_editing_site_skill(&mut self, cx: &mut Context<Self>) {
+        let Some(origin) = self.editing_site_skill_origin.clone() else {
+            return;
+        };
+        let content = self.site_skill_editor_input.read(cx).value().to_string();
+        let path = storage::site_skill_path_for_origin(&self.profile_name, &origin);
+        if content.trim().is_empty() {
+            SiteSkillStore::delete(&path);
+            self.set_status_toast(format!("Cleared Site Skill for {origin}"), false, cx);
+        } else {
+            SiteSkillStore::save(&path, &content);
+            self.set_status_toast(format!("Saved Site Skill for {origin}"), false, cx);
+        }
+        self.sync_mcp_hub();
+        cx.notify();
+    }
+
+    fn delete_site_skill(
+        &mut self,
+        origin: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = storage::site_skill_path_for_origin(&self.profile_name, origin);
+        if SiteSkillStore::delete(&path) {
+            if self
+                .editing_site_skill_origin
+                .as_deref()
+                .is_some_and(|o| o.eq_ignore_ascii_case(origin))
+            {
+                self.editing_site_skill_origin = None;
+                self.site_skill_editor_input.update(cx, |s, cx| {
+                    s.set_value(String::new(), window, cx);
+                });
+            }
+            self.sync_mcp_hub();
+            self.set_status_toast(format!("Deleted Site Skill for {origin}"), false, cx);
+            cx.notify();
+        }
     }
 
     /// Execute an approved cached custom tool via CSP-proof CDP `Runtime.evaluate`.
@@ -3423,8 +3607,9 @@ impl BrowserApp {
         let req = self.pending_approvals.remove(pos);
 
         if approve {
-            // Profile-wide skill updates are not bound to a tab origin.
+            // Global skill updates are profile-wide (not bound to a tab origin).
             if let PendingApprovalAction::SkillUpdate {
+                scope: SkillScope::Global,
                 title,
                 rationale,
                 rule_markdown,
@@ -3442,7 +3627,7 @@ impl BrowserApp {
                 self.skill_editor_input.update(cx, |s, cx| {
                     s.set_value(updated, window, cx);
                 });
-                let msg = format!("Added lesson '{title}' to custom-webmcp-authoring.md");
+                let msg = format!("Added lesson '{title}' to Global Skill (custom-webmcp-authoring.md)");
                 self.set_status_toast(msg.clone(), false, cx);
                 let _ = response_tx.send(Ok(msg));
                 cx.notify();
@@ -3571,7 +3756,40 @@ impl BrowserApp {
                     self.set_status_toast(msg.clone(), false, cx);
                     let _ = response_tx.send(Ok(msg));
                 }
-                PendingApprovalAction::SkillUpdate { .. } => {}
+                PendingApprovalAction::SkillUpdate {
+                    scope: SkillScope::Site,
+                    title,
+                    rationale,
+                    rule_markdown,
+                    response_tx,
+                } => {
+                    let site_path =
+                        storage::site_skill_path_for_origin(&self.profile_name, &req.origin);
+                    let updated = SiteSkillStore::append_lesson(
+                        &site_path,
+                        &req.origin,
+                        &title,
+                        &rationale,
+                        &rule_markdown,
+                    );
+                    if self
+                        .editing_site_skill_origin
+                        .as_deref()
+                        .is_some_and(|o| o.eq_ignore_ascii_case(&req.origin))
+                    {
+                        self.site_skill_editor_input.update(cx, |s, cx| {
+                            s.set_value(updated, window, cx);
+                        });
+                    }
+                    self.sync_mcp_hub();
+                    let msg = format!("Added lesson '{title}' to Site Skill ({})", req.origin);
+                    self.set_status_toast(msg.clone(), false, cx);
+                    let _ = response_tx.send(Ok(msg));
+                }
+                PendingApprovalAction::SkillUpdate {
+                    scope: SkillScope::Global,
+                    ..
+                } => {}
             }
         } else {
             if remember_origin
@@ -5966,13 +6184,16 @@ impl BrowserApp {
                                 req.action,
                                 PendingApprovalAction::DeleteCustomTools { .. }
                             );
-                            let is_skill_update =
-                                matches!(req.action, PendingApprovalAction::SkillUpdate { .. });
+                            let skill_scope = match &req.action {
+                                PendingApprovalAction::SkillUpdate { scope, .. } => Some(*scope),
+                                _ => None,
+                            };
+                            let is_skill_update = skill_scope.is_some();
 
-                            let accent = if is_skill_update {
-                                theme.primary
-                            } else {
-                                theme.warning
+                            let accent = match skill_scope {
+                                Some(SkillScope::Global) => theme.primary,
+                                Some(SkillScope::Site) => theme.info,
+                                None => theme.warning,
                             };
 
                             let header_text = match &req.action {
@@ -5985,9 +6206,16 @@ impl BrowserApp {
                                     "{} on {}?",
                                     req.tool_name, req.origin
                                 ),
-                                PendingApprovalAction::SkillUpdate { title, .. } => {
-                                    format!("Add lesson to Custom Tools Skill: {title}")
-                                }
+                                PendingApprovalAction::SkillUpdate {
+                                    scope: SkillScope::Global,
+                                    title,
+                                    ..
+                                } => format!("GLOBAL SKILL · Add lesson: {title}"),
+                                PendingApprovalAction::SkillUpdate {
+                                    scope: SkillScope::Site,
+                                    title,
+                                    ..
+                                } => format!("SITE SKILL ({}) · Add lesson: {title}", req.origin),
                                 _ => format!("Allow `{}` on {}?", req.tool_name, req.origin),
                             };
 
@@ -6137,8 +6365,10 @@ impl BrowserApp {
                                             .primary()
                                             .label(if is_save_custom {
                                                 "Approve & Cache Tools"
-                                            } else if is_skill_update {
-                                                "Add to Skill"
+                                            } else if skill_scope == Some(SkillScope::Global) {
+                                                "Add to Global Skill"
+                                            } else if skill_scope == Some(SkillScope::Site) {
+                                                "Add to Site Skill"
                                             } else if is_delete_custom {
                                                 "Confirm Delete"
                                             } else {
@@ -7540,6 +7770,137 @@ impl BrowserApp {
                                 ),
                         ),
                 )
+            })
+            // Per-Site Skill card (shown whenever the active site has a site-specific skill)
+            .when(!is_inprivate_tab && !is_new_tab && !tab_origin.is_empty(), |this| {
+                let site_skill_path =
+                    storage::site_skill_path_for_origin(&self.profile_name, &tab_origin);
+                if let Some(site_md) = SiteSkillStore::load(&site_skill_path) {
+                    let origin_edit = tab_origin.clone();
+                    let origin_del = tab_origin.clone();
+                    let bytes = site_md.len();
+                    this.child(
+                        div()
+                            .p_3()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(theme.info.opacity(0.45))
+                            .bg(theme.info.opacity(0.08))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(theme.info)
+                                            .child(Icon::new(IconName::BookOpen).size(px(13.0)))
+                                            .child(format!(
+                                                "Site Skill ({:.1} KB)",
+                                                bytes as f64 / 1024.0
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("btn-edit-active-site-skill")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Edit")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_site_skill_editor(
+                                                                origin_edit.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("btn-del-active-site-skill")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Trash)
+                                                    .tooltip("Delete site skill")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.delete_site_skill(
+                                                                &origin_del,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("active-site-skill-preview")
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(theme.background)
+                                    .max_h(px(140.0))
+                                    .overflow_y_scroll()
+                                    .child(
+                                        TextView::markdown(
+                                            SharedString::from(format!(
+                                                "site-skill-md-{}",
+                                                storage::site_skill_slug(&tab_origin)
+                                            )),
+                                            site_md,
+                                        )
+                                        .selectable(true)
+                                        .text_xs(),
+                                    ),
+                            ),
+                    )
+                } else if custom_active {
+                    let origin_new = tab_origin.clone();
+                    this.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.secondary.opacity(0.35))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("No Per-Site Skill saved for this site yet."),
+                            )
+                            .child(
+                                Button::new("btn-create-active-site-skill")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("+ Create Site Skill")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_site_skill_editor(origin_new.clone(), window, cx);
+                                    })),
+                            ),
+                    )
+                } else {
+                    this
+                }
             })
             // Archived Custom Tools strip (when user reverted to Native WebMCP)
             .when(archived_custom_count > 0, |this| {
@@ -9191,10 +9552,24 @@ impl BrowserApp {
                         d.child(div().text_xs().text_color(theme.primary).child(note))
                     }),
             )
-            // Custom Tools Authoring Skill & Cached Sites Manager
+            // Two-Layer Custom Tools Skills (Global + Per-Site) & Cached Sites Manager
             .child({
                 let skill_bytes = self.custom_skill_text.len();
                 let cached_packs = self.custom_tools.packs.clone();
+                let site_skills = SiteSkillStore::list_for_profile(&self.profile_name);
+                let editing_origin = self.editing_site_skill_origin.clone();
+                let active_tab_origin = self
+                    .active_tab()
+                    .filter(|t| !t.is_inprivate && !t.is_new_tab())
+                    .map(|t| {
+                        if !t.origin.is_empty() {
+                            t.origin.clone()
+                        } else {
+                            origin_from_url(&t.url)
+                        }
+                    })
+                    .filter(|o| o.starts_with("http://") || o.starts_with("https://"));
+
                 div()
                     .p_3()
                     .rounded_lg()
@@ -9214,7 +9589,7 @@ impl BrowserApp {
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(theme.foreground)
-                                    .child("CUSTOM TOOLS AUTHORING SKILL"),
+                                    .child("GLOBAL AUTHORING SKILL (ALL SITES)"),
                             )
                             .child(
                                 div()
@@ -9231,25 +9606,26 @@ impl BrowserApp {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("Living Markdown playbook (`custom-webmcp-authoring.md`) used by embedded AI agents when synthesizing custom site tools. Agents can propose new reusable lessons as you browse."),
+                            .child("Shared Markdown playbook (`custom-webmcp-authoring.md`) for cross-site patterns (batch tools, selectors, Canvas/WebGL, React inputs). Site-specific notes live in Per-Site Skills below."),
                     )
                     .child(Textarea::new(&self.skill_editor_input).small().h(px(140.0)))
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap_1()
                             .child(
                                 Button::new("btn-save-custom-skill")
                                     .xsmall()
                                     .primary()
-                                    .label("Save Skill")
+                                    .label("Save Global Skill")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let next = this.skill_editor_input.read(cx).value().to_string();
                                         CustomToolSkillStore::save(&this.skill_path, &next);
                                         this.custom_skill_text = next;
                                         this.set_status_toast(
-                                            "Saved custom-webmcp-authoring.md",
+                                            "Saved Global Authoring Skill",
                                             false,
                                             cx,
                                         );
@@ -9268,13 +9644,191 @@ impl BrowserApp {
                                             s.set_value(reset, window, cx);
                                         });
                                         this.set_status_toast(
-                                            "Reset Custom Tools Skill to default",
+                                            "Reset Global Authoring Skill to default",
                                             false,
                                             cx,
                                         );
                                     })),
-                            ),
+                            )
+                            .when_some(active_tab_origin, |row, origin| {
+                                let o = origin.clone();
+                                row.child(
+                                    Button::new("btn-edit-current-site-skill-settings")
+                                        .xsmall()
+                                        .outline()
+                                        .label("Edit Active Site Skill")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_site_skill_editor(o.clone(), window, cx);
+                                        })),
+                                )
+                            }),
                     )
+                    // Inline Per-Site Skill Editor (when an origin is opened for editing)
+                    .when_some(editing_origin, |col, origin| {
+                        let origin_del = origin.clone();
+                        col.child(
+                            div()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(theme.info.opacity(0.45))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.info)
+                                                .truncate()
+                                                .child(format!("SITE SKILL · {origin}")),
+                                        )
+                                        .child(
+                                            Button::new("btn-close-site-skill-editor")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::X)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.editing_site_skill_origin = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    Textarea::new(&self.site_skill_editor_input)
+                                        .small()
+                                        .h(px(130.0)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("btn-save-site-skill")
+                                                .xsmall()
+                                                .primary()
+                                                .label("Save Site Skill")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_editing_site_skill(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("btn-delete-editing-site-skill")
+                                                .xsmall()
+                                                .danger()
+                                                .label("Delete Site Skill")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.delete_site_skill(
+                                                            &origin_del,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(!site_skills.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.foreground)
+                                        .child(format!("Per-Site Skills ({})", site_skills.len())),
+                                )
+                                .children(site_skills.into_iter().enumerate().map(|(ix, sk)| {
+                                    let origin_edit = sk.origin.clone();
+                                    let origin_del = sk.origin.clone();
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(theme.info.opacity(0.08))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(theme.foreground)
+                                                        .truncate()
+                                                        .child(sk.origin.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format!(
+                                                            "{:.1} KB",
+                                                            sk.bytes as f64 / 1024.0
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "edit-site-skill-{ix}"
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Edit")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_site_skill_editor(
+                                                                origin_edit.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "del-site-skill-{ix}"
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Trash)
+                                                    .tooltip("Delete site skill")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.delete_site_skill(
+                                                                &origin_del,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                ),
+                                        )
+                                })),
+                        )
+                    })
                     .when(!cached_packs.is_empty(), |col| {
                         col.child(
                             div()
@@ -9296,7 +9850,14 @@ impl BrowserApp {
                                 )
                                 .children(cached_packs.into_iter().enumerate().map(|(ix, pack)| {
                                     let origin_toggle = pack.origin.clone();
+                                    let origin_skill = pack.origin.clone();
                                     let origin_del = pack.origin.clone();
+                                    let has_sk = SiteSkillStore::exists_non_empty(
+                                        &storage::site_skill_path_for_origin(
+                                            &self.profile_name,
+                                            &pack.origin,
+                                        ),
+                                    );
                                     let next_mode = if pack.mode == SiteToolMode::UseCustom {
                                         SiteToolMode::PreferNative
                                     } else {
@@ -9328,14 +9889,15 @@ impl BrowserApp {
                                                         .text_xs()
                                                         .text_color(theme.muted_foreground)
                                                         .child(format!(
-                                                            "{} tool(s) · {}",
+                                                            "{} tool(s) · {}{}",
                                                             pack.tools.len(),
                                                             if pack.mode == SiteToolMode::UseCustom
                                                             {
                                                                 "Custom active"
                                                             } else {
                                                                 "Native preferred"
-                                                            }
+                                                            },
+                                                            if has_sk { " · Site skill" } else { "" }
                                                         )),
                                                 ),
                                         )
@@ -9344,6 +9906,24 @@ impl BrowserApp {
                                                 .flex()
                                                 .items_center()
                                                 .gap_1()
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "pack-skill-{ix}"
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Skill")
+                                                    .tooltip("Edit Per-Site Skill for this origin")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_site_skill_editor(
+                                                                origin_skill.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
                                                 .child(
                                                     Button::new(SharedString::from(format!(
                                                         "toggle-pack-mode-{ix}"

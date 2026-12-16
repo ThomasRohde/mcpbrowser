@@ -71,12 +71,24 @@ pub struct TabToolsSnapshot {
     pub tools: Vec<ToolDescriptor>,
 }
 
+/// Target layer for a skill update proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkillScope {
+    /// Cross-site authoring playbook shared across all websites (`custom-webmcp-authoring.md`).
+    Global,
+    /// Origin-specific playbook for the active website (`skills/sites/<origin>.md`).
+    #[default]
+    Site,
+}
+
 #[derive(Debug, Clone)]
 pub struct BrowserSnapshot {
     pub active_tab: TabId,
     pub active_url: String,
     pub active_title: String,
     pub active_origin: String,
+    pub active_has_site_skill: bool,
     pub active_tools: Vec<ToolDescriptor>,
     pub tabs: Vec<TabSummary>,
     pub all_tab_tools: Vec<TabToolsSnapshot>,
@@ -90,6 +102,7 @@ impl Default for BrowserSnapshot {
             active_url: String::new(),
             active_title: String::new(),
             active_origin: String::new(),
+            active_has_site_skill: false,
             active_tools: Vec::new(),
             tabs: Vec::new(),
             all_tab_tools: Vec::new(),
@@ -145,9 +158,16 @@ pub enum McpCommand {
         response_tx: oneshot::Sender<Result<String, String>>,
     },
     GetAuthoringSkill {
+        tab_id: Option<TabId>,
+        response_tx: oneshot::Sender<Result<String, String>>,
+    },
+    GetSiteSkill {
+        tab_id: TabId,
         response_tx: oneshot::Sender<Result<String, String>>,
     },
     ProposeSkillUpdate {
+        tab_id: Option<TabId>,
+        scope: SkillScope,
         title: String,
         rationale: String,
         rule_markdown: String,
@@ -767,10 +787,11 @@ impl ServerHandler for McpHubHandler {
         cfg.server_info = info;
         cfg.instructions = Some(
             "Connected to mcpbrowser (Microsoft Edge WebView2). \
-             Use `browser_get_page_info` to see the active webpage and its WebMCP tools (native or custom cached), \
+             Use `browser_get_page_info` to see the active webpage, its WebMCP tools (native or custom cached), and whether a per-site skill exists (`hasSiteSkill`), \
+             `browser_get_site_skill` to read site-specific workflows/tips for the active site, \
              `browser_read_page` / `browser_inspect_dom` / `browser_get_selection` / `browser_extract_links` / `browser_capture_screenshot` to read and inspect ANY webpage, \
              `browser_list_tabs` / `browser_switch_tab` / `browser_navigate` to manage tabs, \
-             `browser_get_authoring_skill` / `browser_save_custom_tools` / `browser_delete_custom_tools` / `browser_propose_skill_update` to synthesize and cache reusable custom WebMCP tools for sites without native WebMCP, \
+             `browser_get_authoring_skill` / `browser_save_custom_tools` / `browser_delete_custom_tools` / `browser_propose_skill_update` (with `scope: \"global\" | \"site\"`) to synthesize reusable (including batch) custom WebMCP tools and evolve both Global and Per-Site skills, \
              and call any discovered webpage WebMCP tools directly."
                 .to_string(),
         );
@@ -910,6 +931,7 @@ async fn execute_tool_shared(
                 "inPrivateActive": !active_exposed && !snap.tabs.is_empty(),
                 "exposurePolicy": snap.exposure_policy,
                 "toolMode": if has_custom { "custom" } else { "native" },
+                "hasSiteSkill": active_exposed && snap.active_has_site_skill,
                 "webmcpTools": if active_exposed {
                     snap.active_tools.iter().map(|t| serde_json::json!({
                         "name": t.name,
@@ -1243,10 +1265,14 @@ async fn execute_tool_shared(
             };
         }
         "browser_get_authoring_skill" => {
+            let tab_id = resolve_target_tab_id(shared, &args).ok();
             let (response_tx, response_rx) = oneshot::channel();
             shared
                 .cmd_tx
-                .send(McpCommand::GetAuthoringSkill { response_tx })
+                .send(McpCommand::GetAuthoringSkill {
+                    tab_id,
+                    response_tx,
+                })
                 .map_err(|_| "Browser UI is no longer running".to_string())?;
             return match tokio::time::timeout(Duration::from_secs(10), response_rx).await {
                 Ok(Ok(Ok(skill))) => Ok(skill),
@@ -1254,7 +1280,42 @@ async fn execute_tool_shared(
                 _ => Err("Failed to load custom tools authoring skill".to_string()),
             };
         }
+        "browser_get_site_skill" => {
+            let tab_id = resolve_target_tab_id(shared, &args)?;
+            let (response_tx, response_rx) = oneshot::channel();
+            shared
+                .cmd_tx
+                .send(McpCommand::GetSiteSkill {
+                    tab_id,
+                    response_tx,
+                })
+                .map_err(|_| "Browser UI is no longer running".to_string())?;
+            return match tokio::time::timeout(Duration::from_secs(10), response_rx).await {
+                Ok(Ok(Ok(skill))) => Ok(skill),
+                Ok(Ok(Err(err))) => Err(err),
+                _ => Err("Failed to load per-site skill".to_string()),
+            };
+        }
         "browser_propose_skill_update" => {
+            let scope = match args
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                None | Some("site") => SkillScope::Site,
+                Some("global") => SkillScope::Global,
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid 'scope' value '{other}': expected 'global' or 'site'."
+                    ));
+                }
+            };
+            let tab_id = if scope == SkillScope::Site {
+                Some(resolve_target_tab_id(shared, &args)?)
+            } else {
+                None
+            };
             let title = args
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -1285,6 +1346,8 @@ async fn execute_tool_shared(
             shared
                 .cmd_tx
                 .send(McpCommand::ProposeSkillUpdate {
+                    tab_id,
+                    scope,
                     title,
                     rationale,
                     rule_markdown,
@@ -1614,40 +1677,53 @@ fn builtin_browser_tools() -> Vec<Tool> {
     ));
     delete_custom.input_schema = delete_custom_schema;
 
-    let empty_skill_schema = Arc::new(value_to_json_object(serde_json::json!({
-        "type": "object",
-        "properties": {}
-    })));
     let mut get_skill = Tool::default();
     get_skill.name = Cow::Borrowed("browser_get_authoring_skill");
     get_skill.description = Some(Cow::Borrowed(
-        "Read the user's living Custom WebMCP Tool Authoring Skill playbook (`custom-webmcp-authoring.md`) before building custom site tools.",
+        "Read both the Global Custom WebMCP Tool Authoring Skill (`custom-webmcp-authoring.md`) and the active website's Per-Site Skill (if any) before building or refining custom site tools.",
     ));
-    get_skill.input_schema = empty_skill_schema;
-    get_skill.annotations = Some(read_only_ann);
+    get_skill.input_schema = tab_opt_schema.clone();
+    get_skill.annotations = Some(read_only_ann.clone());
+
+    let mut get_site_skill = Tool::default();
+    get_site_skill.name = Cow::Borrowed("browser_get_site_skill");
+    get_site_skill.description = Some(Cow::Borrowed(
+        "Read the active website's Per-Site Skill playbook (site-specific DOM quirks, state schemas, tool usage tips, and workflows) when `hasSiteSkill` is true.",
+    ));
+    get_site_skill.input_schema = tab_opt_schema;
+    get_site_skill.annotations = Some(read_only_ann);
 
     let propose_skill_schema = Arc::new(value_to_json_object(serde_json::json!({
         "type": "object",
         "properties": {
+            "scope": {
+                "type": "string",
+                "enum": ["site", "global"],
+                "description": "Use 'site' (default) for site-specific schemas, DOM quirks, workflows, or strategy bound to the active origin; use 'global' ONLY for generalizable cross-site engineering patterns"
+            },
+            "tabId": {
+                "type": "integer",
+                "description": "Optional numeric tab ID when scope is 'site' (defaults to active tab)"
+            },
             "title": {
                 "type": "string",
-                "description": "Short descriptive title for the reusable lesson"
+                "description": "Short descriptive title for the lesson"
             },
             "rationale": {
                 "type": "string",
-                "description": "Brief explanation of what prompted this lesson (e.g. learned while building tools on play2048.co)"
+                "description": "Brief explanation of what prompted this lesson (e.g. learned while building or using tools on play2048.co)"
             },
             "ruleMarkdown": {
                 "type": "string",
-                "description": "Concise, generalizable Markdown bullet(s) or pattern to append to the authoring skill (avoid site-specific selectors)"
+                "description": "Concise Markdown bullet(s) or pattern to append to the selected skill layer"
             }
         },
-        "required": ["title", "rationale", "ruleMarkdown"]
+        "required": ["scope", "title", "rationale", "ruleMarkdown"]
     })));
     let mut propose_skill = Tool::default();
     propose_skill.name = Cow::Borrowed("browser_propose_skill_update");
     propose_skill.description = Some(Cow::Borrowed(
-        "Suggest a reusable improvement to the user's Custom WebMCP Tool Authoring Skill after discovering a generalizable web pattern or pitfall. Always requires user approval.",
+        "Suggest an update to either the active site's Per-Site Skill (`scope: 'site'`) or the Global Authoring Skill (`scope: 'global'`). Always requires explicit user approval.",
     ));
     propose_skill.input_schema = propose_skill_schema;
 
@@ -1664,6 +1740,7 @@ fn builtin_browser_tools() -> Vec<Tool> {
         save_custom,
         delete_custom,
         get_skill,
+        get_site_skill,
         propose_skill,
     ]
 }
@@ -1909,6 +1986,7 @@ mod tests {
             active_url: "http://127.0.0.1:9999/".into(),
             active_title: "Store".into(),
             active_origin: "http://127.0.0.1:9999".into(),
+            active_has_site_skill: false,
             active_tools: vec![t1.clone()],
             tabs: Vec::new(),
             all_tab_tools: vec![
@@ -1943,6 +2021,7 @@ mod tests {
         assert!(names.contains(&"browser_save_custom_tools"));
         assert!(names.contains(&"browser_delete_custom_tools"));
         assert!(names.contains(&"browser_get_authoring_skill"));
+        assert!(names.contains(&"browser_get_site_skill"));
         assert!(names.contains(&"browser_propose_skill_update"));
         assert_eq!(parse_namespaced_tool("tab2__get_weather"), Some((TabId(2), "get_weather")));
     }
@@ -2002,6 +2081,7 @@ mod tests {
             active_url: "https://example.com/".into(),
             active_title: "Example".into(),
             active_origin: "https://example.com".into(),
+            active_has_site_skill: false,
             active_tools: Vec::new(),
             tabs: vec![
                 TabSummary {

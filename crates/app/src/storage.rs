@@ -83,6 +83,41 @@ pub fn custom_tools_skill_path_for_profile(profile_name: &str) -> PathBuf {
         .join("custom-webmcp-authoring.md")
 }
 
+pub fn site_skills_dir_for_profile(profile_name: &str) -> PathBuf {
+    profile_dir(profile_name).join("skills").join("sites")
+}
+
+/// Produce a deterministic, filesystem-safe filename slug for an origin (e.g.
+/// `https://play2048.co` -> `https_play2048.co`, `http://127.0.0.1:8080` -> `http_127.0.0.1_8080`).
+pub fn site_skill_slug(origin: &str) -> String {
+    let trimmed = origin.trim().to_ascii_lowercase();
+    let stripped = trimmed
+        .replace("://", "_")
+        .replace(':', "_");
+    let mut slug = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
+            slug.push(ch);
+        } else {
+            slug.push('_');
+        }
+    }
+    while slug.contains("..") {
+        slug = slug.replace("..", "_");
+    }
+    let trimmed_slug = slug.trim_matches(['_', '.']).to_string();
+    let capped: String = trimmed_slug.chars().take(96).collect();
+    if capped.is_empty() {
+        "site".to_string()
+    } else {
+        capped
+    }
+}
+
+pub fn site_skill_path_for_origin(profile_name: &str, origin: &str) -> PathBuf {
+    site_skills_dir_for_profile(profile_name).join(format!("{}.md", site_skill_slug(origin)))
+}
+
 pub fn webview_userdata_dir_for_profile(profile_name: &str) -> PathBuf {
     profile_dir(profile_name).join("webview-userdata")
 }
@@ -420,7 +455,7 @@ impl CustomToolStore {
 
 /// Curated default authoring skill seeded into each profile so every embedded AI agent
 /// writes resilient, CSP-proof, concise custom WebMCP tools on the first try.
-pub const DEFAULT_CUSTOM_TOOLS_SKILL: &str = r#"# mcpbrowser Custom WebMCP Tool Authoring Skill
+pub const DEFAULT_CUSTOM_TOOLS_SKILL: &str = r#"# mcpbrowser Custom WebMCP Tool Authoring Skill (Global)
 
 Follow this playbook whenever building or refining custom WebMCP tools for a website that does not natively expose `document.modelContext`.
 
@@ -430,8 +465,11 @@ Follow this playbook whenever building or refining custom WebMCP tools for a web
    - Start with 1–2 **read-only** state tools (`readOnlyHint: true`, e.g., `get_board_state`, `get_items`) that return compact, structured JSON.
    - Add focused **action** tools (`readOnlyHint: false`, e.g., `make_move`, `submit_search`, `new_game`) with strict JSON Schema (`enum`, `required`, clear descriptions).
    - Use short `snake_case` names (`[a-z][a-z0-9_]*`).
-3. **Save with `browser_save_custom_tools`:** Your tool `code` runs as the body of `async (args) => { <code> }` via CSP-proof CDP `Runtime.evaluate` (`awaitPromise: true`, `userGesture: true`). Return a plain JSON-serializable object or string.
-4. **Verify Live:** Immediately invoke your newly saved read and action tools to confirm they work on the live page. If anything fails or returns stale state, fix and re-save with `browser_save_custom_tools`.
+3. **Prefer Batch & Compound Tools Where Sequential Actions Make Sense:**
+   - Whenever users or agents are likely to perform repeated steps on a site (playing multiple turns in a game, filling multi-field forms, adding several items to a cart, updating multiple rows/filters), **also build a batch tool** (e.g., `play_moves({ directions: ["up", "left", "down"], stopOnNoChange: true })`, `fill_form({ fields })`, `bulk_action({ ids, action })`) instead of forcing one LLM round-trip per step.
+   - Always include clean safety guardrails in batch tools: cap batch length per call (e.g., max 20–50 steps/items), support `stopOnNoChange` / `stopOnError`, wait briefly for UI/state updates between steps, and return a concise step summary plus the final state.
+4. **Save with `browser_save_custom_tools`:** Your tool `code` runs as the body of `async (args) => { <code> }` via CSP-proof CDP `Runtime.evaluate` (`awaitPromise: true`, `userGesture: true`). Return a plain JSON-serializable object or string.
+5. **Verify Live:** Immediately invoke your newly saved read, action, and batch tools to confirm they work on the live page. If anything fails or returns stale state, fix and re-save with `browser_save_custom_tools`.
 
 ## 2. Selector & DOM Resilience
 - Prefer semantic selectors (`[aria-label]`, `[data-testid]`, `[role]`, `id`, `name`, stable structural attributes) over hashed/generated CSS class names (`.css-1a2b3c`).
@@ -451,8 +489,11 @@ Follow this playbook whenever building or refining custom WebMCP tools for a web
 - **Conditional confirmation modals:** After clicking destructive actions (like `New Game` or `Delete`), briefly check for a confirmation dialog button and handle it cleanly; avoid brittle positional selectors like `firstElementChild`.
 - **Multi-step async UI:** Use short bounded polling loops (e.g., up to 2000 ms) instead of fixed multi-second sleeps when waiting for DOM updates.
 
-## 4. Evolving This Skill
-- If you solve a tricky **generalizable** web pattern (not site-specific selectors) while building or fixing custom tools, call `browser_propose_skill_update` with a concise, non-redundant rule so future tool-building sessions benefit automatically.
+## 4. Two-Layer Skills (Global vs. Per-Site)
+`mcpbrowser` maintains two complementary skill layers:
+- **`scope: "global"` (`custom-webmcp-authoring.md`):** Only for **reusable cross-site** engineering patterns and pitfalls that apply to many websites. Keep it lean and free of site-specific details.
+- **`scope: "site"` (`skills/sites/<origin>.md`):** For **site-specific** schemas (`localStorage` keys, DOM quirks, routes, selectors) and **site usage strategy** (e.g., optimal workflows, batch sizes, rules of a game or web app). Agents read the Per-Site Skill via `browser_get_site_skill` (and automatically inside `browser_get_authoring_skill`) on future visits.
+- Propose concise, non-redundant updates via `browser_propose_skill_update` with the right `scope` whenever you learn something genuinely valuable.
 
 ## Learned Lessons
 "#;
@@ -502,6 +543,111 @@ impl CustomToolSkillStore {
         ));
         Self::save(path, &next);
         next
+    }
+}
+
+/// Summary metadata for a persisted Per-Site Skill file under `skills/sites/<slug>.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteSkillSummary {
+    pub origin: String,
+    pub path: PathBuf,
+    pub bytes: usize,
+}
+
+/// Helper for managing Per-Site Skill playbooks (`skills/sites/<origin-slug>.md`).
+pub struct SiteSkillStore;
+
+impl SiteSkillStore {
+    pub fn load(path: &Path) -> Option<String> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        if raw.trim().is_empty() {
+            None
+        } else {
+            Some(raw)
+        }
+    }
+
+    pub fn exists_non_empty(path: &Path) -> bool {
+        Self::load(path).is_some()
+    }
+
+    pub fn save(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, content);
+    }
+
+    pub fn delete(path: &Path) -> bool {
+        if path.exists() {
+            std::fs::remove_file(path).is_ok()
+        } else {
+            false
+        }
+    }
+
+    pub fn append_lesson(
+        path: &Path,
+        origin: &str,
+        title: &str,
+        rationale: &str,
+        rule_markdown: &str,
+    ) -> String {
+        let base = Self::load(path).unwrap_or_else(|| {
+            format!(
+                "# Site Skill — {}\n\nSite-specific DOM notes, state schemas, tool usage tips, and workflows for `{}`.\n",
+                origin.trim(),
+                origin.trim()
+            )
+        });
+        let mut next = base.trim_end().to_string();
+        next.push_str(&format!(
+            "\n\n## {}\n_{}_\n\n{}\n",
+            title.trim(),
+            rationale.trim(),
+            rule_markdown.trim()
+        ));
+        Self::save(path, &next);
+        next
+    }
+
+    pub fn list_for_profile(profile_name: &str) -> Vec<SiteSkillSummary> {
+        let dir = site_skills_dir_for_profile(profile_name);
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let origin = raw
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("# Site Skill — "))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("site")
+                        .to_string()
+                });
+            out.push(SiteSkillSummary {
+                origin,
+                path,
+                bytes: raw.len(),
+            });
+        }
+        out.sort_by(|a, b| a.origin.cmp(&b.origin));
+        out
     }
 }
 
@@ -565,7 +711,36 @@ mod tests {
 
         let reset = CustomToolSkillStore::reset_to_default(&tmp);
         assert!(!reset.contains("2048 Animation Wait"));
+        assert!(reset.contains("Batch & Compound Tools"));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn site_skill_slug_and_store_roundtrip() {
+        assert_eq!(site_skill_slug("https://play2048.co"), "https_play2048.co");
+        assert_eq!(
+            site_skill_slug("http://127.0.0.1:8080"),
+            "http_127.0.0.1_8080"
+        );
+        assert!(!site_skill_slug("https://evil.test/../../etc").contains(".."));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mcpbrowser-site-skill-test-{}.md",
+            uuid::Uuid::new_v4().simple()
+        ));
+        assert!(!SiteSkillStore::exists_non_empty(&tmp));
+        let content = SiteSkillStore::append_lesson(
+            &tmp,
+            "https://play2048.co",
+            "Corner Strategy & Batch Moves",
+            "Learned while playing 2048",
+            "- Keep the highest tile in a corner and batch 3–5 moves via `play_moves`.",
+        );
+        assert!(content.contains("# Site Skill — https://play2048.co"));
+        assert!(content.contains("## Corner Strategy & Batch Moves"));
+        assert!(SiteSkillStore::exists_non_empty(&tmp));
+        assert!(SiteSkillStore::delete(&tmp));
+        assert!(!SiteSkillStore::exists_non_empty(&tmp));
     }
 
     #[test]
