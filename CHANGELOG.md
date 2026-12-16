@@ -4,6 +4,17 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Calmer, task-first Tools Inspector** (following the GPUI Kit Design Guides):
+  - The **Run** form now opens directly under the selected tool, so it no longer scrolls away below a long tool list. Click the open tool again to fold its form.
+  - Tool rows show one line of description; the open tool shows the full text. Badges are neutral and only appear when they add information: the source badge (for example **`Custom (AI)`**) shows only when the list mixes sources, and `readOnly` / `autoSubmit` now read **Read-only** / **Auto-submit**.
+  - The amber custom-tools strip is now a quiet list header (**Custom tools by …**) with **Ask agent** and a **More actions** menu, where **Delete all custom tools** sits one deliberate step away.
+  - The **Site skill** card is now one row under the tools, with its preview folded by default. **Input schema** and **JavaScript source** are folded too.
+  - Form fields show their full help text under the control instead of a 38-character fragment. Enum choices use a segmented control (or a radio list for more than four choices), and **Form / JSON** uses a segmented control.
+  - Results for the open tool appear under its **Run** button.
+
 ## [1.3.0] - 2026-12-16
 
 ### Added

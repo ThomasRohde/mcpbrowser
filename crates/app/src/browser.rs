@@ -20,10 +20,12 @@ use gpui_kit::component::message::{
     Message, MessageAlignment, MessageContent, MessageFooter, MessageHeader,
 };
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, Theme, ThemeMode,
@@ -559,6 +561,12 @@ pub struct BrowserApp {
     form_bool_values: HashMap<String, bool>,
     form_enum_values: HashMap<String, String>,
 
+    // Tools inspector disclosure state
+    tool_runner_collapsed: bool,
+    tool_schema_open: bool,
+    tool_code_open: bool,
+    site_skill_preview_open: bool,
+
     // GitHub Releases Auto-Updater state
     update_tx: mpsc::UnboundedSender<UpdateEvent>,
     update_timer_gen: Arc<AtomicU64>,
@@ -946,6 +954,10 @@ impl BrowserApp {
             form_text_inputs: HashMap::new(),
             form_bool_values: HashMap::new(),
             form_enum_values: HashMap::new(),
+            tool_runner_collapsed: false,
+            tool_schema_open: false,
+            tool_code_open: false,
+            site_skill_preview_open: false,
             update_tx,
             update_timer_gen: Arc::new(AtomicU64::new(0)),
             update_checking: false,
@@ -1413,7 +1425,7 @@ impl BrowserApp {
                     let placeholder = match &field.kind {
                         SchemaFieldKind::Integer => "integer",
                         SchemaFieldKind::Number => "number",
-                        _ => field.description.as_deref().unwrap_or("value"),
+                        _ => "",
                     }
                     .to_string();
                     let entity = cx.new(|cx| {
@@ -8068,26 +8080,26 @@ impl BrowserApp {
             .as_ref()
             .filter(|p| p.mode == SiteToolMode::PreferNative)
             .map_or(0, |p| p.tools.len());
+        let custom_author = custom_pack
+            .as_ref()
+            .map(|p| p.created_by.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "AI agent".to_string());
 
         let selected_name = tab.and_then(|t| t.selected_tool.clone());
-        let selected_tool = selected_name
-            .as_ref()
-            .and_then(|name| tools.iter().find(|t| &t.name == name))
-            .cloned();
-        let selected_custom_code = selected_tool
-            .as_ref()
-            .filter(|t| t.source.is_custom())
-            .and_then(|t| {
-                custom_pack
-                    .as_ref()
-                    .and_then(|p| p.tools.iter().find(|spec| spec.name == t.name))
-                    .map(|spec| spec.code.clone())
-            });
         let pending_hitl = tab.and_then(|t| t.pending_hitl.clone());
-        let in_flight = tab.and_then(|t| t.in_flight_call_id.clone());
-        let last_result = tab.and_then(|t| t.last_result.clone());
-        let runner_mode = self.runner_mode;
-        let has_form_fields = !self.form_fields.is_empty();
+        // A result for the open tool is shown under its Run button. Only a result for
+        // another tool (for example one the agent called) keeps a card of its own.
+        let detached_result = tab.and_then(|t| t.last_result.clone()).filter(|res| {
+            self.tool_runner_collapsed
+                || selected_name.as_deref() != Some(res.tool_name.as_str())
+                || !tools.iter().any(|t| t.name == res.tool_name)
+        });
+        // The source tag only helps when the list mixes sources. When every tool shares
+        // one source, the list header or the empty state already says which one.
+        let show_source_tags = tools
+            .first()
+            .is_some_and(|first| tools.iter().any(|t| t.source != first.source));
 
         let report_summary = if !tools.is_empty() && !custom_active {
             let r = self.build_current_report();
@@ -8106,7 +8118,7 @@ impl BrowserApp {
             .overflow_y_scroll()
             .p_3()
             .gap_3()
-            // Native WebMCP Available Banner (shown when cached custom tools are active but site now exposes native tools)
+            // Native WebMCP available: a real decision, so it keeps its banner.
             .when(show_native_revert_banner, |this| {
                 let origin_revert = tab_origin.clone();
                 let origin_del = tab_origin.clone();
@@ -8129,9 +8141,9 @@ impl BrowserApp {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(theme.success)
-                                .child(Icon::new(IconName::Sparkles).size(px(13.0)))
+                                .child(Icon::new(IconName::Sparkles).xsmall())
                                 .child(format!(
-                                    "Native WebMCP detected ({native_tools_count} tools available)!"
+                                    "Native WebMCP tools available ({native_tools_count})"
                                 )),
                         )
                         .child(
@@ -8139,7 +8151,7 @@ impl BrowserApp {
                                 .text_xs()
                                 .text_color(theme.foreground)
                                 .child(format!(
-                                    "{tab_origin} now exposes native WebMCP tools while your cached custom tools are active."
+                                    "{tab_origin} now has its own WebMCP tools. Your custom tools are still in use."
                                 )),
                         )
                         .child(
@@ -8151,7 +8163,7 @@ impl BrowserApp {
                                     Button::new("btn-revert-to-native")
                                         .xsmall()
                                         .primary()
-                                        .label("Revert to Native Tools")
+                                        .label("Use native tools")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.set_origin_tool_mode(
                                                 &origin_revert,
@@ -8162,86 +8174,22 @@ impl BrowserApp {
                                         })),
                                 )
                                 .child(
-                                    Button::new("btn-delete-custom-on-native")
-                                        .xsmall()
-                                        .danger()
-                                        .label("Delete Custom Cache")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.delete_custom_tools_for_origin(
-                                                &origin_del,
-                                                None,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
                                     Button::new("btn-keep-custom-tools")
                                         .xsmall()
                                         .ghost()
-                                        .label("Keep Custom")
+                                        .label("Keep custom tools")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.native_banner_dismissed_origins
                                                 .insert(origin_keep.clone());
                                             cx.notify();
                                         })),
-                                ),
-                        ),
-                )
-            })
-            // Active Custom AI Tools status strip
-            .when(custom_active, |this| {
-                let origin_del = tab_origin.clone();
-                let author = custom_pack
-                    .as_ref()
-                    .map(|p| p.created_by.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "AI Agent".to_string());
-                this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(theme.warning.opacity(0.45))
-                        .bg(theme.warning.opacity(0.10))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(theme.warning)
-                                .min_w_0()
-                                .child(Icon::new(IconName::Wrench).size(px(13.0)))
-                                .child(format!("Custom AI tools · cached by {author}")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Button::new("btn-add-more-custom")
-                                        .xsmall()
-                                        .outline()
-                                        .icon(IconName::Sparkles)
-                                        .label("Refine / Add")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.start_generate_custom_tools_flow(None, window, cx);
-                                        })),
                                 )
                                 .child(
-                                    Button::new("btn-clear-site-custom")
+                                    Button::new("btn-delete-custom-on-native")
                                         .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Trash)
-                                        .tooltip("Delete cached custom tools for this site")
+                                        .outline()
+                                        .danger()
+                                        .label("Delete custom tools")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.delete_custom_tools_for_origin(
                                                 &origin_del,
@@ -8254,138 +8202,7 @@ impl BrowserApp {
                         ),
                 )
             })
-            // Per-Site Skill card (shown whenever the active site has a site-specific skill)
-            .when(!is_inprivate_tab && !is_new_tab && !tab_origin.is_empty(), |this| {
-                let site_skill_path =
-                    storage::site_skill_path_for_origin(&self.profile_name, &tab_origin);
-                if let Some(site_md) = SiteSkillStore::load(&site_skill_path) {
-                    let origin_edit = tab_origin.clone();
-                    let origin_del = tab_origin.clone();
-                    let bytes = site_md.len();
-                    this.child(
-                        div()
-                            .p_3()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(theme.info.opacity(0.45))
-                            .bg(theme.info.opacity(0.08))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(theme.info)
-                                            .child(Icon::new(IconName::BookOpen).size(px(13.0)))
-                                            .child(format!(
-                                                "Site Skill ({:.1} KB)",
-                                                bytes as f64 / 1024.0
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                Button::new("btn-edit-active-site-skill")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label("Edit")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.open_site_skill_editor(
-                                                                origin_edit.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("btn-del-active-site-skill")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::Trash)
-                                                    .tooltip("Delete site skill")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.delete_site_skill(
-                                                                &origin_del,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("active-site-skill-preview")
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(theme.background)
-                                    .max_h(px(140.0))
-                                    .overflow_y_scroll()
-                                    .child(
-                                        TextView::markdown(
-                                            SharedString::from(format!(
-                                                "site-skill-md-{}",
-                                                storage::site_skill_slug(&tab_origin)
-                                            )),
-                                            site_md,
-                                        )
-                                        .selectable(true)
-                                        .text_xs(),
-                                    ),
-                            ),
-                    )
-                } else if custom_active {
-                    let origin_new = tab_origin.clone();
-                    this.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .px_3()
-                            .py_2()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.secondary.opacity(0.35))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("No Per-Site Skill saved for this site yet."),
-                            )
-                            .child(
-                                Button::new("btn-create-active-site-skill")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("+ Create Site Skill")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_site_skill_editor(origin_new.clone(), window, cx);
-                                    })),
-                            ),
-                    )
-                } else {
-                    this
-                }
-            })
-            // Archived Custom Tools strip (when user reverted to Native WebMCP)
+            // Archived custom tools (the user went back to native WebMCP)
             .when(archived_custom_count > 0, |this| {
                 let origin_use = tab_origin.clone();
                 let origin_del = tab_origin.clone();
@@ -8400,25 +8217,30 @@ impl BrowserApp {
                         .rounded_lg()
                         .border_1()
                         .border_color(theme.border)
-                        .bg(theme.secondary.opacity(0.4))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format!(
-                                    "Using native WebMCP · {archived_custom_count} archived custom tool(s)"
-                                )),
+                                .child(if archived_custom_count == 1 {
+                                    "Using native WebMCP. 1 custom tool is archived.".to_string()
+                                } else {
+                                    format!(
+                                        "Using native WebMCP. {archived_custom_count} custom tools are archived."
+                                    )
+                                }),
                         )
                         .child(
                             div()
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .gap_1()
                                 .child(
                                     Button::new("btn-use-archived-custom")
                                         .xsmall()
                                         .ghost()
-                                        .label("Use Custom")
+                                        .label("Use custom")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.set_origin_tool_mode(
                                                 &origin_use,
@@ -8432,7 +8254,8 @@ impl BrowserApp {
                                     Button::new("btn-del-archived-custom")
                                         .xsmall()
                                         .ghost()
-                                        .label("Delete")
+                                        .icon(IconName::Trash)
+                                        .tooltip("Delete archived custom tools")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.delete_custom_tools_for_origin(
                                                 &origin_del,
@@ -8445,9 +8268,10 @@ impl BrowserApp {
                         ),
                 )
             })
-            // Live Conformance Scorecard strip
+            // Conformance summary for native tools
             .when_some(report_summary, |this, (pass, warn)| {
                 let all_good = warn == 0;
+                let status_color = if all_good { theme.success } else { theme.warning };
                 this.child(
                     div()
                         .flex()
@@ -8455,41 +8279,33 @@ impl BrowserApp {
                         .justify_between()
                         .gap_2()
                         .px_3()
-                        .py_2()
+                        .py_1p5()
                         .rounded_lg()
                         .border_1()
-                        .border_color(if all_good {
-                            theme.success.opacity(0.4)
-                        } else {
-                            theme.warning.opacity(0.45)
-                        })
-                        .bg(if all_good {
-                            theme.success.opacity(0.08)
-                        } else {
-                            theme.warning.opacity(0.08)
-                        })
+                        .border_color(theme.border)
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
+                                .min_w_0()
                                 .text_xs()
-                                .font_medium()
-                                .text_color(if all_good {
-                                    theme.success
-                                } else {
-                                    theme.warning
-                                })
-                                .child(Icon::new(IconName::Shield).size(px(13.0)))
+                                .text_color(theme.foreground)
+                                .child(
+                                    Icon::new(IconName::Shield)
+                                        .xsmall()
+                                        .text_color(status_color),
+                                )
                                 .child(if all_good {
-                                    format!("Conformance · {pass}/{pass} checks passed")
+                                    format!("Conformance: all {pass} checks passed")
                                 } else {
-                                    format!("Conformance · {pass} passed · {warn} warnings")
+                                    format!("Conformance: {pass} passed, {warn} with warnings")
                                 }),
                         )
                         .child(
                             div()
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .gap_1()
                                 .child(
@@ -8497,7 +8313,7 @@ impl BrowserApp {
                                         .xsmall()
                                         .ghost()
                                         .label("MD")
-                                        .tooltip("Export Conformance Report (Markdown)")
+                                        .tooltip("Export conformance report as Markdown")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.export_report(false, cx);
                                         })),
@@ -8507,7 +8323,7 @@ impl BrowserApp {
                                         .xsmall()
                                         .ghost()
                                         .label("JSON")
-                                        .tooltip("Export Conformance Report (JSON)")
+                                        .tooltip("Export conformance report as JSON")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.export_report(true, cx);
                                         })),
@@ -8539,7 +8355,7 @@ impl BrowserApp {
                         .gap_2()
                         .child(
                             Icon::new(IconName::Wrench)
-                                .size(px(20.0))
+                                .large()
                                 .text_color(theme.muted_foreground),
                         )
                         .child(
@@ -8554,16 +8370,15 @@ impl BrowserApp {
                                 .text_xs()
                                 .text_center()
                                 .text_color(theme.muted_foreground)
-                                .child("This site doesn't expose native WebMCP tools yet. Let your embedded AI agent analyze the page and synthesize reusable cached tools."),
+                                .child("This site has no native WebMCP tools yet. The agent can study the page and build custom tools for it."),
                         )
                         .when(!is_new_tab && !is_inprivate_tab, |d| {
                             d.child(
                                 div().pt_2().child(
                                     Button::new("btn-generate-custom-tools")
                                         .small()
-                                        .primary()
                                         .icon(IconName::Sparkles)
-                                        .label("Generate Custom Tools with AI")
+                                        .label("Generate tools with AI")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.start_generate_custom_tools_flow(None, window, cx);
                                         })),
@@ -8578,144 +8393,757 @@ impl BrowserApp {
                         .flex()
                         .flex_col()
                         .gap_1()
+                        .when(custom_active, |d| {
+                            d.child(self.render_custom_tools_header(
+                                &custom_author,
+                                &tab_origin,
+                                cx,
+                            ))
+                        })
                         .children(tools.iter().map(|tool| {
-                            let is_sel = selected_name.as_deref() == Some(tool.name.as_str());
-                            let name = tool.name.clone();
-                            let desc = tool.description.clone();
-                            let source_label = tool.source.badge_label();
-                            let read_only = tool.is_read_only();
-                            let is_decl = tool.source == ToolSource::DeclarativeForm;
-
+                            let is_selected =
+                                selected_name.as_deref() == Some(tool.name.as_str());
                             div()
-                                .id(SharedString::from(format!("tool-card-{}", tool.name)))
                                 .flex()
                                 .flex_col()
-                                .gap_1()
-                                .p_2()
                                 .rounded_lg()
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(if is_sel {
-                                    theme.primary.opacity(0.7)
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
-                                .bg(if is_sel {
-                                    theme.primary.opacity(0.10)
-                                } else {
-                                    theme.background
-                                })
-                                .hover(|s| {
-                                    if is_sel {
-                                        s
-                                    } else {
-                                        s.bg(theme.secondary.opacity(0.6))
-                                    }
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_tool(name.clone(), window, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_medium()
-                                                .text_color(theme.foreground)
-                                                .child(tool.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .px(px(6.0))
-                                                        .py(px(1.0))
-                                                        .rounded_full()
-                                                        .bg(if tool.source.is_custom() {
-                                                            theme.warning.opacity(0.18)
-                                                        } else {
-                                                            theme.secondary
-                                                        })
-                                                        .text_xs()
-                                                        .text_color(if tool.source.is_custom() {
-                                                            theme.warning
-                                                        } else {
-                                                            theme.muted_foreground
-                                                        })
-                                                        .child(source_label),
-                                                )
-                                                .when(read_only, |d| {
-                                                    d.child(
-                                                        div()
-                                                            .px(px(6.0))
-                                                            .py(px(1.0))
-                                                            .rounded_full()
-                                                            .bg(theme.success.opacity(0.16))
-                                                            .text_xs()
-                                                            .text_color(theme.success)
-                                                            .child("readOnly"),
-                                                    )
-                                                })
-                                                .when(is_decl && tool.auto_submit, |d| {
-                                                    d.child(
-                                                        div()
-                                                            .px(px(6.0))
-                                                            .py(px(1.0))
-                                                            .rounded_full()
-                                                            .bg(theme.info.opacity(0.16))
-                                                            .text_xs()
-                                                            .text_color(theme.info)
-                                                            .child("autoSubmit"),
-                                                    )
-                                                }),
-                                        ),
-                                )
-                                .when(!desc.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(desc),
-                                    )
+                                .when(is_selected, |d| d.bg(theme.list_active))
+                                .child(self.render_tool_row(
+                                    tool,
+                                    is_selected,
+                                    show_source_tags,
+                                    cx,
+                                ))
+                                .when(is_selected && !self.tool_runner_collapsed, |d| {
+                                    d.child(self.render_tool_runner(tool, &tab_origin, cx))
                                 })
                         })),
                 )
             })
-            .when_some(selected_tool, |this, tool| {
-                let schema_pretty = serde_json::to_string_pretty(&tool.input_schema)
-                    .unwrap_or_else(|_| "{}".to_string());
-                let schema_md = format!("```json\n{schema_pretty}\n```");
-                let is_running = in_flight.is_some();
-                let is_declarative = tool.source == ToolSource::DeclarativeForm;
-                let is_custom_tool = tool.source.is_custom();
-                let tool_name_for_hi = tool.name.clone();
-                let tool_name_for_refine = tool.name.clone();
-                let tool_name_for_del = tool.name.clone();
-                let origin_for_del = tab_origin.clone();
-                let custom_code_md = selected_custom_code
-                    .as_ref()
-                    .map(|c| format!("```js\n{c}\n```"));
-                let tool_for_reset = tool.clone();
-                let show_form = runner_mode == RunnerMode::Form && has_form_fields;
-                let form_fields = self.form_fields.clone();
-
+            .when_some(detached_result, |this, res| {
                 this.child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
                         .p_3()
                         .rounded_lg()
                         .border_1()
                         .border_color(theme.border)
-                        .bg(theme.background)
+                        .child(self.render_tool_result(&res, true, cx)),
+                )
+            })
+            .when(!is_inprivate_tab && !is_new_tab && !tab_origin.is_empty(), |this| {
+                this.when_some(
+                    self.render_site_skill_section(&tab_origin, custom_active, cx),
+                    |this, section| this.child(section),
+                )
+            })
+    }
+
+    /// Header for a list of cached custom tools: who made them, and what you can do
+    /// with the whole set. The amber icon matches the "N custom" pill in the URL bar.
+    fn render_custom_tools_header(
+        &self,
+        author: &str,
+        origin: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let app_entity = cx.entity().clone();
+        let origin_del = origin.to_string();
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .pb_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        Icon::new(IconName::Wrench)
+                            .xsmall()
+                            .text_color(theme.warning),
+                    )
+                    .child(div().truncate().child(format!("Custom tools by {author}"))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("btn-add-more-custom")
+                            .xsmall()
+                            .outline()
+                            .icon(IconName::Sparkles)
+                            .label("Ask agent")
+                            .tooltip("Ask the agent to refine these tools or add new ones")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_generate_custom_tools_flow(None, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-custom-tools-menu")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Ellipsis)
+                            .tooltip("More actions")
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                let entity = app_entity.clone();
+                                let origin = origin_del.clone();
+                                menu.item(
+                                    PopupMenuItem::new("Delete all custom tools")
+                                        .icon(IconName::Trash)
+                                        .danger()
+                                        .on_click(move |_, window, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                this.delete_custom_tools_for_origin(
+                                                    &origin, None, window, cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+    }
+
+    /// One row of the tool list. Rows stay one line high so the list scans quickly;
+    /// the open tool shows its full description. Clicking the selected row folds or
+    /// unfolds its form.
+    fn render_tool_row(
+        &self,
+        tool: &ToolDescriptor,
+        is_selected: bool,
+        show_source_tag: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let is_open = is_selected && !self.tool_runner_collapsed;
+        let name = tool.name.clone();
+        let description = tool.description.clone();
+        let read_only = tool.is_read_only();
+        let auto_submit = tool.source == ToolSource::DeclarativeForm && tool.auto_submit;
+        let source_label = tool.source.badge_label();
+
+        div()
+            .id(SharedString::from(format!("tool-card-{}", tool.name)))
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .when(!is_selected, |d| d.hover(|s| s.bg(theme.list_hover)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if is_selected {
+                    // Fold or unfold the open tool without resetting its arguments.
+                    this.tool_runner_collapsed = !this.tool_runner_collapsed;
+                    cx.notify();
+                } else {
+                    this.tool_runner_collapsed = false;
+                    this.select_tool(name.clone(), window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child(tool.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .when(read_only, |d| {
+                                d.child(Tag::secondary().outline().xsmall().child("Read-only"))
+                            })
+                            .when(auto_submit, |d| {
+                                d.child(Tag::secondary().outline().xsmall().child("Auto-submit"))
+                            })
+                            .when(show_source_tag, |d| {
+                                d.child(Tag::secondary().outline().xsmall().child(source_label))
+                            })
+                            .child(
+                                Icon::new(if is_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                            ),
+                    ),
+            )
+            .when(!description.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .when(!is_open, |d| d.truncate())
+                        .child(description),
+                )
+            })
+    }
+
+    /// The argument form, run actions and latest result for the open tool. It sits
+    /// directly under the tool's row, so the form never scrolls away from its tool.
+    fn render_tool_runner(
+        &self,
+        tool: &ToolDescriptor,
+        origin: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let tab = self.active_tab();
+        let is_running = tab.is_some_and(|t| t.in_flight_call_id.is_some());
+        let result = tab
+            .and_then(|t| t.last_result.clone())
+            .filter(|res| res.tool_name == tool.name);
+        let has_form_fields = !self.form_fields.is_empty();
+        let show_form = self.runner_mode == RunnerMode::Form && has_form_fields;
+        let is_declarative = tool.source == ToolSource::DeclarativeForm;
+        let is_custom_tool = tool.source.is_custom();
+        let custom_code_md = if is_custom_tool {
+            self.custom_tools
+                .get(origin)
+                .and_then(|p| p.tools.iter().find(|spec| spec.name == tool.name))
+                .map(|spec| format!("```js\n{}\n```", spec.code))
+        } else {
+            None
+        };
+        let schema_md = format!(
+            "```json\n{}\n```",
+            serde_json::to_string_pretty(&tool.input_schema).unwrap_or_else(|_| "{}".into())
+        );
+        let schema_open = self.tool_schema_open;
+        let code_open = self.tool_code_open;
+        let tool_name_for_hi = tool.name.clone();
+        let tool_name_for_refine = tool.name.clone();
+        let tool_name_for_del = tool.name.clone();
+        let origin_for_del = origin.to_string();
+        let tool_for_reset = tool.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px_3()
+            .pt_2()
+            .pb_3()
+            // Arguments
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme.muted_foreground)
+                            .child("Arguments"),
+                    )
+                    .when(has_form_fields, |d| {
+                        d.child(
+                            TabBar::new("runner-mode")
+                                .segmented()
+                                .xsmall()
+                                .selected_index(if show_form { 0 } else { 1 })
+                                .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                                    let mode = if *ix == 1 {
+                                        RunnerMode::Json
+                                    } else {
+                                        RunnerMode::Form
+                                    };
+                                    this.switch_runner_mode(mode, window, cx);
+                                }))
+                                .child(Tab::new().label("Form"))
+                                .child(Tab::new().label("JSON")),
+                        )
+                    }),
+            )
+            .child(if show_form {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .children(
+                        self.form_fields
+                            .iter()
+                            .map(|field| self.render_form_field(field, cx).into_any_element()),
+                    )
+                    .into_any_element()
+            } else {
+                Textarea::new(&self.args_input)
+                    .small()
+                    .h_24()
+                    .into_any_element()
+            })
+            // Reference material stays folded until asked for.
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        Collapsible::new()
+                            .open(schema_open)
+                            .gap_1()
+                            .child(
+                                div().flex().child(
+                                    Button::new("btn-toggle-tool-schema")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(if schema_open {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .label("Input schema")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.tool_schema_open = !this.tool_schema_open;
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                            // The markdown code block brings its own surface.
+                            .content(
+                                TextView::markdown(
+                                    SharedString::from(format!("schema-md-{}", tool.name)),
+                                    schema_md,
+                                )
+                                .selectable(true)
+                                .text_xs(),
+                            ),
+                    )
+                    .when_some(custom_code_md, |d, code_md| {
+                        d.child(
+                            Collapsible::new()
+                                .open(code_open)
+                                .gap_1()
+                                .child(
+                                    div().flex().child(
+                                        Button::new("btn-toggle-tool-code")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(if code_open {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .label("JavaScript source")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.tool_code_open = !this.tool_code_open;
+                                                cx.notify();
+                                            })),
+                                    ),
+                                )
+                                .content(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "custom-code-scroll-{}",
+                                            tool.name
+                                        )))
+                                        .max_h_48()
+                                        .overflow_y_scroll()
+                                        .child(
+                                            TextView::markdown(
+                                                SharedString::from(format!(
+                                                    "custom-code-md-{}",
+                                                    tool.name
+                                                )),
+                                                code_md,
+                                            )
+                                            .selectable(true)
+                                            .text_xs(),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
+            // Actions: tool commands lead, the run commit trails.
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(is_declarative, |d| {
+                                d.child(
+                                    Button::new("btn-highlight-form")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Search)
+                                        .label("Highlight")
+                                        .tooltip("Scroll to the form on the page and highlight it")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.highlight_tool_in_page(
+                                                tool_name_for_hi.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(is_custom_tool, |d| {
+                                d.child(
+                                    Button::new("btn-refine-custom-tool")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Sparkles)
+                                        .label("Refine")
+                                        .tooltip("Ask the agent to refine or fix this tool")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.start_generate_custom_tools_flow(
+                                                Some(tool_name_for_refine.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-delete-custom-tool")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Trash)
+                                        .tooltip("Delete this custom tool")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_custom_tools_for_origin(
+                                                &origin_for_del,
+                                                Some(&tool_name_for_del),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("btn-reset-sample")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::RotateCw)
+                                    .tooltip("Reset arguments to the schema sample")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let t = tool_for_reset.clone();
+                                        this.sync_form_from_tool(&t, None, window, cx);
+                                        if let Ok(sample) =
+                                            serde_json::to_string_pretty(&t.sample_arguments())
+                                        {
+                                            this.args_input.update(cx, |s, cx| {
+                                                s.set_value(sample, window, cx);
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(is_running, |d| {
+                                d.child(
+                                    Button::new("btn-cancel-tool")
+                                        .xsmall()
+                                        .outline()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_in_flight(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("btn-run-tool")
+                                    .xsmall()
+                                    .primary()
+                                    .icon(IconName::Play)
+                                    .label("Run")
+                                    .loading(is_running)
+                                    .disabled(is_running)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.invoke_selected_tool(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .when_some(result, |d, res| {
+                d.child(
+                    div()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(self.render_tool_result(&res, false, cx)),
+                )
+            })
+    }
+
+    /// One argument of the open tool: label, control, then the schema's help text.
+    fn render_form_field(&self, field: &SchemaField, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let fname = field.name.clone();
+
+        let control = match &field.kind {
+            SchemaFieldKind::Boolean => {
+                let checked = self.form_bool_values.get(&fname).copied().unwrap_or(false);
+                let key = fname.clone();
+                Switch::new(SharedString::from(format!("form-bool-{fname}")))
+                    .small()
+                    .checked(checked)
+                    .label(if checked { "true" } else { "false" })
+                    .on_click(cx.listener(move |this, val, _, cx| {
+                        this.form_bool_values.insert(key.clone(), *val);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+            SchemaFieldKind::Enum(opts) => {
+                let current = self
+                    .form_enum_values
+                    .get(&fname)
+                    .cloned()
+                    .unwrap_or_default();
+                let selected_ix = opts.iter().position(|opt| opt == &current);
+                let key = fname.clone();
+                let options = opts.clone();
+                // A short set of choices sits on one line; a longer one gets a column.
+                RadioGroup::new(SharedString::from(format!("form-enum-{fname}")))
+                    .layout(if opts.len() <= 4 {
+                        Axis::Horizontal
+                    } else {
+                        Axis::Vertical
+                    })
+                    .children(opts.iter().cloned())
+                    .selected_index(selected_ix)
+                    .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                        if let Some(value) = options.get(*ix) {
+                            this.form_enum_values.insert(key.clone(), value.clone());
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element()
+            }
+            SchemaFieldKind::Text | SchemaFieldKind::Number | SchemaFieldKind::Integer => {
+                match self.form_text_inputs.get(&fname) {
+                    Some(input) => Input::new(input).small().into_any_element(),
+                    None => div().into_any_element(),
+                }
+            }
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child(field.name.clone()),
+                    )
+                    .when(field.required, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.muted_foreground)
+                                .child("Required"),
+                        )
+                    }),
+            )
+            .child(control)
+            .when_some(field.description.clone(), |d, desc| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(desc),
+                )
+            })
+    }
+
+    /// The outcome of a tool call: status, duration and payload.
+    fn render_tool_result(
+        &self,
+        res: &ToolInvocationResult,
+        show_tool_name: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let is_json = res.error.is_none();
+        let payload = if let Some(err) = &res.error {
+            err.clone()
+        } else if let Some(raw) = &res.raw_result {
+            serde_json::to_string_pretty(raw).unwrap_or_else(|_| raw.to_string())
+        } else {
+            serde_json::to_string_pretty(&res.content).unwrap_or_default()
+        };
+        let status = if res.ok { "Result" } else { "Error" };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                Icon::new(if res.ok { IconName::Check } else { IconName::X })
+                                    .xsmall()
+                                    .text_color(if res.ok { theme.success } else { theme.danger }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_medium()
+                                    .text_color(theme.foreground)
+                                    .child(if show_tool_name {
+                                        format!("{status}: {}", res.tool_name)
+                                    } else {
+                                        status.to_string()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{} ms", res.duration_ms)),
+                    ),
+            )
+            .child(if is_json {
+                TextView::markdown(
+                    SharedString::from(format!("res-md-{}", res.call_id)),
+                    format!("```json\n{payload}\n```"),
+                )
+                .selectable(true)
+                .text_xs()
+                .into_any_element()
+            } else {
+                div()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(payload)
+                    .into_any_element()
+            })
+    }
+
+    /// The active site's Per-Site Skill. It is context for the agent, so it sits under
+    /// the tools as one quiet row with its preview folded.
+    fn render_site_skill_section(
+        &self,
+        origin: &str,
+        custom_active: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let theme = cx.theme().clone();
+        let site_skill_path = storage::site_skill_path_for_origin(&self.profile_name, origin);
+        let site_md = SiteSkillStore::load(&site_skill_path);
+        if site_md.is_none() && !custom_active {
+            return None;
+        }
+        let origin_edit = origin.to_string();
+
+        let section = div()
+            .flex()
+            .flex_col()
+            .pt_3()
+            .border_t_1()
+            .border_color(theme.border);
+
+        let Some(site_md) = site_md else {
+            return Some(
+                section
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("No site skill for this site yet"),
+                            )
+                            .child(
+                                Button::new("btn-create-active-site-skill")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Plus)
+                                    .label("Create…")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_site_skill_editor(
+                                            origin_edit.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        };
+
+        let origin_del = origin.to_string();
+        let open = self.site_skill_preview_open;
+        let size_kb = site_md.len() as f64 / 1024.0;
+
+        Some(
+            section
+                .child(
+                    Collapsible::new()
+                        .open(open)
+                        .motion_id("site-skill-preview-motion")
+                        .gap_2()
                         .child(
                             div()
                                 .flex()
@@ -8726,436 +9154,95 @@ impl BrowserApp {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_2()
+                                        .gap_1()
                                         .min_w_0()
+                                        .child(
+                                            Button::new("btn-toggle-site-skill")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(if open {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .label("Site skill")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.site_skill_preview_open =
+                                                        !this.site_skill_preview_open;
+                                                    cx.notify();
+                                                })),
+                                        )
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .font_semibold()
-                                                .text_color(theme.foreground)
-                                                .truncate()
-                                                .child(format!("Run `{}`", tool.name)),
-                                        )
-                                        .when(has_form_fields, |d| {
-                                            d.child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .rounded_md()
-                                                    .bg(theme.secondary)
-                                                    .p(px(2.0))
-                                                    .child(
-                                                        div()
-                                                            .id("mode-btn-form")
-                                                            .px(px(6.0))
-                                                            .py(px(1.0))
-                                                            .rounded_sm()
-                                                            .cursor_pointer()
-                                                            .text_xs()
-                                                            .bg(if show_form {
-                                                                theme.background
-                                                            } else {
-                                                                gpui_kit::transparent_black()
-                                                            })
-                                                            .text_color(if show_form {
-                                                                theme.foreground
-                                                            } else {
-                                                                theme.muted_foreground
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.switch_runner_mode(
-                                                                        RunnerMode::Form,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child("Form"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("mode-btn-json")
-                                                            .px(px(6.0))
-                                                            .py(px(1.0))
-                                                            .rounded_sm()
-                                                            .cursor_pointer()
-                                                            .text_xs()
-                                                            .bg(if !show_form {
-                                                                theme.background
-                                                            } else {
-                                                                gpui_kit::transparent_black()
-                                                            })
-                                                            .text_color(if !show_form {
-                                                                theme.foreground
-                                                            } else {
-                                                                theme.muted_foreground
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.switch_runner_mode(
-                                                                        RunnerMode::Json,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child("JSON"),
-                                                    ),
-                                            )
-                                        }),
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("{size_kb:.1} KB")),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_none()
                                         .items_center()
                                         .gap_1()
-                                        .when(is_declarative, |d| {
-                                            d.child(
-                                                Button::new("btn-highlight-form")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::Search)
-                                                    .tooltip("Scroll to & highlight <form> in page")
-                                                    .label("Highlight")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.highlight_tool_in_page(
-                                                            tool_name_for_hi.clone(),
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                        })
-                                        .when(is_custom_tool, |d| {
-                                            d.child(
-                                                Button::new("btn-refine-custom-tool")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::Sparkles)
-                                                    .tooltip("Ask AI agent to refine or fix this custom tool")
-                                                    .label("Refine")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.start_generate_custom_tools_flow(
-                                                                Some(tool_name_for_refine.clone()),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new("btn-delete-custom-tool")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::Trash)
-                                                    .tooltip("Delete this custom tool from cache")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.delete_custom_tools_for_origin(
-                                                                &origin_for_del,
-                                                                Some(&tool_name_for_del),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                        })
                                         .child(
-                                            Button::new("btn-reset-sample")
+                                            Button::new("btn-edit-active-site-skill")
                                                 .xsmall()
                                                 .ghost()
-                                                .icon(IconName::RotateCw)
-                                                .tooltip("Reset arguments to schema sample")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    let t = tool_for_reset.clone();
-                                                    this.sync_form_from_tool(&t, None, window, cx);
-                                                    if let Ok(sample) = serde_json::to_string_pretty(
-                                                        &t.sample_arguments(),
-                                                    ) {
-                                                        this.args_input.update(cx, |s, cx| {
-                                                            s.set_value(sample, window, cx);
-                                                        });
-                                                    }
-                                                    cx.notify();
-                                                })),
+                                                .label("Edit…")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.open_site_skill_editor(
+                                                            origin_edit.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
                                         )
-                                        .when(is_running, |d| {
-                                            d.child(
-                                                Button::new("btn-cancel-tool")
-                                                    .xsmall()
-                                                    .danger()
-                                                    .icon(IconName::Square)
-                                                    .label("Cancel")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.cancel_in_flight(cx);
-                                                    })),
-                                            )
-                                        })
                                         .child(
-                                            Button::new("btn-run-tool")
+                                            Button::new("btn-del-active-site-skill")
                                                 .xsmall()
-                                                .primary()
-                                                .icon(IconName::Play)
-                                                .disabled(is_running)
-                                                .label(if is_running { "Running" } else { "Run" })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.invoke_selected_tool(cx);
-                                                })),
+                                                .ghost()
+                                                .icon(IconName::Trash)
+                                                .tooltip("Delete site skill")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.delete_site_skill(
+                                                            &origin_del,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
                                         ),
                                 ),
                         )
-                        // Schema Form Runner OR Raw JSON Textarea
-                        .child(if show_form {
+                        .content(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .children(form_fields.into_iter().map(|field| {
-                                    let fname = field.name.clone();
-                                    let label_text = if field.required {
-                                        format!("{} *", field.name)
-                                    } else {
-                                        field.name.clone()
-                                    };
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .text_xs()
-                                                .child(
-                                                    div()
-                                                        .font_medium()
-                                                        .text_color(theme.foreground)
-                                                        .child(label_text),
-                                                )
-                                                .when_some(field.description.clone(), |d, desc| {
-                                                    d.child(
-                                                        div()
-                                                            .text_color(theme.muted_foreground)
-                                                            .truncate()
-                                                            .child(truncate_str(&desc, 38)),
-                                                    )
-                                                }),
-                                        )
-                                        .child(match &field.kind {
-                                            SchemaFieldKind::Boolean => {
-                                                let checked = self
-                                                    .form_bool_values
-                                                    .get(&fname)
-                                                    .copied()
-                                                    .unwrap_or(false);
-                                                let key = fname.clone();
-                                                Switch::new(SharedString::from(format!(
-                                                    "form-bool-{fname}"
-                                                )))
-                                                .small()
-                                                .checked(checked)
-                                                .label(if checked { "true" } else { "false" })
-                                                .on_click(cx.listener(move |this, val, _, cx| {
-                                                    this.form_bool_values
-                                                        .insert(key.clone(), *val);
-                                                    cx.notify();
-                                                }))
-                                                .into_any_element()
-                                            }
-                                            SchemaFieldKind::Enum(opts) => {
-                                                let current = self
-                                                    .form_enum_values
-                                                    .get(&fname)
-                                                    .cloned()
-                                                    .unwrap_or_default();
-                                                div()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .gap_1()
-                                                    .children(opts.iter().map(|opt| {
-                                                        let is_sel = opt == &current;
-                                                        let key = fname.clone();
-                                                        let val = opt.clone();
-                                                        div()
-                                                            .id(SharedString::from(format!(
-                                                                "form-enum-{fname}-{opt}"
-                                                            )))
-                                                            .px_2()
-                                                            .py(px(3.0))
-                                                            .rounded_md()
-                                                            .cursor_pointer()
-                                                            .text_xs()
-                                                            .bg(if is_sel {
-                                                                theme.primary
-                                                            } else {
-                                                                theme.secondary
-                                                            })
-                                                            .text_color(if is_sel {
-                                                                theme.primary_foreground
-                                                            } else {
-                                                                theme.foreground
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.form_enum_values.insert(
-                                                                        key.clone(),
-                                                                        val.clone(),
-                                                                    );
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(opt.clone())
-                                                    }))
-                                                    .into_any_element()
-                                            }
-                                            SchemaFieldKind::Text
-                                            | SchemaFieldKind::Number
-                                            | SchemaFieldKind::Integer => {
-                                                if let Some(inp) = self.form_text_inputs.get(&fname)
-                                                {
-                                                    Input::new(inp).small().into_any_element()
-                                                } else {
-                                                    div().into_any_element()
-                                                }
-                                            }
-                                        })
-                                }))
-                                .into_any_element()
-                        } else {
-                            Textarea::new(&self.args_input)
-                                .small()
-                                .h(px(96.0))
-                                .into_any_element()
-                        })
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("Input Schema"),
-                        )
-                        .child(
-                            div()
+                                .id("active-site-skill-preview")
                                 .p_2()
                                 .rounded_md()
-                                .bg(theme.secondary.opacity(0.45))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background)
+                                .max_h_40()
+                                .overflow_y_scroll()
                                 .child(
                                     TextView::markdown(
-                                        SharedString::from(format!("schema-md-{}", tool.name)),
-                                        schema_md,
+                                        SharedString::from(format!(
+                                            "site-skill-md-{}",
+                                            storage::site_skill_slug(origin)
+                                        )),
+                                        site_md,
                                     )
                                     .selectable(true)
                                     .text_xs(),
                                 ),
-                        )
-                        .when_some(custom_code_md, |d, code_md| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.warning)
-                                    .child("Custom JS Implementation (CSP-proof CDP)"),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "custom-code-scroll-{}",
-                                        tool.name
-                                    )))
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(theme.secondary.opacity(0.45))
-                                    .max_h(px(180.0))
-                                    .overflow_y_scroll()
-                                    .child(
-                                        TextView::markdown(
-                                            SharedString::from(format!(
-                                                "custom-code-md-{}",
-                                                tool.name
-                                            )),
-                                            code_md,
-                                        )
-                                        .selectable(true)
-                                        .text_xs(),
-                                    ),
-                            )
-                        }),
-                )
-            })
-            .when_some(last_result, |this, res| {
-                let is_json = res.error.is_none();
-                let payload = if let Some(err) = &res.error {
-                    err.clone()
-                } else if let Some(raw) = &res.raw_result {
-                    serde_json::to_string_pretty(raw).unwrap_or_else(|_| raw.to_string())
-                } else {
-                    serde_json::to_string_pretty(&res.content).unwrap_or_default()
-                };
-
-                this.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(if res.ok {
-                            theme.success.opacity(0.5)
-                        } else {
-                            theme.danger.opacity(0.5)
-                        })
-                        .bg(theme.background)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .font_semibold()
-                                        .text_color(if res.ok {
-                                            theme.success
-                                        } else {
-                                            theme.danger
-                                        })
-                                        .child(format!(
-                                            "{} · {}",
-                                            if res.ok { "Result" } else { "Error" },
-                                            res.tool_name
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("{} ms", res.duration_ms)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .p_2()
-                                .rounded_md()
-                                .bg(theme.secondary.opacity(0.45))
-                                .child(if is_json {
-                                    TextView::markdown(
-                                        SharedString::from(format!("res-md-{}", res.call_id)),
-                                        format!("```json\n{payload}\n```"),
-                                    )
-                                    .selectable(true)
-                                    .text_xs()
-                                    .into_any_element()
-                                } else {
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.danger)
-                                        .child(payload)
-                                        .into_any_element()
-                                }),
                         ),
                 )
-            })
+                .into_any_element(),
+        )
     }
 
     fn render_trace_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
