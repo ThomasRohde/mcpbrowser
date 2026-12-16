@@ -180,7 +180,7 @@ mcpbrowser/
 
 ## Windows Installer & Release
 
-`mcpbrowser` reuses the **system Microsoft Edge WebView2 Evergreen Runtime** (pre-installed on Windows 11 and modern Windows 10), keeping the installer lightweight (~12 MB) with zero bundled Chromium. The installer also bundles `extensions/edge-handoff/` and registers the per-user `mcpbrowser://` URI handler without requiring administrator privileges.
+`mcpbrowser` reuses the **system Microsoft Edge WebView2 Evergreen Runtime** (pre-installed on Windows 11 and modern Windows 10), keeping the installer lightweight (~12 MB) with zero bundled Chromium. The installer also bundles `extensions/edge-handoff/` cleanly without requiring administrator privileges.
 
 ### Download from GitHub Releases
 Grab `mcpbrowser-Setup-1.0.0-x64.exe` (installer) or standalone portable `mcpbrowser.exe` plus `SHA256SUMS.txt` from the **Releases** page.

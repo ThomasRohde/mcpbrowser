@@ -6,9 +6,10 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::IntoResponse;
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rmcp::ErrorData as McpError;
@@ -152,6 +153,7 @@ pub struct EffectiveToolSpec {
 pub struct McpHubHandle {
     endpoint_url: String,
     handoff_url: String,
+    handoff_port_conflict: bool,
     handoff_token: String,
     stdio_bridge_addr: String,
     shared: Arc<SharedHubState>,
@@ -164,6 +166,12 @@ impl McpHubHandle {
 
     pub fn handoff_url(&self) -> &str {
         &self.handoff_url
+    }
+
+    /// True when the default Edge Companion port (`127.0.0.1:47891`) was already occupied
+    /// and the handoff listener fell back to an ephemeral loopback port.
+    pub fn handoff_port_conflict(&self) -> bool {
+        self.handoff_port_conflict
     }
 
     pub fn handoff_token(&self) -> &str {
@@ -254,8 +262,9 @@ fn load_or_create_handoff_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-/// Start the local Streamable HTTP MCP server AND stdio-bridge TCP listener on `127.0.0.1:0`,
-/// plus the authenticated Edge Companion handoff/sync server (preferring `127.0.0.1:47891`).
+/// Start the local Streamable HTTP MCP server AND stdio-bridge TCP listener on ephemeral
+/// `127.0.0.1:0` ports, plus a separate authenticated Edge Companion handoff/sync server
+/// (preferring `127.0.0.1:47891`).
 pub async fn start_mcp_hub() -> Result<(McpHubHandle, mpsc::UnboundedReceiver<McpCommand>)> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (tools_changed_tx, _) = broadcast::channel(32);
@@ -268,6 +277,7 @@ pub async fn start_mcp_hub() -> Result<(McpHubHandle, mpsc::UnboundedReceiver<Mc
         handoff_token: handoff_token.clone(),
     });
 
+    // 1. Dedicated ephemeral HTTP server for `/mcp` (never shared with the well-known handoff port).
     let shared_for_factory = shared.clone();
     let service = StreamableHttpService::new(
         move || {
@@ -279,54 +289,64 @@ pub async fn start_mcp_hub() -> Result<(McpHubHandle, mpsc::UnboundedReceiver<Mc
         StreamableHttpServerConfig::default(),
     );
 
-    let router = Router::new()
-        .nest_service("/mcp", service)
-        .route("/health", get(handle_health_get).options(handle_handoff_options))
-        .route(
-            "/handoff",
-            post(handle_handoff_post).options(handle_handoff_options),
-        )
-        .route(
-            "/sync-cookies",
-            post(handle_sync_cookies_post).options(handle_handoff_options),
-        )
-        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
-        .with_state(shared.clone());
-
-    // Prefer stable port 47891 so the Edge Companion Extension works with zero URL changes across restarts.
-    let listener = match TcpListener::bind("127.0.0.1:47891").await {
-        Ok(l) => l,
-        Err(_) => TcpListener::bind("127.0.0.1:0")
-            .await
-            .context("failed to bind local MCP hub listener")?,
-    };
-    let addr = listener.local_addr()?;
-    let endpoint_url = format!("http://127.0.0.1:{}/mcp", addr.port());
-    let handoff_url = format!("http://127.0.0.1:{}", addr.port());
-
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let meta_path = std::path::PathBuf::from(local_app_data)
-            .join("mcpbrowser")
-            .join("handoff.json");
-        if let Some(parent) = meta_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let meta = serde_json::json!({
-            "handoffUrl": handoff_url,
-            "token": handoff_token,
-            "mcpUrl": endpoint_url,
-        });
-        if let Ok(json) = serde_json::to_string_pretty(&meta) {
-            let _ = std::fs::write(meta_path, json);
-        }
-    }
+    let mcp_router = Router::new().nest_service("/mcp", service);
+    let mcp_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("failed to bind local MCP HTTP listener")?;
+    let mcp_addr = mcp_listener.local_addr()?;
+    let endpoint_url = format!("http://127.0.0.1:{}/mcp", mcp_addr.port());
 
     tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, router).await {
+        if let Err(err) = axum::serve(mcp_listener, mcp_router).await {
             tracing::error!("MCP hub HTTP server exited with error: {err}");
         }
     });
 
+    // 2. Separate Edge Companion Handoff server (prefers stable 127.0.0.1:47891).
+    let handoff_router = build_handoff_router(shared.clone());
+    let (handoff_listener, handoff_port_conflict) = match TcpListener::bind("127.0.0.1:47891").await
+    {
+        Ok(l) => (l, false),
+        Err(err) => {
+            tracing::warn!(
+                "Default handoff port 127.0.0.1:47891 is busy ({err}); falling back to ephemeral port"
+            );
+            let l = TcpListener::bind("127.0.0.1:0")
+                .await
+                .context("failed to bind fallback handoff HTTP listener")?;
+            (l, true)
+        }
+    };
+    let handoff_addr = handoff_listener.local_addr()?;
+    let handoff_url = format!("http://127.0.0.1:{}", handoff_addr.port());
+
+    // Only write handoff.json when we own port 47891 so a conflicting instance never clobbers it.
+    if !handoff_port_conflict {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let meta_path = std::path::PathBuf::from(local_app_data)
+                .join("mcpbrowser")
+                .join("handoff.json");
+            if let Some(parent) = meta_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let meta = serde_json::json!({
+                "handoffUrl": handoff_url,
+                "token": handoff_token,
+                "mcpUrl": endpoint_url,
+            });
+            if let Ok(json) = serde_json::to_string_pretty(&meta) {
+                let _ = std::fs::write(meta_path, json);
+            }
+        }
+    }
+
+    tokio::spawn(async move {
+        if let Err(err) = axum::serve(handoff_listener, handoff_router).await {
+            tracing::error!("Edge handoff HTTP server exited with error: {err}");
+        }
+    });
+
+    // 3. Loopback TCP listener for stdio-bridge MCP agents.
     let shared_for_tcp = shared.clone();
     let tcp_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -360,19 +380,41 @@ pub async fn start_mcp_hub() -> Result<(McpHubHandle, mpsc::UnboundedReceiver<Mc
     });
 
     tracing::info!(
-        "Local WebMCP MCP Hub listening at {endpoint_url} (stdio-bridge tcp://{stdio_bridge_addr})"
+        "Local WebMCP MCP Hub listening at {endpoint_url} (handoff {handoff_url}, conflict={handoff_port_conflict}, stdio-bridge tcp://{stdio_bridge_addr})"
     );
 
     Ok((
         McpHubHandle {
             endpoint_url,
             handoff_url,
+            handoff_port_conflict,
             handoff_token,
             stdio_bridge_addr,
             shared,
         },
         cmd_rx,
     ))
+}
+
+fn build_handoff_router(shared: Arc<SharedHubState>) -> Router {
+    let authed_routes = Router::new()
+        .route("/handoff", post(handle_handoff_post))
+        .route("/sync-cookies", post(handle_sync_cookies_post))
+        .route_layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .route_layer(middleware::from_fn_with_state(
+            shared.clone(),
+            require_handoff_bearer,
+        ));
+
+    Router::new()
+        .route("/challenge", get(handle_challenge_get))
+        .merge(authed_routes)
+        .with_state(shared)
+}
+
+#[derive(Debug, Deserialize)]
+struct ChallengeQuery {
+    nonce: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -390,57 +432,74 @@ struct SyncCookiesPayload {
     cookies: Vec<CookieSpec>,
 }
 
-fn cors_headers() -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, OPTIONS"),
-    );
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Authorization, Content-Type"),
-    );
-    headers
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
-async fn handle_health_get() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        cors_headers(),
-        Json(serde_json::json!({ "ok": true, "app": "mcpbrowser" })),
-    )
-}
-
-async fn handle_handoff_options() -> impl IntoResponse {
-    (StatusCode::NO_CONTENT, cors_headers())
-}
-
-async fn handle_sync_cookies_post(
+async fn require_handoff_bearer(
     State(shared): State<Arc<SharedHubState>>,
-    headers: HeaderMap,
-    Json(payload): Json<SyncCookiesPayload>,
-) -> impl IntoResponse {
-    let cors = cors_headers();
+    req: Request,
+    next: Next,
+) -> Response {
     let expected = format!("Bearer {}", shared.handoff_token);
-    let provided = headers
+    let provided = req
+        .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if provided != expected {
+    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
         return (
             StatusCode::UNAUTHORIZED,
-            cors,
             Json(serde_json::json!({
                 "ok": false,
                 "error": "Invalid or missing Bearer pairing token"
             })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+/// Proves to the Edge Companion Extension that the server listening on the handoff port
+/// actually possesses the shared pairing token (via HMAC-SHA256 over a client-chosen nonce)
+/// before the extension sends the Bearer token or any cookies.
+async fn handle_challenge_get(
+    State(shared): State<Arc<SharedHubState>>,
+    Query(query): Query<ChallengeQuery>,
+) -> impl IntoResponse {
+    let nonce = query.nonce.trim();
+    if nonce.len() < 16 || nonce.len() > 128 || !nonce.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Invalid nonce (expected 16..=128 ASCII alphanumeric characters)"
+            })),
         );
     }
 
+    let proof = hmac_sha256_hex(shared.handoff_token.as_bytes(), nonce.as_bytes());
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "app": "mcpbrowser",
+            "proof": proof
+        })),
+    )
+}
+
+async fn handle_sync_cookies_post(
+    State(shared): State<Arc<SharedHubState>>,
+    Json(payload): Json<SyncCookiesPayload>,
+) -> impl IntoResponse {
     let (tx, rx) = oneshot::channel();
     if shared
         .cmd_tx
@@ -452,7 +511,6 @@ async fn handle_sync_cookies_post(
     {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            cors,
             Json(serde_json::json!({
                 "ok": false,
                 "error": "mcpbrowser UI is not running"
@@ -463,17 +521,14 @@ async fn handle_sync_cookies_post(
     match tokio::time::timeout(Duration::from_secs(30), rx).await {
         Ok(Ok(Ok(msg))) => (
             StatusCode::OK,
-            cors,
             Json(serde_json::json!({ "ok": true, "message": msg })),
         ),
         Ok(Ok(Err(err))) => (
             StatusCode::BAD_REQUEST,
-            cors,
             Json(serde_json::json!({ "ok": false, "error": err })),
         ),
         _ => (
             StatusCode::GATEWAY_TIMEOUT,
-            cors,
             Json(serde_json::json!({ "ok": false, "error": "Cookie sync timed out" })),
         ),
     }
@@ -481,31 +536,12 @@ async fn handle_sync_cookies_post(
 
 async fn handle_handoff_post(
     State(shared): State<Arc<SharedHubState>>,
-    headers: HeaderMap,
     Json(payload): Json<HandoffPayload>,
 ) -> impl IntoResponse {
-    let cors = cors_headers();
-    let expected = format!("Bearer {}", shared.handoff_token);
-    let provided = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if provided != expected {
-        return (
-            StatusCode::UNAUTHORIZED,
-            cors,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "Invalid or missing Bearer pairing token"
-            })),
-        );
-    }
-
     let url = payload.url.trim().to_string();
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return (
             StatusCode::BAD_REQUEST,
-            cors,
             Json(serde_json::json!({
                 "ok": false,
                 "error": "Handoff URL must start with http:// or https://"
@@ -525,7 +561,6 @@ async fn handle_handoff_post(
     {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            cors,
             Json(serde_json::json!({
                 "ok": false,
                 "error": "mcpbrowser UI is not running"
@@ -536,20 +571,137 @@ async fn handle_handoff_post(
     match tokio::time::timeout(Duration::from_secs(10), rx).await {
         Ok(Ok(Ok(msg))) => (
             StatusCode::OK,
-            cors,
             Json(serde_json::json!({ "ok": true, "message": msg })),
         ),
         Ok(Ok(Err(err))) => (
             StatusCode::BAD_REQUEST,
-            cors,
             Json(serde_json::json!({ "ok": false, "error": err })),
         ),
         _ => (
             StatusCode::GATEWAY_TIMEOUT,
-            cors,
             Json(serde_json::json!({ "ok": false, "error": "Handoff timed out" })),
         ),
     }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest (avoids adding external crypto crate dependencies).
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 returning lowercase hex.
+fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = sha256(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = Vec::with_capacity(64 + msg.len());
+    for b in key_block {
+        ipad.push(b ^ 0x36);
+    }
+    ipad.extend_from_slice(msg);
+    let inner = sha256(&ipad);
+
+    let mut opad = [0u8; 64 + 32];
+    for (i, b) in key_block.iter().enumerate() {
+        opad[i] = b ^ 0x5c;
+    }
+    opad[64..].copy_from_slice(&inner);
+    let outer = sha256(&opad);
+
+    let mut hex = String::with_capacity(64);
+    for b in outer {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 /// Runs as a tiny stdio MCP server subprocess that bridges stdin/stdout directly
@@ -725,18 +877,24 @@ async fn execute_tool_shared(
     match name {
         "browser_get_page_info" => {
             let snap = shared.snapshot.read().expect("snapshot lock poisoned").clone();
+            let active_exposed = snap.tabs.iter().any(|t| t.id == snap.active_tab);
             let payload = serde_json::json!({
-                "activeTab": snap.active_tab,
-                "title": snap.active_title,
-                "url": snap.active_url,
-                "origin": snap.active_origin,
+                "activeTab": if active_exposed { serde_json::json!(snap.active_tab) } else { Value::Null },
+                "title": if active_exposed { snap.active_title.as_str() } else { "" },
+                "url": if active_exposed { snap.active_url.as_str() } else { "" },
+                "origin": if active_exposed { snap.active_origin.as_str() } else { "" },
+                "inPrivateActive": !active_exposed && !snap.tabs.is_empty(),
                 "exposurePolicy": snap.exposure_policy,
-                "webmcpTools": snap.active_tools.iter().map(|t| serde_json::json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "source": t.source,
-                    "readOnly": t.is_read_only(),
-                })).collect::<Vec<_>>()
+                "webmcpTools": if active_exposed {
+                    snap.active_tools.iter().map(|t| serde_json::json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "source": t.source,
+                        "readOnly": t.is_read_only(),
+                    })).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                }
             });
             return Ok(serde_json::to_string_pretty(&payload).unwrap_or_default());
         }
@@ -753,11 +911,21 @@ async fn execute_tool_shared(
             let Some(tab_num) = args.get("tabId").and_then(|v| v.as_u64()) else {
                 return Err("Missing required integer parameter 'tabId'".to_string());
             };
+            let target_id = TabId(tab_num);
+            {
+                let snap = shared.snapshot.read().expect("snapshot lock poisoned");
+                if !snap.tabs.iter().any(|t| t.id == target_id) {
+                    return Err(format!(
+                        "Tab {} is not available to MCP tools (it may be closed or an InPrivate tab).",
+                        target_id.0
+                    ));
+                }
+            }
             let (response_tx, response_rx) = oneshot::channel();
             shared
                 .cmd_tx
                 .send(McpCommand::SwitchTab {
-                    tab_id: TabId(tab_num),
+                    tab_id: target_id,
                     response_tx,
                 })
                 .map_err(|_| "Browser UI is no longer running".to_string())?;
@@ -786,7 +954,7 @@ async fn execute_tool_shared(
             };
         }
         "browser_read_page" => {
-            let tab_id = resolve_target_tab_id(shared, &args);
+            let tab_id = resolve_target_tab_id(shared, &args)?;
             let max_chars = args
                 .get("maxChars")
                 .and_then(|v| v.as_u64())
@@ -839,12 +1007,12 @@ async fn execute_tool_shared(
             return run_cdp_eval_string(shared, tab_id, "browser_read_page", expr).await;
         }
         "browser_get_selection" => {
-            let tab_id = resolve_target_tab_id(shared, &args);
+            let tab_id = resolve_target_tab_id(shared, &args)?;
             let expr = "(window.getSelection ? window.getSelection().toString() : '')".to_string();
             return run_cdp_eval_string(shared, tab_id, "browser_get_selection", expr).await;
         }
         "browser_extract_links" => {
-            let tab_id = resolve_target_tab_id(shared, &args);
+            let tab_id = resolve_target_tab_id(shared, &args)?;
             let filter = args
                 .get("filter")
                 .and_then(|v| v.as_str())
@@ -875,7 +1043,7 @@ async fn execute_tool_shared(
             return run_cdp_eval_string(shared, tab_id, "browser_extract_links", expr).await;
         }
         "browser_capture_screenshot" => {
-            let tab_id = resolve_target_tab_id(shared, &args);
+            let tab_id = resolve_target_tab_id(shared, &args)?;
             let params = serde_json::json!({ "format": "png" }).to_string();
             let raw = run_cdp_method(
                 shared,
@@ -1148,15 +1316,33 @@ fn builtin_browser_tools() -> Vec<Tool> {
     ]
 }
 
-fn resolve_target_tab_id(shared: &Arc<SharedHubState>, args: &Value) -> TabId {
+fn resolve_target_tab_id(shared: &Arc<SharedHubState>, args: &Value) -> Result<TabId, String> {
+    let snap = shared.snapshot.read().expect("snapshot lock poisoned");
     if let Some(num) = args.get("tabId").and_then(|v| v.as_u64()) {
-        return TabId(num);
+        let requested = TabId(num);
+        if snap.exposure_policy == TabExposurePolicy::ActiveTabOnly && requested != snap.active_tab
+        {
+            return Err(format!(
+                "Tab {} cannot be accessed while tab exposure policy is Active Tab Only. Switch to that tab or enable All Tabs (Namespaced).",
+                requested.0
+            ));
+        }
+        if !snap.tabs.iter().any(|t| t.id == requested) {
+            return Err(format!(
+                "Tab {} is not available to MCP tools (it may be closed or an InPrivate tab).",
+                requested.0
+            ));
+        }
+        return Ok(requested);
     }
-    shared
-        .snapshot
-        .read()
-        .expect("snapshot lock poisoned")
-        .active_tab
+
+    if !snap.tabs.iter().any(|t| t.id == snap.active_tab) {
+        return Err(
+            "Active tab is not available to MCP tools (InPrivate tabs are isolated from MCP)."
+                .to_string(),
+        );
+    }
+    Ok(snap.active_tab)
 }
 
 async fn run_cdp_method(
@@ -1343,5 +1529,148 @@ mod tests {
         assert!(names.contains(&"browser_extract_links"));
         assert!(names.contains(&"browser_capture_screenshot"));
         assert_eq!(parse_namespaced_tool("tab2__get_weather"), Some((TabId(2), "get_weather")));
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_vectors() {
+        // RFC 4231 Test Case 1: key = 0x0b * 20, data = "Hi There"
+        let tc1 = hmac_sha256_hex(&[0x0b; 20], b"Hi There");
+        assert_eq!(
+            tc1,
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let tc2 = hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            tc2,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_target_tab_enforces_active_tab_only_and_private_isolation() {
+        let (handle, _rx) = start_mcp_hub().await.expect("start hub");
+        handle.update_snapshot(BrowserSnapshot {
+            active_tab: TabId(1),
+            active_url: "https://example.com/".into(),
+            active_title: "Example".into(),
+            active_origin: "https://example.com".into(),
+            active_tools: Vec::new(),
+            tabs: vec![
+                TabSummary {
+                    id: TabId(1),
+                    title: "Example".into(),
+                    url: "https://example.com/".into(),
+                    origin: "https://example.com".into(),
+                    tool_count: 0,
+                    active: true,
+                },
+                TabSummary {
+                    id: TabId(2),
+                    title: "Background".into(),
+                    url: "https://bg.example/".into(),
+                    origin: "https://bg.example".into(),
+                    tool_count: 0,
+                    active: false,
+                },
+            ],
+            all_tab_tools: Vec::new(),
+            exposure_policy: TabExposurePolicy::ActiveTabOnly,
+        });
+
+        // Default & active tab succeed
+        assert_eq!(
+            resolve_target_tab_id(&handle.shared, &serde_json::json!({})),
+            Ok(TabId(1))
+        );
+        assert_eq!(
+            resolve_target_tab_id(&handle.shared, &serde_json::json!({ "tabId": 1 })),
+            Ok(TabId(1))
+        );
+        // Background tab is rejected under ActiveTabOnly
+        assert!(resolve_target_tab_id(&handle.shared, &serde_json::json!({ "tabId": 2 })).is_err());
+        // Unlisted (e.g., InPrivate) tab 99 is always rejected
+        assert!(resolve_target_tab_id(&handle.shared, &serde_json::json!({ "tabId": 99 })).is_err());
+
+        // Switching to AllTabsNamespaced allows regular background tab 2, still rejects unlisted tab 99
+        let mut snap = handle.shared.snapshot.read().unwrap().clone();
+        snap.exposure_policy = TabExposurePolicy::AllTabsNamespaced;
+        handle.update_snapshot(snap);
+        assert_eq!(
+            resolve_target_tab_id(&handle.shared, &serde_json::json!({ "tabId": 2 })),
+            Ok(TabId(2))
+        );
+        assert!(resolve_target_tab_id(&handle.shared, &serde_json::json!({ "tabId": 99 })).is_err());
+
+        // When active tab is InPrivate (excluded from tabs), default resolution fails closed
+        handle.update_snapshot(BrowserSnapshot {
+            active_tab: TabId(99),
+            tabs: vec![TabSummary {
+                id: TabId(1),
+                title: "Example".into(),
+                url: "https://example.com/".into(),
+                origin: "https://example.com".into(),
+                tool_count: 0,
+                active: false,
+            }],
+            exposure_policy: TabExposurePolicy::AllTabsNamespaced,
+            ..Default::default()
+        });
+        assert!(resolve_target_tab_id(&handle.shared, &serde_json::json!({})).is_err());
+    }
+
+    #[tokio::test]
+    async fn handoff_router_rejects_unauthenticated_before_body_and_proves_identity() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (handle, _rx) = start_mcp_hub().await.expect("start hub");
+        // Separate ports: /mcp must not share the handoff port
+        assert_ne!(
+            handle.endpoint_url().trim_end_matches("/mcp"),
+            handle.handoff_url()
+        );
+        let addr = handle.handoff_url().trim_start_matches("http://");
+
+        // 1. Challenge endpoint proves knowledge of the pairing token via HMAC-SHA256
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let mut s1 = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect challenge");
+        let req1 = format!(
+            "GET /challenge?nonce={nonce} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        );
+        s1.write_all(req1.as_bytes()).await.unwrap();
+        let mut raw1 = String::new();
+        s1.read_to_string(&mut raw1).await.unwrap();
+        assert!(raw1.starts_with("HTTP/1.1 200 OK"), "got: {raw1}");
+        assert!(
+            !raw1.to_ascii_lowercase().contains("access-control-allow-origin"),
+            "handoff endpoints must not send wildcard CORS headers: {raw1}"
+        );
+        let body_str = raw1.split("\r\n\r\n").nth(1).unwrap_or("");
+        let body: Value = serde_json::from_str(body_str).expect("challenge json");
+        let expected_proof = hmac_sha256_hex(handle.handoff_token().as_bytes(), nonce.as_bytes());
+        assert_eq!(
+            body.get("proof").and_then(|v| v.as_str()),
+            Some(expected_proof.as_str())
+        );
+
+        // 2. Unauthorized POST with invalid JSON still returns 401 (middleware runs BEFORE Json extractor)
+        let mut s2 = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect sync-cookies");
+        let bad_body = "{not valid json";
+        let req2 = format!(
+            "POST /sync-cookies HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+            bad_body.len()
+        );
+        s2.write_all(req2.as_bytes()).await.unwrap();
+        let mut raw2 = String::new();
+        s2.read_to_string(&mut raw2).await.unwrap();
+        assert!(
+            raw2.starts_with("HTTP/1.1 401 Unauthorized"),
+            "expected 401 before Json extractor, got: {raw2}"
+        );
     }
 }

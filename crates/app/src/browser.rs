@@ -693,23 +693,25 @@ impl BrowserApp {
 
         if settings.restore_session {
             let saved = SavedSession::load(&session_path);
-            let valid_saved: Vec<SavedTab> = saved
-                .tabs
-                .into_iter()
-                .filter(|t| !t.url.trim().is_empty())
-                .collect();
-            if !valid_saved.is_empty() {
-                active_tab_index = saved.active_index.min(valid_saved.len() - 1);
-                for st in valid_saved {
-                    let tid = TabId(next_tab_id);
-                    next_tab_id += 1;
-                    let mut tab = TabState::new(tid, st.url);
-                    if !st.title.trim().is_empty() {
-                        tab.title = st.title;
-                    }
-                    tab.pinned = st.pinned;
-                    initial_tabs.push(tab);
+            let mut mapped_active: Option<usize> = None;
+            for (orig_idx, st) in saved.tabs.into_iter().enumerate() {
+                if st.url.trim().is_empty() {
+                    continue;
                 }
+                if orig_idx == saved.active_index {
+                    mapped_active = Some(initial_tabs.len());
+                }
+                let tid = TabId(next_tab_id);
+                next_tab_id += 1;
+                let mut tab = TabState::new(tid, st.url);
+                if !st.title.trim().is_empty() {
+                    tab.title = st.title;
+                }
+                tab.pinned = st.pinned;
+                initial_tabs.push(tab);
+            }
+            if !initial_tabs.is_empty() {
+                active_tab_index = mapped_active.unwrap_or(0).min(initial_tabs.len() - 1);
             }
         }
 
@@ -1729,9 +1731,12 @@ impl BrowserApp {
     }
 
     fn open_download_file(path: &str) {
-        if !path.is_empty() {
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", path])
+        let p = std::path::Path::new(path);
+        if !path.is_empty() && p.exists() {
+            // Invoke explorer.exe directly (never cmd.exe /C start) so metacharacters
+            // like &, |, ^, or % in website-supplied filenames cannot trigger shell injection.
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(p)
                 .spawn();
         }
     }
@@ -1758,7 +1763,7 @@ impl BrowserApp {
     }
 
     fn sync_mcp_hub(&self) {
-        let active = self.active_tab();
+        let active = self.active_tab().filter(|t| !t.is_inprivate);
         let snapshot = BrowserSnapshot {
             active_tab: self.active_tab_id,
             active_url: active.map(|t| t.url.clone()).unwrap_or_default(),
@@ -1768,6 +1773,7 @@ impl BrowserApp {
             tabs: self
                 .tabs
                 .iter()
+                .filter(|t| !t.is_inprivate)
                 .map(|t| TabSummary {
                     id: t.id,
                     title: t.title.clone(),
@@ -1780,6 +1786,7 @@ impl BrowserApp {
             all_tab_tools: self
                 .tabs
                 .iter()
+                .filter(|t| !t.is_inprivate)
                 .map(|t| TabToolsSnapshot {
                     id: t.id,
                     title: t.title.clone(),
@@ -2452,6 +2459,12 @@ impl BrowserApp {
     fn handle_mcp_command(&mut self, cmd: McpCommand, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             McpCommand::Navigate { url, response_tx } => {
+                if self.active_tab().is_some_and(|t| t.is_inprivate) {
+                    let _ = response_tx.send(Err(
+                        "MCP tools cannot navigate or control InPrivate tabs.".to_string(),
+                    ));
+                    return;
+                }
                 let normalized = self.resolve_url(&url);
                 self.navigate_active_to(&normalized, window, cx);
                 let _ = response_tx.send(Ok(normalized));
@@ -2460,9 +2473,15 @@ impl BrowserApp {
                 tab_id,
                 response_tx,
             } => {
-                if self.tabs.iter().any(|t| t.id == tab_id) {
-                    self.switch_tab(tab_id, window, cx);
-                    let _ = response_tx.send(Ok(format!("Switched to {tab_id}")));
+                if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+                    if tab.is_inprivate {
+                        let _ = response_tx.send(Err(
+                            "MCP tools cannot switch to InPrivate tabs.".to_string(),
+                        ));
+                    } else {
+                        self.switch_tab(tab_id, window, cx);
+                        let _ = response_tx.send(Ok(format!("Switched to {tab_id}")));
+                    }
                 } else {
                     let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
                 }
@@ -2506,11 +2525,11 @@ impl BrowserApp {
                 } else {
                     0
                 };
-                // Reload the active web tab (if any) so signed-in state appears immediately!
+                // Reload the active regular web tab (if any) so signed-in state appears immediately!
                 let active_id = self.active_tab_id;
                 let should_reload = self
                     .active_tab()
-                    .is_some_and(|t| !t.is_new_tab() && t.webview_created);
+                    .is_some_and(|t| !t.is_new_tab() && !t.is_inprivate && t.webview_created);
                 if should_reload {
                     if let Some(host) = &self.webview_host {
                         host.reload(active_id);
@@ -2536,18 +2555,21 @@ impl BrowserApp {
                 params_json,
                 response_tx,
             } => {
-                let origin = self
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == tab_id)
-                    .map(|t| {
-                        if !t.origin.is_empty() {
-                            t.origin.clone()
-                        } else {
-                            origin_from_url(&t.url)
-                        }
-                    })
-                    .unwrap_or_default();
+                let Some(target_tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+                    let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
+                    return;
+                };
+                if target_tab.is_inprivate {
+                    let _ = response_tx.send(Err(
+                        "MCP tools cannot access InPrivate tabs.".to_string(),
+                    ));
+                    return;
+                }
+                let origin = if !target_tab.origin.is_empty() {
+                    target_tab.origin.clone()
+                } else {
+                    origin_from_url(&target_tab.url)
+                };
 
                 if !origin.is_empty() && self.settings.denied_origins.contains(&origin) {
                     self.push_trace(
@@ -2602,6 +2624,16 @@ impl BrowserApp {
                 read_only_hint,
                 response_tx,
             } => {
+                let Some(target_tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+                    let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
+                    return;
+                };
+                if target_tab.is_inprivate {
+                    let _ = response_tx.send(Err(
+                        "MCP tools cannot access InPrivate tabs.".to_string(),
+                    ));
+                    return;
+                }
                 if self.settings.denied_origins.contains(&origin) {
                     self.push_trace(
                         tab_id,
@@ -7216,6 +7248,7 @@ impl BrowserApp {
         let mcp_url = self.mcp_hub.endpoint_url().to_string();
         let mcp_json = self.mcp_hub.mcp_json_snippet();
         let handoff_url = self.mcp_hub.handoff_url().to_string();
+        let handoff_port_conflict = self.mcp_hub.handoff_port_conflict();
         let handoff_token = self.mcp_hub.handoff_token().to_string();
         let edge_profiles = self.edge_profiles.clone();
         let selected_edge_idx = self.selected_edge_profile_idx;
@@ -7373,6 +7406,22 @@ impl BrowserApp {
                                         handoff_url
                                     )),
                             )
+                            .when(handoff_port_conflict, |col| {
+                                col.child(
+                                    div()
+                                        .p_2()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(theme.warning.opacity(0.6))
+                                        .bg(theme.warning.opacity(0.12))
+                                        .text_xs()
+                                        .text_color(theme.warning)
+                                        .child(format!(
+                                            "Port 47891 is already in use. This instance is listening on {} — copy this Server URL into the Edge extension popup.",
+                                            handoff_url
+                                        )),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()

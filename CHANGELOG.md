@@ -29,7 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - **`@tab` multi-tab context chips** in the Agent composer for cross-tab comparisons.
   - **Persistent AI Chat History** per profile (`chats.json`), searchable from `Ctrl+K`.
 - **v1.0.0 Packaging:**
-  - Lightweight Inno Setup 6 installer (`mcpbrowser-Setup-1.0.0-x64.exe`) bundling `extensions/edge-handoff/` and registering the per-user `mcpbrowser://` URI protocol handler while continuing to reuse the system Evergreen WebView2 Runtime.
+  - Lightweight Inno Setup 6 installer (`mcpbrowser-Setup-1.0.0-x64.exe`) bundling `extensions/edge-handoff/` while continuing to reuse the system Evergreen WebView2 Runtime.
 
 ### Changed
 - Removed the `Playground` button from the TitleBar and switched startup from the demo Playground to the native New Tab / Start Page. The built-in WebMCP Test Fixture remains available under `Ctrl+K → Open Built-in WebMCP Test Fixture` and Settings.

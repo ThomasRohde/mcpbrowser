@@ -36,13 +36,6 @@ Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignorevers
 ; Bundled Manifest V3 Microsoft Edge Companion Extension for 1-click live session handoff.
 Source: "..\extensions\edge-handoff\*"; DestDir: "{app}\extensions\edge-handoff"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-[Registry]
-; Optional per-user mcpbrowser:// URI scheme handler (no admin privileges required)
-Root: HKCU; Subkey: "Software\Classes\mcpbrowser"; ValueType: string; ValueName: ""; ValueData: "URL:mcpbrowser Protocol"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\mcpbrowser"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\mcpbrowser\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"",0"
-Root: HKCU; Subkey: "Software\Classes\mcpbrowser\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
-
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon

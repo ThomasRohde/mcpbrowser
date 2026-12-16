@@ -777,16 +777,38 @@ mod win {
 
         unsafe {
             let create_res = if in_private {
-                if let Ok(env10) = env.cast::<ICoreWebView2Environment10>() {
-                    if let Ok(opts) = env10.CreateCoreWebView2ControllerOptions() {
-                        let _ = opts.SetIsInPrivateModeEnabled(true);
-                        env10.CreateCoreWebView2ControllerWithOptions(parent_hwnd, &opts, &handler)
-                    } else {
-                        env.CreateCoreWebView2Controller(parent_hwnd, &handler)
+                let env10 = match env.cast::<ICoreWebView2Environment10>() {
+                    Ok(e) => e,
+                    Err(err) => {
+                        let _ = inner.borrow().event_tx.send(HostEvent::TabError {
+                            tab_id,
+                            message: format!(
+                                "InPrivate mode unavailable on this WebView2 Runtime (Environment10 unsupported): {err}"
+                            ),
+                        });
+                        return;
                     }
-                } else {
-                    env.CreateCoreWebView2Controller(parent_hwnd, &handler)
+                };
+                let opts = match env10.CreateCoreWebView2ControllerOptions() {
+                    Ok(o) => o,
+                    Err(err) => {
+                        let _ = inner.borrow().event_tx.send(HostEvent::TabError {
+                            tab_id,
+                            message: format!(
+                                "Failed to create InPrivate controller options: {err}"
+                            ),
+                        });
+                        return;
+                    }
+                };
+                if let Err(err) = opts.SetIsInPrivateModeEnabled(true) {
+                    let _ = inner.borrow().event_tx.send(HostEvent::TabError {
+                        tab_id,
+                        message: format!("Failed to enable InPrivate mode: {err}"),
+                    });
+                    return;
                 }
+                env10.CreateCoreWebView2ControllerWithOptions(parent_hwnd, &opts, &handler)
             } else {
                 env.CreateCoreWebView2Controller(parent_hwnd, &handler)
             };

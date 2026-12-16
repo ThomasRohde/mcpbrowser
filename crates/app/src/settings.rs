@@ -18,7 +18,8 @@ pub struct Bookmark {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
     /// Whether this bookmark appears directly on the horizontal Favorites Bar.
-    #[serde(default)]
+    /// Defaults to `true` when absent so bookmarks migrated from v0.1.0 stay visible on the bar.
+    #[serde(default = "default_true")]
     pub on_bar: bool,
 }
 

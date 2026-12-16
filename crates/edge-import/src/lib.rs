@@ -222,13 +222,23 @@ pub fn chromium_micros_to_utc(micros: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_opt(unix_secs, 0).single()
 }
 
+/// RAII guard that removes a temporary shadow-copy directory on drop (including error paths).
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Copy a possibly-locked SQLite database (and optional `-wal` / `-shm`) to a temp file and open read-only.
-fn open_sqlite_shadow_copy(db_path: &Path) -> Result<(Connection, PathBuf)> {
+fn open_sqlite_shadow_copy(db_path: &Path) -> Result<(Connection, TempDirGuard)> {
     if !db_path.exists() {
         return Err(anyhow!("SQLite database not found: {}", db_path.display()));
     }
     let temp_dir = std::env::temp_dir().join(format!("mcpbrowser-edge-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir)?;
+    let guard = TempDirGuard(temp_dir.clone());
     let dest = temp_dir.join("db.sqlite");
     std::fs::copy(db_path, &dest).with_context(|| {
         format!(
@@ -244,13 +254,13 @@ fn open_sqlite_shadow_copy(db_path: &Path) -> Result<(Connection, PathBuf)> {
     }
     let conn = Connection::open_with_flags(&dest, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .context("failed to open copied Edge SQLite database")?;
-    Ok((conn, temp_dir))
+    Ok((conn, guard))
 }
 
 /// Import top browsing history entries from an Edge profile's `History` SQLite database.
 pub fn import_edge_history(profile_dir: &Path, limit: usize) -> Result<Vec<ImportedHistoryEntry>> {
     let history_db = profile_dir.join("History");
-    let (conn, temp_dir) = open_sqlite_shadow_copy(&history_db)?;
+    let (conn, _temp_guard) = open_sqlite_shadow_copy(&history_db)?;
     let mut stmt = conn.prepare(
         "SELECT url, title, visit_count, last_visit_time
          FROM urls
@@ -283,7 +293,6 @@ pub fn import_edge_history(profile_dir: &Path, limit: usize) -> Result<Vec<Impor
     }
     drop(stmt);
     drop(conn);
-    let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(out)
 }
 
@@ -327,7 +336,7 @@ pub fn import_edge_cookies(
     };
 
     let master_key = load_edge_dpapi_master_key(user_data_dir).ok();
-    let (conn, temp_dir) = open_sqlite_shadow_copy(&cookies_db)?;
+    let (conn, _temp_guard) = open_sqlite_shadow_copy(&cookies_db)?;
 
     let mut stmt = conn.prepare(
         "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite
@@ -426,7 +435,6 @@ pub fn import_edge_cookies(
 
     drop(stmt);
     drop(conn);
-    let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(report)
 }
 
