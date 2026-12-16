@@ -65,6 +65,27 @@ pub enum PageContextAction {
     SummarizePage,
 }
 
+/// Native Win32 popup menu entry that floats above WebView2 child HWNDs without airspace clipping.
+#[derive(Debug, Clone)]
+pub enum NativeMenuItem {
+    /// Selectable command item (`id` must be > 0; 0 means cancelled).
+    Action {
+        id: u32,
+        label: String,
+        checked: bool,
+        enabled: bool,
+    },
+    /// Disabled section header label.
+    Header(String),
+    /// Horizontal divider line.
+    Separator,
+    /// Cascading submenu (used e.g. for bookmark folders).
+    Submenu {
+        label: String,
+        items: Vec<NativeMenuItem>,
+    },
+}
+
 /// Events emitted by the WebView2 host back to the GPUI application.
 #[derive(Debug, Clone)]
 pub enum HostEvent {
@@ -170,18 +191,22 @@ mod win {
         WebMessageReceivedEventHandler, ZoomFactorChangedEventHandler, take_pwstr,
     };
     use windows::Win32::System::Com::IStream;
-    use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, SetFocus, VK_CONTROL, VK_F5, VK_F12, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT,
         VK_TAB,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SW_RESTORE,
-        SendMessageW, SetForegroundWindow, ShowWindow, WM_SETICON,
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, ICON_BIG, ICON_SMALL,
+        IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MF_CHECKED, MF_DISABLED, MF_GRAYED,
+        MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, SW_RESTORE, SendMessageW,
+        SetForegroundWindow, ShowWindow, TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, TrackPopupMenuEx, WM_NULL, WM_SETICON,
     };
-    use windows_core::{HSTRING, Interface, PCWSTR, PWSTR};
+    use windows_core::{HSTRING, Interface, PCSTR, PCWSTR, PWSTR};
 
     struct PendingTab {
         tab_id: TabId,
@@ -625,8 +650,64 @@ mod win {
                 )
             };
             apply_dwm_dark_mode(parent_hwnd, dark);
+            apply_native_menu_theme(dark);
             for wv in webviews {
                 apply_webview_color_scheme(&wv, dark);
+            }
+        }
+
+        /// Display a native Win32 popup menu anchored at physical client coordinates
+        /// (or the current cursor position when `None`). Because Win32 popup menus use a
+        /// top-level `#32768` HWND, they float cleanly above WebView2 child HWNDs without
+        /// airspace clipping.
+        ///
+        /// Call outside any GPUI `App` borrow (for example, inside `cx.spawn_in` before
+        /// calling `this.update_in`).
+        pub fn show_popup_menu(
+            &self,
+            client_anchor: Option<(i32, i32)>,
+            align_right: bool,
+            items: &[NativeMenuItem],
+        ) -> Option<u32> {
+            let (parent_hwnd, dark_mode) = {
+                let guard = self.inner.borrow();
+                (guard.parent_hwnd, guard.dark_mode)
+            };
+
+            apply_native_menu_theme(dark_mode);
+
+            unsafe {
+                let hmenu = build_win32_menu(items)?;
+                let mut pt = POINT::default();
+                if let Some((cx, cy)) = client_anchor {
+                    pt.x = cx;
+                    pt.y = cy;
+                    let _ = ClientToScreen(parent_hwnd, &mut pt);
+                } else {
+                    let _ = GetCursorPos(&mut pt);
+                }
+
+                let _ = SetForegroundWindow(parent_hwnd);
+                let align_flag = if align_right {
+                    TPM_RIGHTALIGN
+                } else {
+                    TPM_LEFTALIGN
+                };
+                let flags = (TPM_RETURNCMD
+                    | TPM_NONOTIFY
+                    | TPM_LEFTBUTTON
+                    | TPM_TOPALIGN
+                    | align_flag)
+                    .0;
+                let cmd = TrackPopupMenuEx(hmenu, flags, pt.x, pt.y, parent_hwnd, None);
+                let _ = PostMessageW(Some(parent_hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                let _ = DestroyMenu(hmenu);
+
+                if cmd.0 > 0 {
+                    Some(cmd.0 as u32)
+                } else {
+                    None
+                }
             }
         }
 
@@ -1557,6 +1638,89 @@ mod win {
             let mut token = 0i64;
             unsafe {
                 let _ = wv11.add_ContextMenuRequested(&handler, &mut token);
+            }
+        }
+    }
+
+    fn escape_menu_label(raw: &str) -> HSTRING {
+        HSTRING::from(raw.replace('&', "&&"))
+    }
+
+    unsafe fn build_win32_menu(items: &[NativeMenuItem]) -> Option<HMENU> {
+        let hmenu = unsafe { CreatePopupMenu().ok()? };
+        for item in items {
+            match item {
+                NativeMenuItem::Separator => {
+                    let _ = unsafe { AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null()) };
+                }
+                NativeMenuItem::Header(text) => {
+                    let label = escape_menu_label(text);
+                    let _ = unsafe {
+                        AppendMenuW(
+                            hmenu,
+                            MF_STRING | MF_DISABLED | MF_GRAYED,
+                            0,
+                            PCWSTR(label.as_ptr()),
+                        )
+                    };
+                }
+                NativeMenuItem::Action {
+                    id,
+                    label,
+                    checked,
+                    enabled,
+                } => {
+                    let mut flags = MF_STRING;
+                    if *checked {
+                        flags |= MF_CHECKED;
+                    }
+                    if !*enabled {
+                        flags |= MF_DISABLED | MF_GRAYED;
+                    }
+                    let text = escape_menu_label(label);
+                    let _ = unsafe {
+                        AppendMenuW(hmenu, flags, *id as usize, PCWSTR(text.as_ptr()))
+                    };
+                }
+                NativeMenuItem::Submenu { label, items: sub } => {
+                    if let Some(sub_hmenu) = unsafe { build_win32_menu(sub) } {
+                        let text = escape_menu_label(label);
+                        if unsafe {
+                            AppendMenuW(
+                                hmenu,
+                                MF_POPUP | MF_STRING,
+                                sub_hmenu.0 as usize,
+                                PCWSTR(text.as_ptr()),
+                            )
+                        }
+                        .is_err()
+                        {
+                            let _ = unsafe { DestroyMenu(sub_hmenu) };
+                        }
+                    }
+                }
+            }
+        }
+        Some(hmenu)
+    }
+
+    /// Synchronize Win32 native popup menu light/dark theme via `uxtheme.dll`
+    /// (`SetPreferredAppMode` ordinal 135 + `FlushMenuThemes` ordinal 136).
+    fn apply_native_menu_theme(dark: bool) {
+        unsafe {
+            let dll = HSTRING::from("uxtheme.dll");
+            let Ok(hmod) = LoadLibraryW(PCWSTR(dll.as_ptr())) else {
+                return;
+            };
+            if let Some(proc) = GetProcAddress(hmod, PCSTR(135usize as *const u8)) {
+                let set_preferred_app_mode: extern "system" fn(i32) -> i32 =
+                    std::mem::transmute(proc);
+                // 2 = ForceDark, 3 = ForceLight
+                let _ = set_preferred_app_mode(if dark { 2 } else { 3 });
+            }
+            if let Some(proc) = GetProcAddress(hmod, PCSTR(136usize as *const u8)) {
+                let flush_menu_themes: extern "system" fn() = std::mem::transmute(proc);
+                flush_menu_themes();
             }
         }
     }

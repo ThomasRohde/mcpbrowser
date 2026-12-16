@@ -41,7 +41,7 @@ use webmcp_protocol::{
     ToolInvocationResult, ToolSource, TraceEvent, TraceKind,
 };
 use webview_host::{
-    BrowserShortcut, DownloadState, HostEvent, PageContextAction, WebViewHost,
+    BrowserShortcut, DownloadState, HostEvent, NativeMenuItem, PageContextAction, WebViewHost,
 };
 
 use crate::omnibox::{SearchEngine, resolve_omnibox_input};
@@ -3649,18 +3649,266 @@ impl BrowserApp {
         }
     }
 
+    fn show_native_menu<F>(
+        &self,
+        click_pos: Point<Pixels>,
+        align_right: bool,
+        items: Vec<NativeMenuItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_select: F,
+    ) where
+        F: FnOnce(&mut Self, u32, &mut Window, &mut Context<Self>) + 'static,
+    {
+        let Some(host) = self.webview_host.clone() else {
+            return;
+        };
+        let scale = window.scale_factor();
+        let anchor_x = (f32::from(click_pos.x) * scale).round() as i32;
+        let anchor_y = ((f32::from(click_pos.y) + 14.0) * scale).round() as i32;
+        cx.spawn_in(window, async move |this, cx| {
+            let chosen = host.show_popup_menu(Some((anchor_x, anchor_y)), align_right, &items);
+            if let Some(cmd_id) = chosen {
+                let _ = this.update_in(cx, |app, window, cx| {
+                    on_select(app, cmd_id, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_tab_actions_menu(
+        &self,
+        click_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_tab_id = self.active_tab_id;
+        let active_is_pinned = self.active_tab().is_some_and(|t| t.pinned);
+        let active_is_muted = self.active_tab().is_some_and(|t| t.is_muted);
+
+        let items = vec![
+            NativeMenuItem::Header("Active Tab".to_string()),
+            NativeMenuItem::Action {
+                id: 1,
+                label: if active_is_pinned {
+                    "Unpin Tab".to_string()
+                } else {
+                    "Pin Tab".to_string()
+                },
+                checked: false,
+                enabled: true,
+            },
+            NativeMenuItem::Action {
+                id: 2,
+                label: if active_is_muted {
+                    "Unmute Tab".to_string()
+                } else {
+                    "Mute Tab".to_string()
+                },
+                checked: false,
+                enabled: true,
+            },
+            NativeMenuItem::Action {
+                id: 3,
+                label: "Duplicate Tab".to_string(),
+                checked: false,
+                enabled: true,
+            },
+            NativeMenuItem::Action {
+                id: 4,
+                label: "Close Other Tabs".to_string(),
+                checked: false,
+                enabled: self.tabs.len() > 1,
+            },
+            NativeMenuItem::Separator,
+            NativeMenuItem::Action {
+                id: 5,
+                label: "Find in Page\tCtrl+F".to_string(),
+                checked: false,
+                enabled: !self.active_tab_is_new_tab(),
+            },
+            NativeMenuItem::Action {
+                id: 6,
+                label: "Reopen Closed Tab\tCtrl+Shift+T".to_string(),
+                checked: false,
+                enabled: !self.closed_tabs.is_empty(),
+            },
+        ];
+
+        self.show_native_menu(click_pos, true, items, window, cx, move |this, cmd, window, cx| {
+            match cmd {
+                1 => this.toggle_pin_tab(active_tab_id, cx),
+                2 => this.toggle_tab_mute(active_tab_id, cx),
+                3 => this.duplicate_tab(active_tab_id, window, cx),
+                4 => this.close_other_tabs(active_tab_id, window, cx),
+                5 => this.open_find_bar(window, cx),
+                6 => this.reopen_closed_tab(window, cx),
+                _ => {}
+            }
+        });
+    }
+
+    fn open_profile_menu(
+        &self,
+        click_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.profile_name.clone();
+        let profs = storage::list_profiles();
+        let mut items = vec![
+            NativeMenuItem::Header("Browsing Mode".to_string()),
+            NativeMenuItem::Action {
+                id: 1,
+                label: "New InPrivate Tab\tCtrl+Shift+N".to_string(),
+                checked: false,
+                enabled: true,
+            },
+            NativeMenuItem::Separator,
+            NativeMenuItem::Header("Profiles".to_string()),
+        ];
+
+        for (idx, p_name) in profs.iter().enumerate() {
+            items.push(NativeMenuItem::Action {
+                id: 100 + idx as u32,
+                label: p_name.clone(),
+                checked: *p_name == current,
+                enabled: true,
+            });
+        }
+        if !profs.iter().any(|p| p.eq_ignore_ascii_case("Work")) {
+            items.push(NativeMenuItem::Action {
+                id: 2,
+                label: "+ Create 'Work' Profile".to_string(),
+                checked: false,
+                enabled: true,
+            });
+        }
+        items.push(NativeMenuItem::Separator);
+        items.push(NativeMenuItem::Action {
+            id: 3,
+            label: "Continue from Microsoft Edge...".to_string(),
+            checked: false,
+            enabled: true,
+        });
+
+        self.show_native_menu(click_pos, true, items, window, cx, move |this, cmd, window, cx| {
+            match cmd {
+                1 => this.open_inprivate_tab("https://duckduckgo.com".to_string(), window, cx),
+                2 => this.switch_profile_preference("Work".to_string(), cx),
+                3 => {
+                    this.inspector_open = true;
+                    this.inspector_tab = InspectorTab::Settings;
+                    cx.notify();
+                }
+                id if id >= 100 => {
+                    if let Some(p_name) = profs.get((id - 100) as usize) {
+                        this.switch_profile_preference(p_name.clone(), cx);
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+
+    fn open_all_favorites_menu(
+        &self,
+        click_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut grouped: Vec<(String, Vec<Bookmark>)> = Vec::new();
+        for bm in &self.settings.bookmarks {
+            let folder = bm
+                .folder
+                .clone()
+                .unwrap_or_else(|| "Bookmarks".to_string());
+            if let Some((_, list)) = grouped.iter_mut().find(|(name, _)| *name == folder) {
+                list.push(bm.clone());
+            } else {
+                grouped.push((folder, vec![bm.clone()]));
+            }
+        }
+
+        let mut urls: Vec<String> = Vec::new();
+        let mut items: Vec<NativeMenuItem> = Vec::new();
+
+        if grouped.len() == 1 && grouped[0].1.len() <= 25 {
+            let (folder_name, bms) = &grouped[0];
+            items.push(NativeMenuItem::Header(folder_name.clone()));
+            for bm in bms {
+                let id = 100 + urls.len() as u32;
+                urls.push(bm.url.clone());
+                items.push(NativeMenuItem::Action {
+                    id,
+                    label: truncate_str(&bm.title, 48),
+                    checked: false,
+                    enabled: true,
+                });
+            }
+        } else {
+            for (folder_name, bms) in grouped {
+                let total_in_folder = bms.len();
+                let mut sub_items = Vec::new();
+                for bm in bms.into_iter().take(60) {
+                    let id = 100 + urls.len() as u32;
+                    urls.push(bm.url.clone());
+                    sub_items.push(NativeMenuItem::Action {
+                        id,
+                        label: truncate_str(&bm.title, 48),
+                        checked: false,
+                        enabled: true,
+                    });
+                }
+                if total_in_folder > 60 {
+                    sub_items.push(NativeMenuItem::Separator);
+                    sub_items.push(NativeMenuItem::Header(format!(
+                        "...and {} more",
+                        total_in_folder - 60
+                    )));
+                }
+                items.push(NativeMenuItem::Submenu {
+                    label: format!("{folder_name} ({total_in_folder})"),
+                    items: sub_items,
+                });
+            }
+        }
+
+        if !items.is_empty() {
+            items.push(NativeMenuItem::Separator);
+        }
+        items.push(NativeMenuItem::Action {
+            id: 1,
+            label: if self.settings.show_bookmarks_bar {
+                "Hide Favorites Bar\tCtrl+Shift+B".to_string()
+            } else {
+                "Show Favorites Bar\tCtrl+Shift+B".to_string()
+            },
+            checked: false,
+            enabled: true,
+        });
+
+        self.show_native_menu(click_pos, true, items, window, cx, move |this, cmd, window, cx| {
+            if cmd == 1 {
+                this.settings.show_bookmarks_bar = !this.settings.show_bookmarks_bar;
+                this.save_settings();
+                cx.notify();
+            } else if cmd >= 100 {
+                if let Some(url) = urls.get((cmd - 100) as usize) {
+                    this.navigate_active_to(url, window, cx);
+                }
+            }
+        });
+    }
+
     // --- Redesigned Chrome & UI ---
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let is_dark = self.settings.dark_mode;
         let app_logo = self.app_logo.clone();
-        let app_entity = cx.entity().clone();
         let profile_name = self.profile_name.clone();
-        let profiles = storage::list_profiles();
-        let active_tab_id = self.active_tab_id;
-        let active_is_pinned = self.active_tab().is_some_and(|t| t.pinned);
-        let active_is_muted = self.active_tab().is_some_and(|t| t.is_muted);
 
         TitleBar::new().child(
             div()
@@ -3864,88 +4112,9 @@ impl BrowserApp {
                                 .ghost()
                                 .icon(IconName::Ellipsis)
                                 .tooltip("Tab & Window Actions")
-                                .dropdown_menu_with_anchor(Anchor::TopRight, {
-                                    let entity = app_entity.clone();
-                                    move |menu, _, _| {
-                                        let e1 = entity.clone();
-                                        let e2 = entity.clone();
-                                        let e3 = entity.clone();
-                                        let e4 = entity.clone();
-                                        let e5 = entity.clone();
-                                        let e6 = entity.clone();
-                                        menu.min_w(px(200.0))
-                                            .label("Active Tab")
-                                            .item(
-                                                PopupMenuItem::new(if active_is_pinned {
-                                                    "Unpin Tab"
-                                                } else {
-                                                    "Pin Tab"
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    e1.update(cx, |this, cx| {
-                                                        this.toggle_pin_tab(active_tab_id, cx);
-                                                    });
-                                                }),
-                                            )
-                                            .item(
-                                                PopupMenuItem::new(if active_is_muted {
-                                                    "Unmute Tab"
-                                                } else {
-                                                    "Mute Tab"
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    e2.update(cx, |this, cx| {
-                                                        this.toggle_tab_mute(active_tab_id, cx);
-                                                    });
-                                                }),
-                                            )
-                                            .item(
-                                                PopupMenuItem::new("Duplicate Tab").on_click(
-                                                    move |_, window, cx| {
-                                                        e3.update(cx, |this, cx| {
-                                                            this.duplicate_tab(
-                                                                active_tab_id,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    },
-                                                ),
-                                            )
-                                            .item(
-                                                PopupMenuItem::new("Close Other Tabs").on_click(
-                                                    move |_, window, cx| {
-                                                        e4.update(cx, |this, cx| {
-                                                            this.close_other_tabs(
-                                                                active_tab_id,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    },
-                                                ),
-                                            )
-                                            .separator()
-                                            .item(
-                                                PopupMenuItem::new("Find in Page (Ctrl+F)")
-                                                    .icon(IconName::Search)
-                                                    .on_click(move |_, window, cx| {
-                                                        e5.update(cx, |this, cx| {
-                                                            this.open_find_bar(window, cx);
-                                                        });
-                                                    }),
-                                            )
-                                            .item(
-                                                PopupMenuItem::new("Reopen Closed Tab (Ctrl+Shift+T)")
-                                                    .icon(IconName::RotateCw)
-                                                    .on_click(move |_, window, cx| {
-                                                        e6.update(cx, |this, cx| {
-                                                            this.reopen_closed_tab(window, cx);
-                                                        });
-                                                    }),
-                                            )
-                                    }
-                                }),
+                                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                    this.open_tab_actions_menu(event.position(), window, cx);
+                                })),
                         )
                         .child(
                             Button::new("profile-menu")
@@ -3954,71 +4123,9 @@ impl BrowserApp {
                                 .dropdown_caret(true)
                                 .label(profile_name.clone())
                                 .tooltip("Profiles & InPrivate")
-                                .dropdown_menu_with_anchor(Anchor::TopRight, {
-                                    let entity = app_entity.clone();
-                                    let current = profile_name.clone();
-                                    let profs = profiles.clone();
-                                    move |menu, _, _| {
-                                        let mut m = menu.min_w(px(210.0)).label("Browsing Mode");
-                                        let e_priv = entity.clone();
-                                        m = m.item(
-                                            PopupMenuItem::new("New InPrivate Tab (Ctrl+Shift+N)")
-                                                .icon(IconName::EyeOff)
-                                                .on_click(move |_, window, cx| {
-                                                    e_priv.update(cx, |this, cx| {
-                                                        this.open_inprivate_tab(
-                                                            "https://duckduckgo.com".to_string(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }),
-                                        );
-                                        m = m.separator().label("Profiles");
-                                        for p in &profs {
-                                            let p_name = p.clone();
-                                            let e = entity.clone();
-                                            m = m.item(
-                                                PopupMenuItem::new(p_name.clone())
-                                                    .checked(p_name == current)
-                                                    .on_click(move |_, _, cx| {
-                                                        e.update(cx, |this, cx| {
-                                                            this.switch_profile_preference(
-                                                                p_name.clone(),
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            );
-                                        }
-                                        if !profs.iter().any(|p| p.eq_ignore_ascii_case("Work")) {
-                                            let e_work = entity.clone();
-                                            m = m.item(
-                                                PopupMenuItem::new("+ Create 'Work' Profile")
-                                                    .on_click(move |_, _, cx| {
-                                                        e_work.update(cx, |this, cx| {
-                                                            this.switch_profile_preference(
-                                                                "Work".to_string(),
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            );
-                                        }
-                                        let e_edge = entity.clone();
-                                        m.separator().item(
-                                            PopupMenuItem::new("Continue from Microsoft Edge...")
-                                                .icon(IconName::Download)
-                                                .on_click(move |_, _, cx| {
-                                                    e_edge.update(cx, |this, cx| {
-                                                        this.inspector_open = true;
-                                                        this.inspector_tab = InspectorTab::Settings;
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        )
-                                    }
-                                }),
+                                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                    this.open_profile_menu(event.position(), window, cx);
+                                })),
                         )
                         .child(
                             Button::new("toggle-theme")
@@ -4572,66 +4679,16 @@ impl BrowserApp {
                             })),
                     )
                     .when(!self.settings.bookmarks.is_empty(), |d| {
-                        let app_entity = cx.entity().clone();
-                        let all_bms = self.settings.bookmarks.clone();
-                        let show_bar = self.settings.show_bookmarks_bar;
+                        let total_bms = self.settings.bookmarks.len();
                         d.child(
                             Button::new("btn-nav-bookmarks-menu")
                                 .small()
                                 .ghost()
                                 .icon(IconName::FolderOpen)
-                                .tooltip(format!("All Favorites ({})", all_bms.len()))
-                                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                                    let mut m = menu.min_w(px(260.0)).max_h(px(420.0));
-                                    let mut grouped: Vec<(String, Vec<Bookmark>)> = Vec::new();
-                                    for bm in &all_bms {
-                                        let folder = bm
-                                            .folder
-                                            .clone()
-                                            .unwrap_or_else(|| "Bookmarks".to_string());
-                                        if let Some((_, list)) =
-                                            grouped.iter_mut().find(|(name, _)| *name == folder)
-                                        {
-                                            list.push(bm.clone());
-                                        } else {
-                                            grouped.push((folder, vec![bm.clone()]));
-                                        }
-                                    }
-                                    for (folder_name, items) in grouped {
-                                        m = m.label(folder_name);
-                                        for bm in items.into_iter().take(25) {
-                                            let url = bm.url.clone();
-                                            let e = app_entity.clone();
-                                            m = m.item(
-                                                PopupMenuItem::new(truncate_str(&bm.title, 34))
-                                                    .icon(IconName::Globe)
-                                                    .on_click(move |_, window, cx| {
-                                                        e.update(cx, |this, cx| {
-                                                            this.navigate_active_to(
-                                                                &url, window, cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            );
-                                        }
-                                    }
-                                    let e_bar = app_entity.clone();
-                                    m.separator().item(
-                                        PopupMenuItem::new(if show_bar {
-                                            "Hide Favorites Bar (Ctrl+Shift+B)"
-                                        } else {
-                                            "Show Favorites Bar (Ctrl+Shift+B)"
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            e_bar.update(cx, |this, cx| {
-                                                this.settings.show_bookmarks_bar =
-                                                    !this.settings.show_bookmarks_bar;
-                                                this.save_settings();
-                                                cx.notify();
-                                            });
-                                        }),
-                                    )
-                                }),
+                                .tooltip(format!("All Favorites ({total_bms})"))
+                                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                    this.open_all_favorites_menu(event.position(), window, cx);
+                                })),
                         )
                     })
                     .child(
@@ -7975,7 +8032,6 @@ impl BrowserApp {
 
     fn render_bookmarks_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let app_entity = cx.entity().clone();
         let bar_items: Vec<Bookmark> = self
             .settings
             .bookmarks
@@ -7984,8 +8040,7 @@ impl BrowserApp {
             .take(10)
             .cloned()
             .collect();
-        let all_bookmarks = self.settings.bookmarks.clone();
-        let total_count = all_bookmarks.len();
+        let total_count = self.settings.bookmarks.len();
 
         div()
             .flex()
@@ -8039,50 +8094,9 @@ impl BrowserApp {
                     .dropdown_caret(true)
                     .icon(IconName::FolderOpen)
                     .label(format!("Favorites ({total_count})"))
-                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                        let mut m = menu.min_w(px(260.0)).max_h(px(420.0));
-                        let mut grouped: Vec<(String, Vec<Bookmark>)> = Vec::new();
-                        for bm in &all_bookmarks {
-                            let folder = bm
-                                .folder
-                                .clone()
-                                .unwrap_or_else(|| "Bookmarks".to_string());
-                            if let Some((_, list)) =
-                                grouped.iter_mut().find(|(name, _)| *name == folder)
-                            {
-                                list.push(bm.clone());
-                            } else {
-                                grouped.push((folder, vec![bm.clone()]));
-                            }
-                        }
-                        for (folder_name, items) in grouped {
-                            m = m.label(folder_name);
-                            for bm in items.into_iter().take(25) {
-                                let url = bm.url.clone();
-                                let e = app_entity.clone();
-                                m = m.item(
-                                    PopupMenuItem::new(truncate_str(&bm.title, 34))
-                                        .icon(IconName::Globe)
-                                        .on_click(move |_, window, cx| {
-                                            e.update(cx, |this, cx| {
-                                                this.navigate_active_to(&url, window, cx);
-                                            });
-                                        }),
-                                );
-                            }
-                        }
-                        let e_hide = app_entity.clone();
-                        m.separator().item(
-                            PopupMenuItem::new("Hide Favorites Bar (Ctrl+Shift+B)")
-                                .on_click(move |_, _, cx| {
-                                    e_hide.update(cx, |this, cx| {
-                                        this.settings.show_bookmarks_bar = false;
-                                        this.save_settings();
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                    }),
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        this.open_all_favorites_menu(event.position(), window, cx);
+                    })),
             )
     }
 
