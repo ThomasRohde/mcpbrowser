@@ -6630,11 +6630,15 @@ impl BrowserApp {
             .when(!self.pending_approvals.is_empty(), |this| {
                 this.child(
                     div()
+                        .id("pending-approvals-scroll")
                         .flex()
                         .flex_col()
+                        .flex_shrink_0()
                         .gap_2()
                         .px_3()
                         .pt_2()
+                        .max_h(px(360.0))
+                        .overflow_y_scroll()
                         .children(self.pending_approvals.iter().map(|req| {
                             let call_id = req.call_id.clone();
                             let is_save_custom = matches!(
@@ -6750,9 +6754,12 @@ impl BrowserApp {
                                     rule_markdown,
                                     ..
                                 } => div()
+                                    .id(SharedString::from(format!("approve-skill-scroll-{call_id}")))
                                     .p_2()
                                     .rounded_md()
                                     .bg(theme.background)
+                                    .max_h(px(190.0))
+                                    .overflow_y_scroll()
                                     .flex()
                                     .flex_col()
                                     .gap_1()
@@ -6774,18 +6781,126 @@ impl BrowserApp {
                                     )
                                     .into_any_element(),
                                 _ => {
-                                    let args_pretty = serde_json::to_string_pretty(&req.arguments)
+                                    let raw_pretty = serde_json::to_string_pretty(&req.arguments)
                                         .unwrap_or_else(|_| "{}".to_string());
+                                    let args_pretty = if raw_pretty.len() > 16_000 {
+                                        let preview: String =
+                                            raw_pretty.chars().take(16_000).collect();
+                                        format!(
+                                            "{preview}\n\n... [truncated; {} chars total]",
+                                            raw_pretty.chars().count()
+                                        )
+                                    } else {
+                                        raw_pretty
+                                    };
                                     div()
+                                        .id(SharedString::from(format!("approve-args-scroll-{call_id}")))
                                         .p_2()
                                         .rounded_md()
                                         .bg(theme.background)
+                                        .max_h(px(190.0))
+                                        .overflow_y_scroll()
                                         .text_xs()
                                         .text_color(theme.foreground)
                                         .child(args_pretty)
                                         .into_any_element()
                                 }
                             };
+
+                            let action_buttons = div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "approve-once-{}",
+                                        call_id
+                                    )))
+                                    .xsmall()
+                                    .primary()
+                                    .label(if is_save_custom {
+                                        "Approve & Cache Tools"
+                                    } else if skill_scope == Some(SkillScope::Global) {
+                                        "Add to Global Skill"
+                                    } else if skill_scope == Some(SkillScope::Site) {
+                                        "Add to Site Skill"
+                                    } else if is_delete_custom {
+                                        "Confirm Delete"
+                                    } else {
+                                        "Allow Once"
+                                    })
+                                    .on_click(cx.listener({
+                                        let cid = call_id.clone();
+                                        move |this, _, window, cx| {
+                                            this.resolve_approval(&cid, true, false, window, cx);
+                                        }
+                                    })),
+                                )
+                                .when(
+                                    !is_save_custom && !is_delete_custom && !is_skill_update,
+                                    |row| {
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "allow-origin-{}",
+                                                call_id
+                                            )))
+                                            .xsmall()
+                                            .outline()
+                                            .label("Always Allow Origin")
+                                            .on_click(cx.listener({
+                                                let cid = call_id.clone();
+                                                move |this, _, window, cx| {
+                                                    this.resolve_approval(
+                                                        &cid, true, true, window, cx,
+                                                    );
+                                                }
+                                            })),
+                                        )
+                                    },
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "deny-once-{}",
+                                        call_id
+                                    )))
+                                    .xsmall()
+                                    .danger()
+                                    .label(if is_skill_update {
+                                        "Dismiss"
+                                    } else if is_save_custom {
+                                        "Reject"
+                                    } else {
+                                        "Deny"
+                                    })
+                                    .on_click(cx.listener({
+                                        let cid = call_id.clone();
+                                        move |this, _, window, cx| {
+                                            this.resolve_approval(&cid, false, false, window, cx);
+                                        }
+                                    })),
+                                )
+                                .when(
+                                    !is_save_custom && !is_delete_custom && !is_skill_update,
+                                    |row| {
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "deny-origin-{}",
+                                                call_id
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Block Origin")
+                                            .on_click(cx.listener({
+                                                let cid = call_id.clone();
+                                                move |this, _, window, cx| {
+                                                    this.resolve_approval(
+                                                        &cid, false, true, window, cx,
+                                                    );
+                                                }
+                                            })),
+                                        )
+                                    },
+                                );
 
                             div()
                                 .p_3()
@@ -6795,6 +6910,7 @@ impl BrowserApp {
                                 .bg(accent.opacity(0.10))
                                 .flex()
                                 .flex_col()
+                                .flex_shrink_0()
                                 .gap_2()
                                 .child(
                                     div()
@@ -6804,114 +6920,20 @@ impl BrowserApp {
                                         .text_xs()
                                         .font_semibold()
                                         .text_color(accent)
-                                        .child(Icon::new(if is_skill_update {
-                                            IconName::Sparkles
-                                        } else {
-                                            IconName::Shield
-                                        }).size(px(13.0)))
+                                        .child(
+                                            Icon::new(if is_skill_update {
+                                                IconName::Sparkles
+                                            } else {
+                                                IconName::Shield
+                                            })
+                                            .size(px(13.0)),
+                                        )
                                         .child(header_text),
                                 )
+                                // Keep Approve/Deny controls pinned right below the header so
+                                // large tool arguments or code previews can never push them off-screen.
+                                .child(action_buttons)
                                 .child(body_element)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap_1()
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "approve-once-{}",
-                                                call_id
-                                            )))
-                                            .xsmall()
-                                            .primary()
-                                            .label(if is_save_custom {
-                                                "Approve & Cache Tools"
-                                            } else if skill_scope == Some(SkillScope::Global) {
-                                                "Add to Global Skill"
-                                            } else if skill_scope == Some(SkillScope::Site) {
-                                                "Add to Site Skill"
-                                            } else if is_delete_custom {
-                                                "Confirm Delete"
-                                            } else {
-                                                "Allow Once"
-                                            })
-                                            .on_click(cx.listener({
-                                                let cid = call_id.clone();
-                                                move |this, _, window, cx| {
-                                                    this.resolve_approval(
-                                                        &cid, true, false, window, cx,
-                                                    );
-                                                }
-                                            })),
-                                        )
-                                        .when(
-                                            !is_save_custom && !is_delete_custom && !is_skill_update,
-                                            |row| {
-                                                row.child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "allow-origin-{}",
-                                                        call_id
-                                                    )))
-                                                    .xsmall()
-                                                    .outline()
-                                                    .label("Always Allow Origin")
-                                                    .on_click(cx.listener({
-                                                        let cid = call_id.clone();
-                                                        move |this, _, window, cx| {
-                                                            this.resolve_approval(
-                                                                &cid, true, true, window, cx,
-                                                            );
-                                                        }
-                                                    })),
-                                                )
-                                            },
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "deny-once-{}",
-                                                call_id
-                                            )))
-                                            .xsmall()
-                                            .danger()
-                                            .label(if is_skill_update {
-                                                "Dismiss"
-                                            } else if is_save_custom {
-                                                "Reject"
-                                            } else {
-                                                "Deny"
-                                            })
-                                            .on_click(cx.listener({
-                                                let cid = call_id.clone();
-                                                move |this, _, window, cx| {
-                                                    this.resolve_approval(
-                                                        &cid, false, false, window, cx,
-                                                    );
-                                                }
-                                            })),
-                                        )
-                                        .when(
-                                            !is_save_custom && !is_delete_custom && !is_skill_update,
-                                            |row| {
-                                                row.child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "deny-origin-{}",
-                                                        call_id
-                                                    )))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label("Block Origin")
-                                                    .on_click(cx.listener({
-                                                        let cid = call_id.clone();
-                                                        move |this, _, window, cx| {
-                                                            this.resolve_approval(
-                                                                &cid, false, true, window, cx,
-                                                            );
-                                                        }
-                                                    })),
-                                                )
-                                            },
-                                        ),
-                                )
                         })),
                 )
             })
