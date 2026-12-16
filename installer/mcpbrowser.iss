@@ -1,6 +1,6 @@
 #define MyAppName "mcpbrowser"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "1.0.0"
 #endif
 #define MyAppPublisher "mcpbrowser"
 #define MyAppExeName "mcpbrowser.exe"
@@ -33,6 +33,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 ; Single self-contained Rust + GPUI executable; reuses the system Microsoft Edge WebView2 Evergreen Runtime.
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; Bundled Manifest V3 Microsoft Edge Companion Extension for 1-click live session handoff.
+Source: "..\extensions\edge-handoff\*"; DestDir: "{app}\extensions\edge-handoff"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

@@ -4,13 +4,14 @@ members = [
     "crates/webmcp-protocol",
     "crates/webmcp-bridge-js",
     "crates/webview-host",
+    "crates/edge-import",
     "crates/mcp-hub",
     "crates/agent-host",
     "crates/app",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 
@@ -35,6 +36,7 @@ windows-core = "0.62"
 webmcp-protocol = { path = "crates/webmcp-protocol" }
 webmcp-bridge-js = { path = "crates/webmcp-bridge-js" }
 webview-host = { path = "crates/webview-host" }
+edge-import = { path = "crates/edge-import" }
 mcp-hub = { path = "crates/mcp-hub" }
 agent-host = { path = "crates/agent-host" }
 

@@ -12,7 +12,9 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
-use webmcp_protocol::{BridgeConfig, BridgeToHostMessage, HostToBridgeMessage, TabId};
+use webmcp_protocol::{
+    BridgeConfig, BridgeToHostMessage, CookieSameSite, CookieSpec, HostToBridgeMessage, TabId,
+};
 
 /// Pixel bounds (physical pixels relative to parent HWND client area).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -29,6 +31,8 @@ pub enum BrowserShortcut {
     CommandPalette,
     FocusUrlBar,
     NewTab,
+    NewInPrivateTab,
+    ReopenClosedTab,
     CloseTab,
     NextTab,
     PrevTab,
@@ -36,10 +40,29 @@ pub enum BrowserShortcut {
     Back,
     Forward,
     Reload,
+    FindInPage,
+    Downloads,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     FocusAgent,
     OpenTools,
     ToggleDock,
+    ToggleBookmarksBar,
     OpenDevTools,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadState {
+    InProgress,
+    Completed,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageContextAction {
+    AskAgentSelection(String),
+    SummarizePage,
 }
 
 /// Events emitted by the WebView2 host back to the GPUI application.
@@ -65,6 +88,30 @@ pub enum HostEvent {
     TitleChanged {
         tab_id: TabId,
         title: String,
+    },
+    FaviconChanged {
+        tab_id: TabId,
+        png_bytes: Vec<u8>,
+    },
+    AudioStateChanged {
+        tab_id: TabId,
+        playing: bool,
+    },
+    ZoomFactorChanged {
+        tab_id: TabId,
+        zoom_factor: f64,
+    },
+    DownloadUpdated {
+        id: String,
+        filename: String,
+        path: String,
+        received_bytes: i64,
+        total_bytes: i64,
+        state: DownloadState,
+    },
+    ContextMenuAction {
+        tab_id: TabId,
+        action: PageContextAction,
     },
     HistoryChanged {
         tab_id: TabId,
@@ -97,21 +144,32 @@ mod win {
     use super::*;
     use std::ffi::c_void;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+        COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+        COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+        COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
         COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, CreateCoreWebView2EnvironmentWithOptions,
-        ICoreWebView2, ICoreWebView2_13, ICoreWebView2Controller, ICoreWebView2Environment,
-        ICoreWebView2EnvironmentOptions,
+        ICoreWebView2, ICoreWebView2_2, ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_11,
+        ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2Controller, ICoreWebView2Environment,
+        ICoreWebView2Environment9, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
     };
     use webview2_com::{
         AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-        CallDevToolsProtocolMethodCompletedHandler, CoreWebView2EnvironmentOptions,
+        BytesReceivedChangedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
+        ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
         CreateCoreWebView2ControllerCompletedHandler,
-        CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
-        HistoryChangedEventHandler, NavigationCompletedEventHandler,
-        NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
-        WebMessageReceivedEventHandler, take_pwstr,
+        CreateCoreWebView2EnvironmentCompletedHandler, CustomItemSelectedEventHandler,
+        DocumentTitleChangedEventHandler, DownloadStartingEventHandler,
+        ExecuteScriptCompletedHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
+        HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+        NavigationCompletedEventHandler, NavigationStartingEventHandler,
+        NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
+        WebMessageReceivedEventHandler, ZoomFactorChangedEventHandler, take_pwstr,
     };
+    use windows::Win32::System::Com::IStream;
     use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -120,19 +178,21 @@ mod win {
         VK_TAB,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SendMessageW,
-        WM_SETICON,
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SW_RESTORE,
+        SendMessageW, SetForegroundWindow, ShowWindow, WM_SETICON,
     };
     use windows_core::{HSTRING, Interface, PCWSTR, PWSTR};
 
     struct PendingTab {
         tab_id: TabId,
         initial_url: String,
+        in_private: bool,
     }
 
     struct LiveTab {
         controller: ICoreWebView2Controller,
         webview: ICoreWebView2,
+        in_private: bool,
     }
 
     struct HostInner {
@@ -143,6 +203,7 @@ mod win {
         environment: Option<ICoreWebView2Environment>,
         tabs: HashMap<TabId, LiveTab>,
         pending_tabs: Vec<PendingTab>,
+        pending_cookies: Vec<CookieSpec>,
         active_tab: Option<TabId>,
         last_bounds: PhysicalRect,
         viewport_visible: bool,
@@ -174,6 +235,7 @@ mod win {
                 environment: None,
                 tabs: HashMap::new(),
                 pending_tabs: Vec::new(),
+                pending_cookies: Vec::new(),
                 active_tab: None,
                 last_bounds: PhysicalRect::default(),
                 viewport_visible: true,
@@ -184,8 +246,10 @@ mod win {
             let user_data_hstring = HSTRING::from(user_data_dir.to_string_lossy().as_ref());
 
             let options = CoreWebView2EnvironmentOptions::default();
-            if config.enable_native_webmcp_flag {
-                unsafe {
+            unsafe {
+                // Enable seamless Windows OS Primary Account SSO (Entra ID / Microsoft 365 / enterprise portals)
+                options.set_allow_single_sign_on_using_os_primary_account(true);
+                if config.enable_native_webmcp_flag {
                     options.set_additional_browser_arguments(
                         "--enable-features=WebMCPTesting".to_string(),
                     );
@@ -221,7 +285,13 @@ mod win {
                     };
 
                     for req in pending {
-                        spawn_tab_controller(inner_for_env.clone(), &env, req.tab_id, req.initial_url);
+                        spawn_tab_controller(
+                            inner_for_env.clone(),
+                            &env,
+                            req.tab_id,
+                            req.initial_url,
+                            req.in_private,
+                        );
                     }
 
                     Ok(())
@@ -243,6 +313,11 @@ mod win {
 
         /// Create a new WebView2 controller for `tab_id` and navigate to `initial_url`.
         pub fn create_tab(&self, tab_id: TabId, initial_url: String) {
+            self.create_tab_with_options(tab_id, initial_url, false);
+        }
+
+        /// Create a new WebView2 controller (optionally in ephemeral InPrivate mode).
+        pub fn create_tab_with_options(&self, tab_id: TabId, initial_url: String, in_private: bool) {
             let env_opt = {
                 let mut guard = self.inner.borrow_mut();
                 if guard.active_tab.is_none() {
@@ -254,13 +329,14 @@ mod win {
                     guard.pending_tabs.push(PendingTab {
                         tab_id,
                         initial_url: initial_url.clone(),
+                        in_private,
                     });
                     None
                 }
             };
 
             if let Some(env) = env_opt {
-                spawn_tab_controller(self.inner.clone(), &env, tab_id, initial_url);
+                spawn_tab_controller(self.inner.clone(), &env, tab_id, initial_url, in_private);
             }
         }
 
@@ -379,6 +455,38 @@ mod win {
             }
         }
 
+        pub fn set_tab_muted(&self, tab_id: TabId, muted: bool) {
+            let guard = self.inner.borrow();
+            if let Some(tab) = guard.tabs.get(&tab_id) {
+                if let Ok(wv8) = tab.webview.cast::<ICoreWebView2_8>() {
+                    unsafe {
+                        let _ = wv8.SetIsMuted(muted);
+                    }
+                }
+            }
+        }
+
+        pub fn set_zoom_factor(&self, tab_id: TabId, zoom_factor: f64) {
+            let clamped = zoom_factor.clamp(0.25, 4.0);
+            let guard = self.inner.borrow();
+            if let Some(tab) = guard.tabs.get(&tab_id) {
+                unsafe {
+                    let _ = tab.controller.SetZoomFactor(clamped);
+                }
+            }
+        }
+
+        pub fn execute_script(&self, tab_id: TabId, script: &str) {
+            let guard = self.inner.borrow();
+            if let Some(tab) = guard.tabs.get(&tab_id) {
+                let h = HSTRING::from(script);
+                let handler = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                unsafe {
+                    let _ = tab.webview.ExecuteScript(PCWSTR(h.as_ptr()), &handler);
+                }
+            }
+        }
+
         /// Returns whether the active WebView2 environment was created with
         /// `--enable-features=WebMCPTesting`.
         pub fn native_webmcp_flag_active(&self) -> bool {
@@ -468,6 +576,44 @@ mod win {
             }
         }
 
+        /// Restore and focus the main `mcpbrowser` window (e.g., on Edge Companion Extension handoff).
+        pub fn bring_to_front(&self) {
+            let parent_hwnd = self.inner.borrow().parent_hwnd;
+            unsafe {
+                let _ = ShowWindow(parent_hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(parent_hwnd);
+            }
+        }
+
+        /// Inject cookies into the active regular WebView2 profile via `ICoreWebView2CookieManager`.
+        /// Explicitly avoids InPrivate controllers; if no regular WebView2 tab has initialized yet,
+        /// queues the cookies to be injected immediately before the first regular tab navigates.
+        pub fn inject_cookies(&self, cookies: Vec<CookieSpec>) -> usize {
+            if cookies.is_empty() {
+                return 0;
+            }
+            let webview_opt = {
+                let mut guard = self.inner.borrow_mut();
+                if let Some(wv) = guard
+                    .tabs
+                    .values()
+                    .find(|t| !t.in_private)
+                    .map(|t| t.webview.clone())
+                {
+                    Some(wv)
+                } else {
+                    let count = cookies.len();
+                    guard.pending_cookies.extend(cookies);
+                    return count;
+                }
+            };
+            if let Some(wv) = webview_opt {
+                apply_cookies_to_webview(&wv, &cookies)
+            } else {
+                0
+            }
+        }
+
         /// Synchronize Windows DWM dark border and WebView2 `prefers-color-scheme` across all tabs.
         pub fn set_color_scheme(&self, dark: bool) {
             let (parent_hwnd, webviews): (HWND, Vec<ICoreWebView2>) = {
@@ -515,9 +661,11 @@ mod win {
         env: &ICoreWebView2Environment,
         tab_id: TabId,
         initial_url: String,
+        in_private: bool,
     ) {
         let parent_hwnd = inner.borrow().parent_hwnd;
         let inner_cb = inner.clone();
+        let env_for_menu = env.clone();
 
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
             move |result, controller| {
@@ -551,24 +699,34 @@ mod win {
                 configure_webview(&webview);
                 let dark_mode = inner_cb.borrow().dark_mode;
                 apply_webview_color_scheme(&webview, dark_mode);
-                attach_controller_events(inner_cb.clone(), &controller);
-                attach_webview_events(inner_cb.clone(), tab_id, &webview);
+                attach_controller_events(inner_cb.clone(), tab_id, &controller);
+                attach_webview_events(inner_cb.clone(), tab_id, &webview, &env_for_menu);
 
-                let (is_active, bounds, config, event_tx) = {
+                let (is_active, bounds, config, event_tx, pending_cookies) = {
                     let mut guard = inner_cb.borrow_mut();
                     let is_active = guard.viewport_visible && guard.active_tab == Some(tab_id);
                     let bounds = guard.last_bounds;
                     let config = guard.config.clone();
                     let tx = guard.event_tx.clone();
+                    let pending_cookies = if in_private {
+                        Vec::new()
+                    } else {
+                        std::mem::take(&mut guard.pending_cookies)
+                    };
                     guard.tabs.insert(
                         tab_id,
                         LiveTab {
                             controller: controller.clone(),
                             webview: webview.clone(),
+                            in_private,
                         },
                     );
-                    (is_active, bounds, config, tx)
+                    (is_active, bounds, config, tx, pending_cookies)
                 };
+
+                if !pending_cookies.is_empty() {
+                    let _ = apply_cookies_to_webview(&webview, &pending_cookies);
+                }
 
                 unsafe {
                     if bounds.width > 0 && bounds.height > 0 {
@@ -618,7 +776,43 @@ mod win {
         ));
 
         unsafe {
-            if let Err(err) = env.CreateCoreWebView2Controller(parent_hwnd, &handler) {
+            let create_res = if in_private {
+                let env10 = match env.cast::<ICoreWebView2Environment10>() {
+                    Ok(e) => e,
+                    Err(err) => {
+                        let _ = inner.borrow().event_tx.send(HostEvent::TabError {
+                            tab_id,
+                            message: format!(
+                                "InPrivate mode unavailable on this WebView2 Runtime (Environment10 unsupported): {err}"
+                            ),
+                        });
+                        return;
+                    }
+                };
+                let opts = match env10.CreateCoreWebView2ControllerOptions() {
+                    Ok(o) => o,
+                    Err(err) => {
+                        let _ = inner.borrow().event_tx.send(HostEvent::TabError {
+                            tab_id,
+                            message: format!(
+                                "Failed to create InPrivate controller options: {err}"
+                            ),
+                        });
+                        return;
+                    }
+                };
+                if let Err(err) = opts.SetIsInPrivateModeEnabled(true) {
+                    let _ = inner.borrow().event_tx.send(HostEvent::TabError {
+                        tab_id,
+                        message: format!("Failed to enable InPrivate mode: {err}"),
+                    });
+                    return;
+                }
+                env10.CreateCoreWebView2ControllerWithOptions(parent_hwnd, &opts, &handler)
+            } else {
+                env.CreateCoreWebView2Controller(parent_hwnd, &handler)
+            };
+            if let Err(err) = create_res {
                 let _ = inner.borrow().event_tx.send(HostEvent::TabError {
                     tab_id,
                     message: format!("CreateCoreWebView2Controller call failed: {err}"),
@@ -671,6 +865,66 @@ mod win {
         }
     }
 
+    fn apply_cookies_to_webview(webview: &ICoreWebView2, cookies: &[CookieSpec]) -> usize {
+        let Ok(wv2) = webview.cast::<ICoreWebView2_2>() else {
+            return 0;
+        };
+        let Ok(manager) = (unsafe { wv2.CookieManager() }) else {
+            return 0;
+        };
+        let mut applied = 0usize;
+        for spec in cookies {
+            if spec.name.is_empty() || spec.domain.is_empty() {
+                continue;
+            }
+            let is_host_cookie = spec.name.starts_with("__Host-");
+            let is_secure_cookie = is_host_cookie || spec.name.starts_with("__Secure-");
+            let effective_domain = if is_host_cookie {
+                spec.domain.trim_start_matches('.')
+            } else {
+                spec.domain.as_str()
+            };
+            let effective_path = if is_host_cookie || spec.path.is_empty() {
+                "/"
+            } else {
+                spec.path.as_str()
+            };
+            let effective_secure = spec.is_secure || is_secure_cookie;
+            let same_site = match spec.same_site {
+                CookieSameSite::None if effective_secure => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
+                CookieSameSite::None => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+                CookieSameSite::Lax => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+                CookieSameSite::Strict => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+            };
+
+            let name_h = HSTRING::from(spec.name.as_str());
+            let val_h = HSTRING::from(spec.value.as_str());
+            let domain_h = HSTRING::from(effective_domain);
+            let path_h = HSTRING::from(effective_path);
+            unsafe {
+                if let Ok(cookie) = manager.CreateCookie(
+                    PCWSTR(name_h.as_ptr()),
+                    PCWSTR(val_h.as_ptr()),
+                    PCWSTR(domain_h.as_ptr()),
+                    PCWSTR(path_h.as_ptr()),
+                ) {
+                    if let Some(exp) = spec.expires_unix {
+                        if exp.is_finite() && exp > 0.0 {
+                            let _ = cookie.SetExpires(exp);
+                        }
+                    }
+                    let _ = cookie.SetIsHttpOnly(spec.is_http_only);
+                    let _ = cookie.SetIsSecure(effective_secure);
+                    let _ = cookie.SetSameSite(same_site);
+                    if manager.AddOrUpdateCookie(&cookie).is_ok() {
+                        applied += 1;
+                    }
+                }
+            }
+        }
+        applied
+    }
+
     fn apply_dwm_dark_mode(hwnd: HWND, dark: bool) {
         let value = windows_core::BOOL::from(dark);
         unsafe {
@@ -698,6 +952,7 @@ mod win {
 
     fn attach_controller_events(
         inner: Rc<RefCell<HostInner>>,
+        tab_id: TabId,
         controller: &ICoreWebView2Controller,
     ) {
         let tx = inner.borrow().event_tx.clone();
@@ -730,6 +985,8 @@ mod win {
                     sc,
                     BrowserShortcut::CommandPalette
                         | BrowserShortcut::FocusUrlBar
+                        | BrowserShortcut::FindInPage
+                        | BrowserShortcut::Downloads
                         | BrowserShortcut::FocusAgent
                         | BrowserShortcut::OpenTools
                         | BrowserShortcut::ToggleDock
@@ -746,6 +1003,27 @@ mod win {
         let mut token = 0i64;
         unsafe {
             let _ = controller.add_AcceleratorKeyPressed(&handler, &mut token);
+        }
+
+        // ZoomFactorChanged
+        {
+            let tx_zoom = inner.borrow().event_tx.clone();
+            let zoom_handler = ZoomFactorChangedEventHandler::create(Box::new(move |ctrl, _| {
+                if let Some(ctrl) = ctrl {
+                    let mut factor = 1.0f64;
+                    if unsafe { ctrl.ZoomFactor(&mut factor) }.is_ok() {
+                        let _ = tx_zoom.send(HostEvent::ZoomFactorChanged {
+                            tab_id,
+                            zoom_factor: factor,
+                        });
+                    }
+                }
+                Ok(())
+            }));
+            let mut ztoken = 0i64;
+            unsafe {
+                let _ = controller.add_ZoomFactorChanged(&zoom_handler, &mut ztoken);
+            }
         }
     }
 
@@ -794,9 +1072,19 @@ mod win {
                 (k, false) if k == b'K' as u32 => return Some(BrowserShortcut::CommandPalette),
                 (k, false) if k == b'L' as u32 => return Some(BrowserShortcut::FocusUrlBar),
                 (k, false) if k == b'T' as u32 => return Some(BrowserShortcut::NewTab),
+                (k, true) if k == b'N' as u32 => return Some(BrowserShortcut::NewInPrivateTab),
+                (k, true) if k == b'T' as u32 => return Some(BrowserShortcut::ReopenClosedTab),
                 (k, false) if k == b'W' as u32 => return Some(BrowserShortcut::CloseTab),
                 (k, false) if k == b'R' as u32 => return Some(BrowserShortcut::Reload),
+                (k, false) if k == b'F' as u32 => return Some(BrowserShortcut::FindInPage),
+                (k, false) if k == b'J' as u32 => return Some(BrowserShortcut::Downloads),
+                (k, false) if k == 0xBB || k == 0x6B => return Some(BrowserShortcut::ZoomIn),
+                (k, false) if k == 0xBD || k == 0x6D => return Some(BrowserShortcut::ZoomOut),
+                (k, false) if k == b'0' as u32 || k == 0x60 => {
+                    return Some(BrowserShortcut::ZoomReset);
+                }
                 (k, false) if k == b'B' as u32 => return Some(BrowserShortcut::ToggleDock),
+                (k, true) if k == b'B' as u32 => return Some(BrowserShortcut::ToggleBookmarksBar),
                 (k, false) if k == b'I' as u32 => return Some(BrowserShortcut::FocusAgent),
                 (k, true) if k == b'I' as u32 => return Some(BrowserShortcut::OpenTools),
                 _ => {}
@@ -822,6 +1110,7 @@ mod win {
         inner: Rc<RefCell<HostInner>>,
         tab_id: TabId,
         webview: &ICoreWebView2,
+        env: &ICoreWebView2Environment,
     ) {
         let tx = inner.borrow().event_tx.clone();
 
@@ -976,6 +1265,317 @@ mod win {
                 let _ = webview.add_NewWindowRequested(&handler, &mut token);
             }
         }
+
+        // 8. FaviconChanged + PNG stream fetch
+        if let Ok(wv15) = webview.cast::<ICoreWebView2_15>() {
+            let tx = tx.clone();
+            let handler = FaviconChangedEventHandler::create(Box::new(move |wv, _args| {
+                if let Some(wv) = wv {
+                    if let Ok(wv15_inner) = wv.cast::<ICoreWebView2_15>() {
+                        let tx_get = tx.clone();
+                        let get_handler =
+                            GetFaviconCompletedHandler::create(Box::new(move |hr, stream| {
+                                if hr.is_ok() {
+                                    if let Some(stream) = stream {
+                                        let bytes = read_istream_bytes(&stream);
+                                        if !bytes.is_empty() {
+                                            let _ = tx_get.send(HostEvent::FaviconChanged {
+                                                tab_id,
+                                                png_bytes: bytes,
+                                            });
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            }));
+                        unsafe {
+                            let _ = wv15_inner
+                                .GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &get_handler);
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            let mut token = 0i64;
+            unsafe {
+                let _ = wv15.add_FaviconChanged(&handler, &mut token);
+            }
+        }
+
+        // 9. IsDocumentPlayingAudioChanged
+        if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
+            let tx = tx.clone();
+            let handler =
+                IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |wv, _args| {
+                    if let Some(wv) = wv {
+                        if let Ok(wv8_inner) = wv.cast::<ICoreWebView2_8>() {
+                            let mut playing = windows_core::BOOL::from(false);
+                            if unsafe { wv8_inner.IsDocumentPlayingAudio(&mut playing) }.is_ok() {
+                                let _ = tx.send(HostEvent::AudioStateChanged {
+                                    tab_id,
+                                    playing: playing.as_bool(),
+                                });
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+            let mut token = 0i64;
+            unsafe {
+                let _ = wv8.add_IsDocumentPlayingAudioChanged(&handler, &mut token);
+            }
+        }
+
+        // 10. DownloadStarting -> native GPUI Download Manager
+        if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
+            static DOWNLOAD_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let tx = tx.clone();
+            let handler = DownloadStartingEventHandler::create(Box::new(move |_wv, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let _ = unsafe { args.SetHandled(true) };
+                let mut raw_path = PWSTR::null();
+                let path = if unsafe { args.ResultFilePath(&mut raw_path) }.is_ok() {
+                    take_pwstr(raw_path)
+                } else {
+                    String::new()
+                };
+                let filename = std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("download")
+                    .to_string();
+                let dl_id = format!(
+                    "dl-{}",
+                    DOWNLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                );
+
+                if let Ok(op) = unsafe { args.DownloadOperation() } {
+                    let mut total = 0i64;
+                    let _ = unsafe { op.TotalBytesToReceive(&mut total) };
+                    let _ = tx.send(HostEvent::DownloadUpdated {
+                        id: dl_id.clone(),
+                        filename: filename.clone(),
+                        path: path.clone(),
+                        received_bytes: 0,
+                        total_bytes: total,
+                        state: DownloadState::InProgress,
+                    });
+
+                    // BytesReceivedChanged
+                    {
+                        let tx_b = tx.clone();
+                        let id_b = dl_id.clone();
+                        let name_b = filename.clone();
+                        let path_b = path.clone();
+                        let bytes_handler =
+                            BytesReceivedChangedEventHandler::create(Box::new(move |op, _| {
+                                if let Some(op) = op {
+                                    let mut rec = 0i64;
+                                    let mut tot = 0i64;
+                                    let _ = unsafe { op.BytesReceived(&mut rec) };
+                                    let _ = unsafe { op.TotalBytesToReceive(&mut tot) };
+                                    let _ = tx_b.send(HostEvent::DownloadUpdated {
+                                        id: id_b.clone(),
+                                        filename: name_b.clone(),
+                                        path: path_b.clone(),
+                                        received_bytes: rec,
+                                        total_bytes: tot,
+                                        state: DownloadState::InProgress,
+                                    });
+                                }
+                                Ok(())
+                            }));
+                        let mut btok = 0i64;
+                        unsafe {
+                            let _ = op.add_BytesReceivedChanged(&bytes_handler, &mut btok);
+                        }
+                    }
+
+                    // StateChanged
+                    {
+                        let tx_s = tx.clone();
+                        let id_s = dl_id.clone();
+                        let name_s = filename.clone();
+                        let path_s = path.clone();
+                        let state_handler =
+                            StateChangedEventHandler::create(Box::new(move |op, _| {
+                                if let Some(op) = op {
+                                    let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                                    let mut rec = 0i64;
+                                    let mut tot = 0i64;
+                                    let _ = unsafe { op.State(&mut st) };
+                                    let _ = unsafe { op.BytesReceived(&mut rec) };
+                                    let _ = unsafe { op.TotalBytesToReceive(&mut tot) };
+                                    let mapped = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                                        DownloadState::Completed
+                                    } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                                        DownloadState::Interrupted
+                                    } else {
+                                        DownloadState::InProgress
+                                    };
+                                    let _ = tx_s.send(HostEvent::DownloadUpdated {
+                                        id: id_s.clone(),
+                                        filename: name_s.clone(),
+                                        path: path_s.clone(),
+                                        received_bytes: rec,
+                                        total_bytes: tot,
+                                        state: mapped,
+                                    });
+                                }
+                                Ok(())
+                            }));
+                        let mut stok = 0i64;
+                        unsafe {
+                            let _ = op.add_StateChanged(&state_handler, &mut stok);
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            let mut token = 0i64;
+            unsafe {
+                let _ = wv4.add_DownloadStarting(&handler, &mut token);
+            }
+        }
+
+        // 11. ContextMenuRequested -> inject "Ask AI Agent about selection" & "Summarize page"
+        if let (Ok(wv11), Ok(env9)) = (
+            webview.cast::<ICoreWebView2_11>(),
+            env.cast::<ICoreWebView2Environment9>(),
+        ) {
+            let tx = tx.clone();
+            let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_wv, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let Ok(items) = (unsafe { args.MenuItems() }) else {
+                    return Ok(());
+                };
+                let selection_text = if let Ok(target) = unsafe { args.ContextMenuTarget() } {
+                    let mut has_sel = windows_core::BOOL::from(false);
+                    if unsafe { target.HasSelection(&mut has_sel) }.is_ok() && has_sel.as_bool() {
+                        let mut raw = PWSTR::null();
+                        if unsafe { target.SelectionText(&mut raw) }.is_ok() {
+                            let text = take_pwstr(raw);
+                            let trimmed = text.trim().to_string();
+                            if !trimmed.is_empty() {
+                                Some(trimmed)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let mut insert_idx = 0u32;
+
+                if let Some(sel) = selection_text {
+                    let label = HSTRING::from("Ask AI Agent about selection");
+                    if let Ok(item) = unsafe {
+                        env9.CreateContextMenuItem(
+                            PCWSTR(label.as_ptr()),
+                            None,
+                            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                        )
+                    } {
+                        let tx_click = tx.clone();
+                        let sel_clone = sel.clone();
+                        let click_handler = CustomItemSelectedEventHandler::create(Box::new(
+                            move |_sender, _args| {
+                                let _ = tx_click.send(HostEvent::ContextMenuAction {
+                                    tab_id,
+                                    action: PageContextAction::AskAgentSelection(sel_clone.clone()),
+                                });
+                                Ok(())
+                            },
+                        ));
+                        let mut tok = 0i64;
+                        unsafe {
+                            let _ = item.add_CustomItemSelected(&click_handler, &mut tok);
+                            let _ = items.InsertValueAtIndex(insert_idx, &item);
+                        }
+                        insert_idx += 1;
+                    }
+                }
+
+                // Always offer "Summarize page with AI Agent"
+                {
+                    let label = HSTRING::from("Summarize page with AI Agent");
+                    if let Ok(item) = unsafe {
+                        env9.CreateContextMenuItem(
+                            PCWSTR(label.as_ptr()),
+                            None,
+                            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                        )
+                    } {
+                        let tx_click = tx.clone();
+                        let click_handler = CustomItemSelectedEventHandler::create(Box::new(
+                            move |_sender, _args| {
+                                let _ = tx_click.send(HostEvent::ContextMenuAction {
+                                    tab_id,
+                                    action: PageContextAction::SummarizePage,
+                                });
+                                Ok(())
+                            },
+                        ));
+                        let mut tok = 0i64;
+                        unsafe {
+                            let _ = item.add_CustomItemSelected(&click_handler, &mut tok);
+                            let _ = items.InsertValueAtIndex(insert_idx, &item);
+                        }
+                        insert_idx += 1;
+                    }
+                }
+
+                // Separator below AI entries
+                if insert_idx > 0 {
+                    let empty = HSTRING::from("");
+                    if let Ok(sep) = unsafe {
+                        env9.CreateContextMenuItem(
+                            PCWSTR(empty.as_ptr()),
+                            None,
+                            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
+                        )
+                    } {
+                        unsafe {
+                            let _ = items.InsertValueAtIndex(insert_idx, &sep);
+                        }
+                    }
+                }
+
+                Ok(())
+            }));
+            let mut token = 0i64;
+            unsafe {
+                let _ = wv11.add_ContextMenuRequested(&handler, &mut token);
+            }
+        }
+    }
+
+    fn read_istream_bytes(stream: &IStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut read = 0u32;
+            let hr = unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read)) };
+            if hr.is_err() || read == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..read as usize]);
+            if out.len() > 256 * 1024 {
+                break;
+            }
+        }
+        out
     }
 }
 

@@ -1,9 +1,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod browser;
+mod omnibox;
 mod playground_server;
 mod report;
 mod settings;
+mod storage;
 mod webview_element;
 
 use std::sync::Arc;
@@ -40,6 +42,7 @@ fn main() {
         )
         .init();
 
+    storage::migrate_legacy_settings_if_needed();
     let initial_settings = AppSettings::load_from(&AppSettings::default_path());
 
     let runtime = Arc::new(
