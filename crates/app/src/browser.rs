@@ -1288,16 +1288,15 @@ impl BrowserApp {
     }
 
     fn save_session(&self) {
-        let active_index = self
-            .tabs
+        let regular_tabs: Vec<&TabState> =
+            self.tabs.iter().filter(|t| !t.is_inprivate).collect();
+        let active_index = regular_tabs
             .iter()
             .position(|t| t.id == self.active_tab_id)
             .unwrap_or(0);
         let session = SavedSession {
-            tabs: self
-                .tabs
-                .iter()
-                .filter(|t| !t.is_inprivate)
+            tabs: regular_tabs
+                .into_iter()
                 .map(|t| SavedTab {
                     url: t.url.clone(),
                     title: t.title.clone(),
@@ -1815,6 +1814,10 @@ impl BrowserApp {
     fn navigate_active_to(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let url = self.resolve_url(raw_url);
         let tab_id = self.active_tab_id;
+        self.cancel_pending_approvals_for_tab(
+            tab_id,
+            "Cancelled because the tab navigated before approval completed",
+        );
         let is_nt = url == NEW_TAB_URL;
         let mut needs_create = false;
         let mut needs_dispose = false;
@@ -1961,6 +1964,10 @@ impl BrowserApp {
     }
 
     fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_approvals_for_tab(
+            tab_id,
+            "Cancelled because the tab was closed before approval completed",
+        );
         if self.tabs.len() <= 1 {
             // Closing the last tab disposes its live WebView2 controller (stopping scripts/audio)
             // and resets the slot to a clean regular New Tab page.
@@ -2726,6 +2733,36 @@ impl BrowserApp {
         }
     }
 
+    fn current_tab_origin(&self, tab_id: TabId) -> Option<String> {
+        self.tabs.iter().find(|t| t.id == tab_id).map(|t| {
+            if !t.origin.is_empty() {
+                t.origin.clone()
+            } else {
+                origin_from_url(&t.url)
+            }
+        })
+    }
+
+    fn cancel_pending_approvals_for_tab(&mut self, tab_id: TabId, reason: &str) {
+        let mut remaining = Vec::with_capacity(self.pending_approvals.len());
+        for req in self.pending_approvals.drain(..) {
+            if req.tab_id == tab_id {
+                let err_msg = format!("{} ('{}')", reason, req.tool_name);
+                match req.action {
+                    PendingApprovalAction::WebMcp { response_tx } => {
+                        let _ = response_tx.send(Err(err_msg));
+                    }
+                    PendingApprovalAction::Cdp { response_tx, .. } => {
+                        let _ = response_tx.send(Err(err_msg));
+                    }
+                }
+            } else {
+                remaining.push(req);
+            }
+        }
+        self.pending_approvals = remaining;
+    }
+
     fn resolve_approval(
         &mut self,
         call_id: &str,
@@ -2743,6 +2780,39 @@ impl BrowserApp {
         let req = self.pending_approvals.remove(pos);
 
         if approve {
+            // Revalidate that the target tab still exists, has not navigated to another origin,
+            // and is not now on a denied origin before executing the approved call.
+            let current_origin = self.current_tab_origin(req.tab_id);
+            let origin_valid = match &current_origin {
+                Some(cur) => {
+                    cur == &req.origin
+                        && (cur.is_empty() || !self.settings.denied_origins.contains(cur))
+                }
+                None => false,
+            };
+            if !origin_valid {
+                let err_msg = format!(
+                    "Cancelled '{}': tab closed or navigated away from {} before approval completed.",
+                    req.tool_name, req.origin
+                );
+                self.push_trace(
+                    req.tab_id,
+                    TraceKind::UserInteraction,
+                    err_msg.clone(),
+                    None,
+                );
+                match req.action {
+                    PendingApprovalAction::WebMcp { response_tx } => {
+                        let _ = response_tx.send(Err(err_msg));
+                    }
+                    PendingApprovalAction::Cdp { response_tx, .. } => {
+                        let _ = response_tx.send(Err(err_msg));
+                    }
+                }
+                cx.notify();
+                return;
+            }
+
             if remember_origin && !req.origin.is_empty() {
                 self.settings.denied_origins.remove(&req.origin);
                 self.settings.approved_origins.insert(req.origin.clone());
@@ -3150,6 +3220,10 @@ impl BrowserApp {
                 }
             }
             HostEvent::NavigationStarting { tab_id, url } => {
+                self.cancel_pending_approvals_for_tab(
+                    tab_id,
+                    "Cancelled because the tab navigated before approval completed",
+                );
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = true;
                     tab.url = url.clone();
