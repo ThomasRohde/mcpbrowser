@@ -6,6 +6,7 @@ mod playground_server;
 mod report;
 mod settings;
 mod storage;
+mod updater;
 mod webview_element;
 
 use std::sync::Arc;

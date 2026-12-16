@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use agent_host::{AgentKind, CustomAgentProfile, DirectApiConfig};
+use chrono::{DateTime, Utc};
 use mcp_hub::TabExposurePolicy;
 use serde::{Deserialize, Serialize};
 use webmcp_protocol::BridgeConfig;
@@ -21,6 +22,47 @@ pub struct Bookmark {
     /// Defaults to `true` when absent so bookmarks migrated from v0.1.0 stay visible on the bar.
     #[serde(default = "default_true")]
     pub on_bar: bool,
+}
+
+/// Persistent auto-update preferences for checking GitHub Releases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoUpdateConfig {
+    /// Automatically check GitHub Releases on startup and periodically in the background.
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    /// Interval between automatic background checks in hours (1, 6, 24, or 168).
+    #[serde(default = "default_update_interval_hours")]
+    pub check_interval_hours: u64,
+    /// When true, automatically download & SHA-256 verify the installer before prompting to install.
+    #[serde(default)]
+    pub auto_download: bool,
+    /// Include GitHub pre-releases (e.g. `v1.3.0-rc.1`).
+    #[serde(default)]
+    pub include_prereleases: bool,
+    /// Tag name the user chose to skip (e.g. `"v1.3.0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_version: Option<String>,
+    /// Last successful check timestamp (used to avoid redundant startup checks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_utc: Option<DateTime<Utc>>,
+}
+
+fn default_update_interval_hours() -> u64 {
+    6
+}
+
+impl Default for AutoUpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            check_interval_hours: default_update_interval_hours(),
+            auto_download: false,
+            include_prereleases: false,
+            skipped_version: None,
+            last_checked_utc: None,
+        }
+    }
 }
 
 /// Persistent user settings & origin-scoped permission memory stored in `%LOCALAPPDATA%\mcpbrowser\Profiles\<profile>\settings.json`.
@@ -55,6 +97,8 @@ pub struct AppSettings {
     pub custom_agent: CustomAgentProfile,
     #[serde(default)]
     pub direct_api: DirectApiConfig,
+    #[serde(default)]
+    pub auto_update: AutoUpdateConfig,
     #[serde(default)]
     pub bookmarks: Vec<Bookmark>,
 }
@@ -98,6 +142,7 @@ impl Default for AppSettings {
             selected_agent: default_agent_kind(),
             custom_agent: CustomAgentProfile::default(),
             direct_api: DirectApiConfig::default(),
+            auto_update: AutoUpdateConfig::default(),
             bookmarks: Vec::new(),
         }
     }
@@ -140,6 +185,9 @@ mod tests {
         s.custom_agent.command = "my-acp".into();
         s.direct_api.base_url = "http://localhost:11434/v1".into();
         s.direct_api.model = "qwen3:8b".into();
+        s.auto_update.check_interval_hours = 24;
+        s.auto_update.auto_download = true;
+        s.auto_update.skipped_version = Some("v1.3.0".into());
         s.bookmarks.push(Bookmark {
             title: "WebMCP Demo".into(),
             url: "https://demo.webmcp.dev".into(),
@@ -155,6 +203,9 @@ mod tests {
         assert!(loaded.denied_origins.contains("https://untrusted.test"));
         assert_eq!(loaded.selected_agent, AgentKind::DirectApi);
         assert_eq!(loaded.direct_api.model, "qwen3:8b");
+        assert_eq!(loaded.auto_update.check_interval_hours, 24);
+        assert!(loaded.auto_update.auto_download);
+        assert_eq!(loaded.auto_update.skipped_version.as_deref(), Some("v1.3.0"));
         assert_eq!(loaded.bookmarks.len(), 1);
         assert_eq!(loaded.bookmarks[0].title, "WebMCP Demo");
     }

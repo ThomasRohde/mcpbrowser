@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use chrono::Timelike as _;
 
@@ -52,6 +53,7 @@ use crate::storage::{
     self, CustomToolSkillStore, CustomToolStore, HistoryEntry, HistoryStore, NEW_TAB_URL,
     SavedSession, SavedTab, SiteSkillStore, SiteToolMode,
 };
+use crate::updater::{self, ReleaseInfo, UpdateEvent};
 use crate::webview_element::WebViewViewport;
 
 gpui_kit::actions!(
@@ -385,6 +387,7 @@ enum PaletteAction {
     NewChat,
     RestoreChat(usize),
     OpenSettings,
+    CheckForUpdates,
     RescanTools,
     RunCdpProbe,
     OpenDevTools,
@@ -555,6 +558,16 @@ pub struct BrowserApp {
     form_text_inputs: HashMap<String, Entity<InputState>>,
     form_bool_values: HashMap<String, bool>,
     form_enum_values: HashMap<String, String>,
+
+    // GitHub Releases Auto-Updater state
+    update_tx: mpsc::UnboundedSender<UpdateEvent>,
+    update_timer_gen: Arc<AtomicU64>,
+    update_checking: bool,
+    update_downloading: bool,
+    update_status_text: Option<String>,
+    available_update: Option<ReleaseInfo>,
+    downloaded_update: Option<(ReleaseInfo, PathBuf, bool)>,
+    update_banner_dismissed: bool,
 }
 
 impl BrowserApp {
@@ -834,6 +847,21 @@ impl BrowserApp {
             .detach();
         }
 
+        let (update_tx, mut update_rx) = mpsc::unbounded_channel::<UpdateEvent>();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(ev) = update_rx.recv().await {
+                let keep_going = this
+                    .update_in(cx, |app, _window, cx| {
+                        app.handle_update_event(ev, cx);
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let mut app = Self {
             playground_url,
             runtime,
@@ -918,9 +946,18 @@ impl BrowserApp {
             form_text_inputs: HashMap::new(),
             form_bool_values: HashMap::new(),
             form_enum_values: HashMap::new(),
+            update_tx,
+            update_timer_gen: Arc::new(AtomicU64::new(0)),
+            update_checking: false,
+            update_downloading: false,
+            update_status_text: None,
+            available_update: None,
+            downloaded_update: None,
+            update_banner_dismissed: false,
         };
 
         app.sync_mcp_hub();
+        app.schedule_auto_update_loop();
         app.push_trace(
             active_tab_id,
             TraceKind::BridgeInit,
@@ -937,6 +974,260 @@ impl BrowserApp {
 
     fn save_settings(&self) {
         self.settings.save_to(&self.settings_path);
+    }
+
+    // --- GitHub Releases Auto-Updater ---
+
+    fn schedule_auto_update_loop(&self) {
+        let timer_gen = self.update_timer_gen.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        let cfg = self.settings.auto_update.clone();
+        if !cfg.auto_check {
+            return;
+        }
+        let interval_hours = cfg.check_interval_hours.max(1);
+        let interval = std::time::Duration::from_secs(interval_hours * 3600);
+        let initial_delay = match cfg.last_checked_utc {
+            Some(last) => {
+                let elapsed = chrono::Utc::now()
+                    .signed_duration_since(last)
+                    .to_std()
+                    .unwrap_or_default();
+                if elapsed >= interval {
+                    std::time::Duration::from_secs(5)
+                } else {
+                    (interval - elapsed).max(std::time::Duration::from_secs(30))
+                }
+            }
+            None => std::time::Duration::from_secs(5),
+        };
+        let include_pre = cfg.include_prereleases;
+        let tx = self.update_tx.clone();
+        let gen_flag = self.update_timer_gen.clone();
+
+        self.runtime.spawn(async move {
+            tokio::time::sleep(initial_delay).await;
+            loop {
+                if gen_flag.load(AtomicOrdering::SeqCst) != timer_gen {
+                    break;
+                }
+                let _ = tx.send(UpdateEvent::CheckStarted);
+                let checked_at = chrono::Utc::now();
+                match updater::check_for_update(include_pre).await {
+                    Ok(Some(release)) => {
+                        let _ = tx.send(UpdateEvent::UpdateAvailable {
+                            release,
+                            checked_at,
+                            manual: false,
+                        });
+                    }
+                    Ok(None) => {
+                        let _ = tx.send(UpdateEvent::UpToDate {
+                            checked_at,
+                            manual: false,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(UpdateEvent::CheckFailed {
+                            error: err.to_string(),
+                            manual: false,
+                        });
+                    }
+                }
+                tokio::time::sleep(interval).await;
+            }
+        });
+    }
+
+    fn trigger_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_status_text = Some("Checking GitHub Releases...".to_string());
+        let include_pre = self.settings.auto_update.include_prereleases;
+        let tx = self.update_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(UpdateEvent::CheckStarted);
+            let checked_at = chrono::Utc::now();
+            match updater::check_for_update(include_pre).await {
+                Ok(Some(release)) => {
+                    let _ = tx.send(UpdateEvent::UpdateAvailable {
+                        release,
+                        checked_at,
+                        manual,
+                    });
+                }
+                Ok(None) => {
+                    let _ = tx.send(UpdateEvent::UpToDate { checked_at, manual });
+                }
+                Err(err) => {
+                    let _ = tx.send(UpdateEvent::CheckFailed {
+                        error: err.to_string(),
+                        manual,
+                    });
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn start_update_download(&mut self, release: ReleaseInfo, cx: &mut Context<Self>) {
+        if self.update_downloading {
+            return;
+        }
+        self.update_downloading = true;
+        self.update_status_text = Some(format!(
+            "Downloading & verifying {}...",
+            release.tag_name
+        ));
+        let tx = self.update_tx.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(UpdateEvent::DownloadStarted {
+                tag_name: release.tag_name.clone(),
+            });
+            match updater::download_and_verify_installer(&release).await {
+                Ok((path, verified)) => {
+                    let _ = tx.send(UpdateEvent::DownloadReady {
+                        release,
+                        installer_path: path,
+                        sha256_verified: verified,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(UpdateEvent::DownloadFailed {
+                        error: err.to_string(),
+                    });
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn install_downloaded_update(&mut self, cx: &mut Context<Self>) {
+        let Some((rel, path, _)) = self.downloaded_update.clone() else {
+            return;
+        };
+        match updater::launch_installer(&path) {
+            Ok(()) => {
+                self.save_session();
+                self.save_settings();
+                self.set_status_toast(
+                    format!("Launching mcpbrowser {} installer...", rel.tag_name),
+                    false,
+                    cx,
+                );
+                cx.quit();
+            }
+            Err(err) => {
+                self.update_status_text = Some(format!("Install failed: {err}"));
+                self.set_status_toast(format!("Failed to launch installer: {err}"), true, cx);
+            }
+        }
+    }
+
+    fn handle_update_event(&mut self, ev: UpdateEvent, cx: &mut Context<Self>) {
+        match ev {
+            UpdateEvent::CheckStarted => {
+                self.update_checking = true;
+                self.update_status_text = Some("Checking GitHub Releases...".to_string());
+            }
+            UpdateEvent::UpToDate { checked_at, manual } => {
+                self.update_checking = false;
+                self.settings.auto_update.last_checked_utc = Some(checked_at);
+                self.save_settings();
+                self.available_update = None;
+                self.update_status_text = Some(format!(
+                    "Up to date (v{})",
+                    updater::current_version()
+                ));
+                if manual {
+                    self.set_status_toast(
+                        format!("mcpbrowser v{} is up to date", updater::current_version()),
+                        false,
+                        cx,
+                    );
+                }
+            }
+            UpdateEvent::UpdateAvailable {
+                release,
+                checked_at,
+                manual,
+            } => {
+                self.update_checking = false;
+                self.settings.auto_update.last_checked_utc = Some(checked_at);
+                self.save_settings();
+                let is_skipped = !manual
+                    && self.settings.auto_update.skipped_version.as_deref()
+                        == Some(release.tag_name.as_str());
+                self.available_update = Some(release.clone());
+                self.update_status_text = Some(format!(
+                    "Update available: {} (current: v{})",
+                    release.tag_name,
+                    updater::current_version()
+                ));
+                if !is_skipped {
+                    self.update_banner_dismissed = false;
+                    self.set_status_toast(
+                        format!("mcpbrowser {} is available on GitHub Releases", release.tag_name),
+                        false,
+                        cx,
+                    );
+                    let already_downloaded = self
+                        .downloaded_update
+                        .as_ref()
+                        .is_some_and(|(r, p, _)| r.tag_name == release.tag_name && p.exists());
+                    if self.settings.auto_update.auto_download
+                        && release.installer_url.is_some()
+                        && !already_downloaded
+                    {
+                        self.start_update_download(release, cx);
+                    }
+                }
+            }
+            UpdateEvent::CheckFailed { error, manual } => {
+                self.update_checking = false;
+                self.update_status_text = Some(format!("Update check failed: {error}"));
+                if manual {
+                    self.set_status_toast(format!("Update check failed: {error}"), true, cx);
+                }
+            }
+            UpdateEvent::DownloadStarted { tag_name } => {
+                self.update_downloading = true;
+                self.update_status_text = Some(format!("Downloading {tag_name} installer..."));
+            }
+            UpdateEvent::DownloadReady {
+                release,
+                installer_path,
+                sha256_verified,
+            } => {
+                self.update_downloading = false;
+                self.update_banner_dismissed = false;
+                let badge = if sha256_verified {
+                    "SHA-256 verified"
+                } else {
+                    "ready"
+                };
+                self.update_status_text = Some(format!(
+                    "{} downloaded ({badge}) — ready to install",
+                    release.tag_name
+                ));
+                self.set_status_toast(
+                    format!(
+                        "mcpbrowser {} downloaded ({badge}) — click Install & Restart",
+                        release.tag_name
+                    ),
+                    false,
+                    cx,
+                );
+                self.downloaded_update = Some((release, installer_path, sha256_verified));
+            }
+            UpdateEvent::DownloadFailed { error } => {
+                self.update_downloading = false;
+                self.update_status_text = Some(format!("Download failed: {error}"));
+                self.set_status_toast(format!("Update download failed: {error}"), true, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1512,6 +1803,11 @@ impl BrowserApp {
                 self.inspector_open = true;
                 self.inspector_tab = InspectorTab::Settings;
                 cx.notify();
+            }
+            PaletteAction::CheckForUpdates => {
+                self.inspector_open = true;
+                self.inspector_tab = InspectorTab::Settings;
+                self.trigger_update_check(true, cx);
             }
             PaletteAction::RescanTools => {
                 self.refresh_active_tools(cx);
@@ -4763,6 +5059,14 @@ impl BrowserApp {
         let is_dark = self.settings.dark_mode;
         let app_logo = self.app_logo.clone();
         let profile_name = self.profile_name.clone();
+        let update_badge_tag = self
+            .available_update
+            .as_ref()
+            .filter(|r| {
+                self.settings.auto_update.skipped_version.as_deref() != Some(r.tag_name.as_str())
+            })
+            .map(|r| r.tag_name.clone());
+        let update_ready_to_install = self.downloaded_update.is_some();
 
         TitleBar::new().child(
             div()
@@ -4960,6 +5264,26 @@ impl BrowserApp {
                         .flex()
                         .items_center()
                         .gap_1()
+                        .when_some(update_badge_tag, |row, tag| {
+                            row.child(
+                                Button::new("titlebar-update-pill")
+                                    .xsmall()
+                                    .primary()
+                                    .icon(IconName::Download)
+                                    .label(if update_ready_to_install {
+                                        format!("Install {tag}")
+                                    } else {
+                                        format!("Update {tag}")
+                                    })
+                                    .tooltip("New mcpbrowser release available on GitHub")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_banner_dismissed = false;
+                                        this.inspector_open = true;
+                                        this.inspector_tab = InspectorTab::Settings;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("tab-actions-menu")
                                 .xsmall()
@@ -5720,6 +6044,143 @@ impl BrowserApp {
                             })),
                     ),
             )
+    }
+
+    fn render_update_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let Some(release) = self.available_update.clone() else {
+            return div().into_any_element();
+        };
+        let downloaded = self
+            .downloaded_update
+            .as_ref()
+            .filter(|(r, p, _)| r.tag_name == release.tag_name && p.exists())
+            .cloned();
+        let downloading = self.update_downloading;
+        let rel_for_dl = release.clone();
+        let rel_notes_url = release.html_url.clone();
+        let skip_tag = release.tag_name.clone();
+        let has_installer = release.installer_url.is_some();
+
+        let headline = if let Some((_, _, verified)) = &downloaded {
+            if *verified {
+                format!(
+                    "mcpbrowser {} downloaded & SHA-256 verified — ready to install",
+                    release.tag_name
+                )
+            } else {
+                format!("mcpbrowser {} downloaded — ready to install", release.tag_name)
+            }
+        } else if downloading {
+            format!("Downloading & verifying mcpbrowser {}...", release.tag_name)
+        } else {
+            format!(
+                "mcpbrowser {} is available on GitHub Releases (current: v{})",
+                release.tag_name,
+                updater::current_version()
+            )
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .bg(theme.primary.opacity(0.12))
+            .border_b_1()
+            .border_color(theme.primary.opacity(0.4))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        Icon::new(IconName::Download)
+                            .size(px(13.0))
+                            .text_color(theme.primary),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(headline),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(if downloaded.is_some() {
+                        Button::new("update-bar-install")
+                            .xsmall()
+                            .primary()
+                            .label("Install & Restart")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.install_downloaded_update(cx);
+                            }))
+                            .into_any_element()
+                    } else if has_installer {
+                        Button::new("update-bar-download")
+                            .xsmall()
+                            .primary()
+                            .disabled(downloading)
+                            .label(if downloading {
+                                "Downloading..."
+                            } else {
+                                "Download Update"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_update_download(rel_for_dl.clone(), cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
+                    .child(
+                        Button::new("update-bar-notes")
+                            .xsmall()
+                            .outline()
+                            .label("Release Notes")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_new_tab(rel_notes_url.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("update-bar-skip")
+                            .xsmall()
+                            .ghost()
+                            .label("Skip Version")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings.auto_update.skipped_version = Some(skip_tag.clone());
+                                this.save_settings();
+                                this.update_banner_dismissed = true;
+                                this.set_status_toast(
+                                    format!("Skipped update notification for {skip_tag}"),
+                                    false,
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("update-bar-dismiss")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::X)
+                            .tooltip("Dismiss for now")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_banner_dismissed = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_downloads_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -9970,6 +10431,258 @@ impl BrowserApp {
                         )
                     })
             })
+            // Software Updates (GitHub Releases)
+            .child({
+                let upd = self.settings.auto_update.clone();
+                let checking = self.update_checking;
+                let downloading = self.update_downloading;
+                let status_line = self.update_status_text.clone().unwrap_or_else(|| {
+                    format!("Running v{} · GitHub Releases", updater::current_version())
+                });
+                let last_checked_str = upd
+                    .last_checked_utc
+                    .map(|ts| ts.format("%Y-%m-%d %H:%M UTC").to_string())
+                    .unwrap_or_else(|| "Never".to_string());
+                let avail_rel = self.available_update.clone();
+                let ready_dl = self.downloaded_update.clone();
+                let skipped = upd.skipped_version.clone();
+
+                div()
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child("SOFTWARE UPDATES (GITHUB RELEASES)"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("v{}", updater::current_version())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{status_line} · Last checked: {last_checked_str}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child("Check GitHub Releases automatically"),
+                            )
+                            .child(
+                                Switch::new("sw-auto-update-check")
+                                    .small()
+                                    .checked(upd.auto_check)
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.settings.auto_update.auto_check = *checked;
+                                        this.save_settings();
+                                        this.schedule_auto_update_loop();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(upd.auto_check, |col| {
+                        let cur_hours = upd.check_interval_hours;
+                        col.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Check interval"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .children([(1u64, "1h"), (6, "6h"), (24, "24h"), (168, "7d")].into_iter().map(
+                                            |(hrs, lbl)| {
+                                                let active = cur_hours == hrs;
+                                                Button::new(SharedString::from(format!(
+                                                    "upd-interval-{hrs}"
+                                                )))
+                                                .xsmall()
+                                                .when(active, |b| b.primary())
+                                                .when(!active, |b| b.outline())
+                                                .label(lbl)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.settings.auto_update.check_interval_hours =
+                                                        hrs;
+                                                    this.save_settings();
+                                                    this.schedule_auto_update_loop();
+                                                    this.set_status_toast(
+                                                        format!(
+                                                            "Update check interval set to {lbl}"
+                                                        ),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                            },
+                                        )),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child("Auto-download & SHA-256 verify installer"),
+                            )
+                            .child(
+                                Switch::new("sw-auto-update-download")
+                                    .small()
+                                    .checked(upd.auto_download)
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.settings.auto_update.auto_download = *checked;
+                                        this.save_settings();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child("Include pre-releases"),
+                            )
+                            .child(
+                                Switch::new("sw-auto-update-prerelease")
+                                    .small()
+                                    .checked(upd.include_prereleases)
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.settings.auto_update.include_prereleases = *checked;
+                                        this.save_settings();
+                                        this.schedule_auto_update_loop();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("btn-check-updates-now")
+                                    .xsmall()
+                                    .primary()
+                                    .icon(IconName::RefreshCw)
+                                    .disabled(checking)
+                                    .label(if checking {
+                                        "Checking..."
+                                    } else {
+                                        "Check Now"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_update_check(true, cx);
+                                    })),
+                            )
+                            .when_some(ready_dl, |row, (rel, _, _)| {
+                                row.child(
+                                    Button::new("btn-settings-install-update")
+                                        .xsmall()
+                                        .primary()
+                                        .icon(IconName::Download)
+                                        .label(format!("Install {} & Restart", rel.tag_name))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.install_downloaded_update(cx);
+                                        })),
+                                )
+                            })
+                            .when(
+                                self.downloaded_update.is_none()
+                                    && avail_rel
+                                        .as_ref()
+                                        .is_some_and(|r| r.installer_url.is_some()),
+                                |row| {
+                                    let rel = avail_rel.clone().unwrap();
+                                    row.child(
+                                        Button::new("btn-settings-download-update")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::Download)
+                                            .disabled(downloading)
+                                            .label(if downloading {
+                                                "Downloading..."
+                                            } else {
+                                                "Download Update"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.start_update_download(rel.clone(), cx);
+                                            })),
+                                    )
+                                },
+                            )
+                            .child(
+                                Button::new("btn-open-github-releases")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("GitHub Releases")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_tab(
+                                            updater::GITHUB_RELEASES_PAGE.to_string(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when_some(skipped, |row, tag| {
+                                row.child(
+                                    Button::new("btn-clear-skipped-update")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(format!("Unskip {tag}"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.auto_update.skipped_version = None;
+                                            this.save_settings();
+                                            this.update_banner_dismissed = false;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+            })
     }
 
     fn render_bookmarks_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -10452,6 +11165,12 @@ impl BrowserApp {
                     PaletteAction::OpenSettings,
                 ),
                 (
+                    "Check for Updates (GitHub Releases)".to_string(),
+                    IconName::Download,
+                    vec!["update", "upgrade", "release", "version", "github"],
+                    PaletteAction::CheckForUpdates,
+                ),
+                (
                     "Open Built-in WebMCP Test Fixture".to_string(),
                     IconName::Compass,
                     vec!["fixture", "playground", "webmcp", "test", "demo"],
@@ -10759,6 +11478,10 @@ impl Render for BrowserApp {
                 self.settings.show_bookmarks_bar
                     && self.settings.bookmarks.iter().any(|b| b.on_bar),
                 |d| d.child(self.render_bookmarks_bar(cx)),
+            )
+            .when(
+                self.available_update.is_some() && !self.update_banner_dismissed,
+                |d| d.child(self.render_update_bar(cx)),
             )
             .when(self.find_bar_open, |d| {
                 d.child(self.render_find_bar(cx))
