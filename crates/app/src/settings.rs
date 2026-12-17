@@ -143,6 +143,9 @@ pub struct AppSettings {
     pub tab_exposure_policy: TabExposurePolicy,
     #[serde(default = "default_true")]
     pub auto_approve_readonly: bool,
+    /// How long an agent tool call waits for you to approve it, in seconds. `0` = wait forever.
+    #[serde(default = "default_approval_timeout_secs")]
+    pub approval_timeout_secs: u64,
     #[serde(default = "default_true")]
     pub agent_attention_sound: bool,
     #[serde(default = "default_true")]
@@ -165,6 +168,36 @@ pub struct AppSettings {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_approval_timeout_secs() -> u64 {
+    mcp_hub::DEFAULT_APPROVAL_TIMEOUT_SECS
+}
+
+/// Approval wait choices shown in Settings: `(seconds, label)`. `0` means no timeout.
+pub const APPROVAL_TIMEOUT_CHOICES: [(u64, &str); 5] = [
+    (120, "2 min"),
+    (300, "5 min"),
+    (900, "15 min"),
+    (3600, "1 hour"),
+    (0, "Never"),
+];
+
+impl AppSettings {
+    /// Approval timeout as a `Duration`, or `None` when approvals never time out.
+    pub fn approval_timeout(&self) -> Option<std::time::Duration> {
+        (self.approval_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.approval_timeout_secs))
+    }
+
+    /// Short label for the current approval timeout (e.g. `"5 min"`, `"Never"`).
+    pub fn approval_timeout_label(&self) -> String {
+        APPROVAL_TIMEOUT_CHOICES
+            .iter()
+            .find(|(secs, _)| *secs == self.approval_timeout_secs)
+            .map(|(_, label)| label.to_string())
+            .unwrap_or_else(|| format!("{}s", self.approval_timeout_secs))
+    }
 }
 
 fn default_profile_name() -> String {
@@ -198,6 +231,7 @@ impl Default for AppSettings {
             bridge_config: BridgeConfig::default(),
             tab_exposure_policy: TabExposurePolicy::ActiveTabOnly,
             auto_approve_readonly: true,
+            approval_timeout_secs: default_approval_timeout_secs(),
             agent_attention_sound: true,
             agent_attention_taskbar: true,
             approved_origins: BTreeSet::new(),
@@ -286,5 +320,27 @@ mod tests {
         assert!(legacy.agent_attention_sound);
         assert!(legacy.agent_attention_taskbar);
         assert_eq!(legacy.theme_preset, ThemePreset::Nordic);
+        assert_eq!(legacy.approval_timeout_secs, 300);
+        assert_eq!(legacy.approval_timeout_label(), "5 min");
+    }
+
+    #[test]
+    fn approval_timeout_roundtrips_and_can_be_disabled() {
+        let mut s = AppSettings::default();
+        assert_eq!(
+            s.approval_timeout(),
+            Some(std::time::Duration::from_secs(300))
+        );
+        s.approval_timeout_secs = 0;
+        assert_eq!(s.approval_timeout(), None);
+        assert_eq!(s.approval_timeout_label(), "Never");
+
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"approvalTimeoutSecs\":0"));
+        let loaded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.approval_timeout(), None);
+
+        s.approval_timeout_secs = 45;
+        assert_eq!(s.approval_timeout_label(), "45s");
     }
 }

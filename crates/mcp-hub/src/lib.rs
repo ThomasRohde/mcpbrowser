@@ -2,6 +2,7 @@
 //! to both embedded agents and external MCP clients (e.g., Antigravity, Claude Desktop).
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -185,6 +186,34 @@ struct SharedHubState {
     cmd_tx: mpsc::UnboundedSender<McpCommand>,
     tools_changed_tx: broadcast::Sender<()>,
     handoff_token: String,
+    /// How long tool calls wait for a user approval, in seconds. `0` means wait forever.
+    approval_timeout_secs: AtomicU64,
+}
+
+/// Default time a tool call waits for the user to approve it (5 minutes).
+pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 300;
+
+/// Human-readable label for an approval wait, e.g. `"5 min"` or `"90s"`.
+fn approval_wait_label(secs: u64) -> String {
+    if secs >= 60 && secs % 60 == 0 {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Wait on a UI response that may need a user approval, honouring the configured
+/// approval timeout. Returns `Err(timeout_label)` when the wait timed out.
+async fn await_with_approval_timeout<T>(
+    shared: &SharedHubState,
+    rx: oneshot::Receiver<T>,
+) -> Result<Result<T, oneshot::error::RecvError>, String> {
+    match shared.approval_timeout_secs.load(Ordering::Relaxed) {
+        0 => Ok(rx.await),
+        secs => tokio::time::timeout(Duration::from_secs(secs), rx)
+            .await
+            .map_err(|_| approval_wait_label(secs)),
+    }
 }
 
 /// Lightweight OpenAI-compatible tool spec for Direct LLM API callers.
@@ -223,6 +252,14 @@ impl McpHubHandle {
 
     pub fn handoff_token(&self) -> &str {
         &self.handoff_token
+    }
+
+    /// Set how long tool calls wait for a user approval. `None` waits forever.
+    pub fn set_approval_timeout(&self, timeout: Option<Duration>) {
+        let secs = timeout.map(|d| d.as_secs().max(1)).unwrap_or(0);
+        self.shared
+            .approval_timeout_secs
+            .store(secs, Ordering::Relaxed);
     }
 
     /// Loopback TCP address for `mcpbrowser --mcp-stdio-bridge <addr>` (used by ACP agents
@@ -322,6 +359,7 @@ pub async fn start_mcp_hub() -> Result<(McpHubHandle, mpsc::UnboundedReceiver<Mc
         cmd_tx,
         tools_changed_tx,
         handoff_token: handoff_token.clone(),
+        approval_timeout_secs: AtomicU64::new(DEFAULT_APPROVAL_TIMEOUT_SECS),
     });
 
     // 1. Dedicated ephemeral HTTP server for `/mcp` (never shared with the well-known handoff port).
@@ -1250,11 +1288,13 @@ async fn execute_tool_shared(
                     response_tx,
                 })
                 .map_err(|_| "Browser UI is no longer running".to_string())?;
-            return match tokio::time::timeout(Duration::from_secs(180), response_rx).await {
+            return match await_with_approval_timeout(shared, response_rx).await {
                 Ok(Ok(Ok(msg))) => Ok(msg),
                 Ok(Ok(Err(err))) => Err(err),
                 Ok(Err(_)) => Err("Custom tool save request was cancelled".to_string()),
-                Err(_) => Err("Timed out waiting for user approval of custom tools (180s)".to_string()),
+                Err(wait) => Err(format!(
+                    "Timed out waiting for user approval of custom tools ({wait})"
+                )),
             };
         }
         "browser_delete_custom_tools" => {
@@ -1278,11 +1318,13 @@ async fn execute_tool_shared(
                     response_tx,
                 })
                 .map_err(|_| "Browser UI is no longer running".to_string())?;
-            return match tokio::time::timeout(Duration::from_secs(120), response_rx).await {
+            return match await_with_approval_timeout(shared, response_rx).await {
                 Ok(Ok(Ok(msg))) => Ok(msg),
                 Ok(Ok(Err(err))) => Err(err),
                 Ok(Err(_)) => Err("Custom tool delete request was cancelled".to_string()),
-                Err(_) => Err("Timed out waiting for custom tool deletion approval".to_string()),
+                Err(wait) => Err(format!(
+                    "Timed out waiting for custom tool deletion approval ({wait})"
+                )),
             };
         }
         "browser_get_authoring_skill" => {
@@ -1380,11 +1422,13 @@ async fn execute_tool_shared(
                     response_tx,
                 })
                 .map_err(|_| "Browser UI is no longer running".to_string())?;
-            return match tokio::time::timeout(Duration::from_secs(180), response_rx).await {
+            return match await_with_approval_timeout(shared, response_rx).await {
                 Ok(Ok(Ok(msg))) => Ok(msg),
                 Ok(Ok(Err(err))) => Err(err),
                 Ok(Err(_)) => Err("Skill update proposal was cancelled".to_string()),
-                Err(_) => Err("Timed out waiting for user approval of skill update (180s)".to_string()),
+                Err(wait) => Err(format!(
+                    "Timed out waiting for user approval of skill update ({wait})"
+                )),
             };
         }
         _ => {}
@@ -1446,7 +1490,7 @@ async fn execute_tool_shared(
         })
         .map_err(|_| "Browser UI is no longer running".to_string())?;
 
-    match tokio::time::timeout(Duration::from_secs(120), response_rx).await {
+    match await_with_approval_timeout(shared, response_rx).await {
         Ok(Ok(Ok(res))) => {
             let mut parts = Vec::new();
             for block in &res.content {
@@ -1479,7 +1523,9 @@ async fn execute_tool_shared(
         }
         Ok(Ok(Err(err))) => Err(err),
         Ok(Err(_)) => Err("Tool call was cancelled before completing".to_string()),
-        Err(_) => Err("Timed out waiting for browser tool execution (120s)".to_string()),
+        Err(wait) => Err(format!(
+            "Timed out waiting for browser tool approval or execution ({wait})"
+        )),
     }
 }
 
@@ -1878,10 +1924,11 @@ async fn run_cdp_method(
             response_tx,
         })
         .map_err(|_| "Browser UI is no longer running".to_string())?;
-    match tokio::time::timeout(Duration::from_secs(120), response_rx).await {
+    match await_with_approval_timeout(shared, response_rx).await {
         Ok(Ok(Ok(raw))) => Ok(raw),
         Ok(Ok(Err(err))) => Err(err),
-        _ => Err(format!("CDP {method} timed out")),
+        Ok(Err(_)) => Err(format!("CDP {method} was cancelled")),
+        Err(wait) => Err(format!("CDP {method} timed out ({wait})")),
     }
 }
 
@@ -1988,6 +2035,39 @@ fn value_to_json_object(value: Value) -> JsonObject {
 mod tests {
     use super::*;
     use webmcp_protocol::{ToolAnnotations as WebAnn, ToolSource};
+
+    #[test]
+    fn approval_wait_label_formats_minutes_and_seconds() {
+        assert_eq!(approval_wait_label(300), "5 min");
+        assert_eq!(approval_wait_label(3600), "60 min");
+        assert_eq!(approval_wait_label(90), "90s");
+    }
+
+    #[tokio::test]
+    async fn approval_timeout_is_configurable_and_can_be_disabled() {
+        let (handle, _rx) = start_mcp_hub().await.expect("start hub");
+        assert_eq!(
+            handle.shared.approval_timeout_secs.load(Ordering::Relaxed),
+            DEFAULT_APPROVAL_TIMEOUT_SECS
+        );
+
+        // A short timeout gives up and reports the configured wait.
+        handle.set_approval_timeout(Some(Duration::from_secs(1)));
+        let (_tx, rx) = oneshot::channel::<u32>();
+        let res = await_with_approval_timeout(&handle.shared, rx).await;
+        assert_eq!(res.unwrap_err(), "1s");
+
+        // No timeout waits until the user answers.
+        handle.set_approval_timeout(None);
+        assert_eq!(handle.shared.approval_timeout_secs.load(Ordering::Relaxed), 0);
+        let (tx, rx) = oneshot::channel::<u32>();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx.send(7);
+        });
+        let res = await_with_approval_timeout(&handle.shared, rx).await;
+        assert_eq!(res.unwrap().unwrap(), 7);
+    }
 
     #[tokio::test]
     async fn hub_starts_and_exposes_namespaced_multi_tab_tools() {
