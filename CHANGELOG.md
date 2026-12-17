@@ -4,6 +4,16 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Native Claude API Agent:** The **Direct LLM API** agent now talks to the Claude Messages API directly when the base URL is `https://api.anthropic.com/v1`. Click **Use Claude** under **Settings → Agent Profiles** to fill in the URL and the default model `claude-opus-5-5`. The API key comes from Settings or `ANTHROPIC_API_KEY`. Answers and thinking summaries stream into the chat as they arrive. The agent uses adaptive thinking, automatic prompt caching (each tool step reads the earlier conversation from cache), server-side fallbacks when a safety classifier declines a request, and retries on rate limits and overloads. One prompt can run up to 50 tool steps, and **Stop** cancels a stream at once.
+
+### Changed
+- **Direct LLM API Default:** New profiles start with the Claude API preset. Saved Direct API settings do not change.
+- **Embedded Claude Code Uses Browser Tools Only:** Claude Code in the Agent panel can no longer run shell commands, edit or read files, or use MCP servers from your own Claude config. It gets only the mcpbrowser tools. The CLI fallback no longer runs with `bypassPermissions`, and the ACP session starts with no built-in tools.
+- **Claude Code CLI Streaming:** The `claude -p` fallback now streams text and thinking token by token (`--include-partial-messages`) instead of one block at a time.
+
 ## [1.5.1] - 2026-12-17
 
 ### Added

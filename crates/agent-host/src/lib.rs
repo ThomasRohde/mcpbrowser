@@ -3,6 +3,7 @@
 //! - Claude Code: auto-detects `claude-agent-acp` (ACP), falls back to direct `claude -p --output-format stream-json --mcp-config`
 //! - OpenAI Codex: auto-detects `codex-acp` (ACP), falls back to direct `codex exec --json -c mcp_servers...`
 //! - Custom ACP agent profiles (user-configured command, args, env)
+//! - Direct API: native Claude Messages API (`api.anthropic.com`), or any OpenAI-compatible endpoint
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -26,6 +27,8 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
+
+pub mod anthropic;
 
 /// Built-in & custom agent backends supported in the embedded Agent Chat panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -85,8 +88,10 @@ impl AgentKind {
     }
 }
 
-/// Configuration for the lightweight built-in OpenAI-compatible tool-calling loop.
-/// Works with Gemini OpenAI-compat, OpenAI, OpenRouter, Ollama (`http://localhost:11434/v1`), etc.
+/// Configuration for the built-in Direct API tool-calling loop.
+/// A base URL on `api.anthropic.com` uses the native Claude Messages API (streaming, adaptive
+/// thinking, prompt caching). Any other URL uses the OpenAI-compatible Chat Completions loop:
+/// Gemini OpenAI-compat, OpenAI, OpenRouter, Ollama (`http://localhost:11434/v1`), etc.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectApiConfig {
@@ -97,22 +102,35 @@ pub struct DirectApiConfig {
 
 impl Default for DirectApiConfig {
     fn default() -> Self {
-        Self {
-            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
-            model: "gemini-2.5-flash".to_string(),
-            api_key: String::new(),
-        }
+        Self::claude()
     }
 }
 
 impl DirectApiConfig {
-    /// Resolve API key from config, falling back to `GEMINI_API_KEY` or `OPENAI_API_KEY`.
+    /// Preset for the native Claude Messages API with the current default model.
+    pub fn claude() -> Self {
+        Self {
+            base_url: anthropic::DEFAULT_CLAUDE_BASE_URL.to_string(),
+            model: anthropic::DEFAULT_CLAUDE_MODEL.to_string(),
+            api_key: String::new(),
+        }
+    }
+
+    /// True when this config talks to the native Claude Messages API.
+    pub fn is_claude(&self) -> bool {
+        anthropic::is_anthropic_base_url(&self.base_url)
+    }
+
+    /// Resolve API key from config, falling back to `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`
+    /// or `OPENAI_API_KEY` depending on the base URL.
     pub fn effective_api_key(&self) -> Option<String> {
         let trimmed = self.api_key.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
-        if self.base_url.contains("generativelanguage.googleapis.com") {
+        if self.is_claude() {
+            std::env::var("ANTHROPIC_API_KEY").ok().filter(|s| !s.trim().is_empty())
+        } else if self.base_url.contains("generativelanguage.googleapis.com") {
             std::env::var("GEMINI_API_KEY").ok().filter(|s| !s.trim().is_empty())
         } else {
             std::env::var("OPENAI_API_KEY").ok().filter(|s| !s.trim().is_empty())
@@ -291,7 +309,11 @@ pub fn spawn_agent_session(
     auto_approve_agent_permissions: bool,
 ) -> Result<(AgentSessionHandle, mpsc::UnboundedReceiver<AgentEvent>)> {
     if kind == AgentKind::DirectApi {
-        return spawn_direct_api_session(direct_api.unwrap_or_default(), mcp_hub);
+        let config = direct_api.unwrap_or_default();
+        if config.is_claude() {
+            return anthropic::spawn_claude_api_session(config, mcp_hub);
+        }
+        return spawn_direct_api_session(config, mcp_hub);
     }
 
     let mcp_endpoint_url = mcp_hub.endpoint_url().to_string();
@@ -426,6 +448,9 @@ pub fn spawn_agent_session(
                     } else {
                         "ACP".to_string()
                     };
+                    if kind == AgentKind::ClaudeCode {
+                        new_session = new_session.meta(claude_acp_browser_only_meta());
+                    }
 
                     let session_resp = connection
                         .send_request(new_session)
@@ -616,11 +641,11 @@ fn spawn_claude_cli_session(
                         "--output-format".to_string(),
                         "stream-json".to_string(),
                         "--verbose".to_string(),
+                        "--include-partial-messages".to_string(),
                         "--mcp-config".to_string(),
                         mcp_json.clone(),
-                        "--permission-mode".to_string(),
-                        "bypassPermissions".to_string(),
                     ];
+                    args.extend(claude_cli_browser_only_args());
                     if let Some(sid) = &claude_session_id {
                         args.push("--resume".to_string());
                         args.push(sid.clone());
@@ -661,6 +686,7 @@ fn spawn_claude_cli_session(
                     });
 
                     let mut got_text = false;
+                    let mut streamed_partials = false;
                     let mut cancelled = false;
 
                     if let Some(so) = stdout {
@@ -676,6 +702,7 @@ fn spawn_claude_cli_session(
                                                     &ev_tx,
                                                     &mut claude_session_id,
                                                     &mut got_text,
+                                                    &mut streamed_partials,
                                                 );
                                             }
                                         }
@@ -746,11 +773,42 @@ fn spawn_claude_cli_session(
     Ok((handle, ev_rx))
 }
 
+/// Claude Code CLI flags that keep the embedded agent on the mcpbrowser tools only:
+/// no built-in tools (shell, file edits, file reads), no MCP servers from the user's own
+/// config, and the mcpbrowser tools pre-approved so print mode does not deny them.
+/// Mutating page tools still go through the browser's own approval cards.
+fn claude_cli_browser_only_args() -> Vec<String> {
+    vec![
+        "--tools".to_string(),
+        String::new(),
+        "--strict-mcp-config".to_string(),
+        "--allowedTools".to_string(),
+        "mcp__mcpbrowser".to_string(),
+    ]
+}
+
+/// `_meta` for `session/new` on `claude-agent-acp`: no built-in tools, so the ACP session
+/// can only use the mcpbrowser MCP server, and no bypass-permissions mode.
+fn claude_acp_browser_only_meta() -> serde_json::Map<String, Value> {
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        "claudeCode".to_string(),
+        serde_json::json!({
+            "options": {
+                "tools": [],
+                "allowDangerouslySkipPermissions": false
+            }
+        }),
+    );
+    meta
+}
+
 fn parse_claude_stream_event(
     val: &Value,
     ev_tx: &mpsc::UnboundedSender<AgentEvent>,
     session_id: &mut Option<String>,
     got_text: &mut bool,
+    streamed_partials: &mut bool,
 ) {
     if let Some(sid) = val.get("session_id").and_then(|v| v.as_str()) {
         if !sid.is_empty() {
@@ -759,6 +817,37 @@ fn parse_claude_stream_event(
     }
 
     match val.get("type").and_then(|v| v.as_str()) {
+        // Token-level deltas (`--include-partial-messages`): stream text and thinking live.
+        Some("stream_event") => {
+            let Some(event) = val.get("event") else {
+                return;
+            };
+            if event.get("type").and_then(|v| v.as_str()) != Some("content_block_delta") {
+                return;
+            }
+            let Some(delta) = event.get("delta") else {
+                return;
+            };
+            match delta.get("type").and_then(|v| v.as_str()) {
+                Some("text_delta") => {
+                    if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {
+                        if !t.is_empty() {
+                            *got_text = true;
+                            *streamed_partials = true;
+                            let _ = ev_tx.send(AgentEvent::TextDelta(t.to_string()));
+                        }
+                    }
+                }
+                Some("thinking_delta") => {
+                    if let Some(t) = delta.get("thinking").and_then(|v| v.as_str()) {
+                        if !t.is_empty() {
+                            let _ = ev_tx.send(AgentEvent::ThoughtDelta(t.to_string()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         Some("assistant") => {
             if let Some(blocks) = val
                 .get("message")
@@ -767,6 +856,8 @@ fn parse_claude_stream_event(
             {
                 for block in blocks {
                     match block.get("type").and_then(|t| t.as_str()) {
+                        // Text already arrived as partial deltas; do not repeat it.
+                        Some("text") if *streamed_partials => {}
                         Some("text") => {
                             if let Some(txt) = block.get("text").and_then(|t| t.as_str()) {
                                 if !txt.is_empty() {
@@ -1667,10 +1758,29 @@ mod tests {
             "session_id": "sess-42",
             "message": { "content": [{ "type": "text", "text": "Hello from Claude" }] }
         });
-        parse_claude_stream_event(&claude_ev, &tx, &mut sid, &mut got_text);
+        let mut streamed = false;
+        parse_claude_stream_event(&claude_ev, &tx, &mut sid, &mut got_text, &mut streamed);
         assert_eq!(sid.as_deref(), Some("sess-42"));
         assert!(got_text);
         assert!(matches!(rx.try_recv(), Ok(AgentEvent::TextDelta(t)) if t == "Hello from Claude"));
+
+        // With partial messages, text streams as deltas and the full message is not repeated.
+        let partial = serde_json::json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_delta", "index": 0,
+                       "delta": { "type": "text_delta", "text": "Hel" } }
+        });
+        parse_claude_stream_event(&partial, &tx, &mut sid, &mut got_text, &mut streamed);
+        assert!(streamed);
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::TextDelta(t)) if t == "Hel"));
+        parse_claude_stream_event(&claude_ev, &tx, &mut sid, &mut got_text, &mut streamed);
+        assert!(rx.try_recv().is_err());
+
+        let meta = claude_acp_browser_only_meta();
+        assert_eq!(meta["claudeCode"]["options"]["tools"], serde_json::json!([]));
+        let cli = claude_cli_browser_only_args();
+        assert!(!cli.iter().any(|a| a == "bypassPermissions"));
+        assert!(cli.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()));
 
         let mut tid = None;
         let mut got_codex = false;

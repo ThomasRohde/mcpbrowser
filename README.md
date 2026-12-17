@@ -29,7 +29,7 @@ Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** 
 
 - **Continue seamlessly from Microsoft Edge:** Built-in Windows Primary Account SSO, 1-click Edge Bookmarks / History / DPAPI Cookie migration, JSON & Netscape `cookies.txt` import, plus a bundled Manifest V3 **Edge Companion Extension** (`extensions/edge-handoff/`) that transfers any live Edge tab — including `HttpOnly` and Edge 127+ App-Bound Encrypted (`v20`) sessions — into `mcpbrowser` in one click.
 - **Universal AI browsing & AI-Synthesized Custom WebMCP Tools:** Built-in `browser_read_page`, `browser_inspect_dom`, `browser_get_selection`, `browser_extract_links`, and `browser_capture_screenshot` tools, native right-click **"Ask AI Agent about selection"** / **"Summarize page with AI Agent"**, `@tab` multi-tab context chips, and **on-demand Custom WebMCP Tools** — ask any embedded agent to analyze a non-WebMCP site (like `play2048.co`), build & cache CSP-proof custom (including **batch**) tools per origin with mandatory code review, evolve **two-layer Global + Per-Site Skills**, and revert in 1 click whenever the site adds native WebMCP tools.
-- **First-class WebMCP support:** Native `document.modelContext.registerTool(...)`, declarative `<form toolname="...">`, schema-generated Form Runner, Conformance Scorecards, and multi-tab MCP exposure for **Antigravity, GitHub Copilot, Claude Code, OpenAI Codex, Direct OpenAI-compatible APIs (Gemini / OpenAI / Ollama), and Custom ACP agents**.
+- **First-class WebMCP support:** Native `document.modelContext.registerTool(...)`, declarative `<form toolname="...">`, schema-generated Form Runner, Conformance Scorecards, and multi-tab MCP exposure for **Antigravity, GitHub Copilot, Claude Code, OpenAI Codex, the native Claude API, Direct OpenAI-compatible APIs (Gemini / OpenAI / Ollama), and Custom ACP agents**.
 - **Real daily-driver ergonomics:** Native GPUI New Tab / Start Page, Smart Omnibox (URL vs. Google / DuckDuckGo / Bing / Perplexity / Kagi), Session Restore, `Ctrl+Shift+T` closed-tab recovery, real Favicons, Audio/Mute tabs, Pinned Tabs, Per-Tab Zoom, Find in Page (`Ctrl+F`), Download Manager (`Ctrl+J`), Multi-Profile & InPrivate tabs (`Ctrl+Shift+N`).
 
 ---
@@ -82,9 +82,9 @@ Inspect imperative and declarative WebMCP tools on any site (or open the bundled
 |---|---|---|
 | **Antigravity** | Native ACP (`agy acp --stdio`) + `--mcp-stdio-bridge` | Live Model, Thinking Level & Mode dropdowns inside the composer |
 | **GitHub Copilot** | Native ACP (`copilot --acp`) | Connects automatically to the local MCP hub |
-| **Claude Code** | `claude-agent-acp` (ACP) or direct `claude -p --output-format stream-json --mcp-config` | Multi-turn `--resume` session support |
+| **Claude Code** | `claude-agent-acp` (ACP) or direct `claude -p --output-format stream-json --include-partial-messages --mcp-config` | Multi-turn `--resume` session support, live streamed text. Limited to the mcpbrowser tools: no shell, file edits or other MCP servers |
 | **OpenAI Codex** | `codex-acp` (ACP) or direct `codex exec --json` | Multi-turn `resume` support with MCP server config |
-| **Direct LLM API** | In-process OpenAI-compatible `/v1/chat/completions` tool loop | Works with Gemini, OpenAI, OpenRouter, or local Ollama |
+| **Direct LLM API** | In-process tool loop: native Claude Messages API when the base URL is `https://api.anthropic.com/v1`, else OpenAI-compatible `/v1/chat/completions` | Claude (default `claude-opus-5-5`, key from Settings or `ANTHROPIC_API_KEY`): streamed text and thinking summaries, adaptive thinking, prompt caching, refusal fallbacks, retries. Also works with Gemini, OpenAI, OpenRouter, or local Ollama |
 | **Custom ACP** | User-configured executable, args, env & extra system context | Bring any ACP-compatible agent binary |
 
 - **Universal Web Tools (Every Website):** `browser_read_page` (clean Markdown extraction), `browser_get_selection`, `browser_extract_links`, and `browser_capture_screenshot` work on any open tab, whether or not the site implements WebMCP.
@@ -167,7 +167,7 @@ mcpbrowser/
 │   ├── webview-host/          # Windows Edge WebView2 COM host (SSO, CookieManager, Favicons, Audio, Downloads, Context Menu, CDP)
 │   ├── edge-import/           # Microsoft Edge profile discovery, Bookmarks, History, DPAPI v10 & Netscape/JSON cookie parsers
 │   ├── mcp-hub/               # Local rmcp Streamable HTTP, universal web tools, --mcp-stdio-bridge & /handoff server
-│   ├── agent-host/            # ACP, Claude/Codex CLI & Direct OpenAI-compat LLM runners
+│   ├── agent-host/            # ACP, Claude/Codex CLI, Claude API & OpenAI-compat LLM runners
 │   └── app/                   # GPUI + gpui-kit browser UI, Start Page, Omnibox, Profile Storage, Agent Chat & Settings
 ├── extensions/edge-handoff/   # Bundled Manifest V3 Microsoft Edge Companion Extension
 ├── docs/screenshots/          # README screenshots
