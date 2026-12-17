@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - **Direct LLM API Default:** New profiles start with the Claude API preset. Saved Direct API settings do not change.
 - **Embedded Claude Code Uses Browser Tools Only:** Claude Code in the Agent panel can no longer run shell commands, edit or read files, or use MCP servers from your own Claude config. It gets only the mcpbrowser tools. The CLI fallback no longer runs with `bypassPermissions`, and the ACP session starts with no built-in tools.
+- **Claude Code CLI Model & Effort Pickers:** When Claude Code runs through the `claude` CLI (your Claude subscription), the composer now shows **Model** (Default, Opus, Sonnet, Haiku, Fable) and **Effort** (Default, Low to Max) pickers. They pass `--model` and `--effort` on the next prompt; *Default* keeps your Claude Code settings.
 - **Claude Code CLI Streaming:** The `claude -p` fallback now streams text and thinking token by token (`--include-partial-messages`) instead of one block at a time.
 
 ## [1.5.1] - 2026-12-17

@@ -618,7 +618,7 @@ fn spawn_claude_cli_session(
             agent_name: "Claude Code CLI".to_string(),
             session_id: "claude-stream".to_string(),
             transport_note: "stream-json + HTTP MCP".to_string(),
-            selectors: Vec::new(),
+            selectors: claude_cli_selectors(CLI_DEFAULT, CLI_DEFAULT),
         });
 
         let mcp_json = serde_json::json!({
@@ -632,6 +632,9 @@ fn spawn_claude_cli_session(
         .to_string();
 
         let mut claude_session_id: Option<String> = None;
+        // "default" leaves the choice to the user's Claude Code settings and plan.
+        let mut model_choice = CLI_DEFAULT.to_string();
+        let mut effort_choice = CLI_DEFAULT.to_string();
 
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
@@ -646,6 +649,7 @@ fn spawn_claude_cli_session(
                         mcp_json.clone(),
                     ];
                     args.extend(claude_cli_browser_only_args());
+                    args.extend(claude_cli_model_args(&model_choice, &effort_choice));
                     if let Some(sid) = &claude_session_id {
                         args.push("--resume".to_string());
                         args.push(sid.clone());
@@ -727,9 +731,17 @@ fn spawn_claude_cli_session(
                                             let _ = ev_tx.send(AgentEvent::Disconnected);
                                             return;
                                         }
+                                        Some(SessionCommand::SetConfigOption { config_id, value_id }) => {
+                                            // Takes effect on the next prompt.
+                                            apply_claude_cli_option(
+                                                &config_id,
+                                                value_id,
+                                                &mut model_choice,
+                                                &mut effort_choice,
+                                            );
+                                        }
                                         Some(SessionCommand::Prompt { .. })
-                                        | Some(SessionCommand::SetMode { .. })
-                                        | Some(SessionCommand::SetConfigOption { .. }) => {}
+                                        | Some(SessionCommand::SetMode { .. }) => {}
                                     }
                                 }
                             }
@@ -760,9 +772,15 @@ fn spawn_claude_cli_session(
                         });
                     }
                 }
-                SessionCommand::Cancel
-                | SessionCommand::SetMode { .. }
-                | SessionCommand::SetConfigOption { .. } => {}
+                SessionCommand::SetConfigOption { config_id, value_id } => {
+                    apply_claude_cli_option(
+                        &config_id,
+                        value_id,
+                        &mut model_choice,
+                        &mut effort_choice,
+                    );
+                }
+                SessionCommand::Cancel | SessionCommand::SetMode { .. } => {}
                 SessionCommand::Shutdown => break,
             }
         }
@@ -785,6 +803,72 @@ fn claude_cli_browser_only_args() -> Vec<String> {
         "--allowedTools".to_string(),
         "mcp__mcpbrowser".to_string(),
     ]
+}
+
+const CLI_DEFAULT: &str = "default";
+const CLI_MODEL_CONFIG: &str = "model";
+const CLI_EFFORT_CONFIG: &str = "effort";
+
+/// Model and Effort pickers for the `claude -p` runner. Model values are Claude Code
+/// aliases, so they follow the newest model the user's plan offers.
+fn claude_cli_selectors(model: &str, effort: &str) -> Vec<SessionSelector> {
+    let choice = |id: &str, name: &str| SessionOptionChoice {
+        id: id.to_string(),
+        name: name.to_string(),
+    };
+    vec![
+        SessionSelector {
+            config_id: CLI_MODEL_CONFIG.to_string(),
+            label: "Model".to_string(),
+            role: SessionSelectorRole::Model,
+            is_mode: false,
+            current_id: model.to_string(),
+            choices: vec![
+                choice(CLI_DEFAULT, "Default"),
+                choice("opus", "Opus"),
+                choice("sonnet", "Sonnet"),
+                choice("haiku", "Haiku"),
+                choice("fable", "Fable"),
+            ],
+        },
+        SessionSelector {
+            config_id: CLI_EFFORT_CONFIG.to_string(),
+            label: "Effort".to_string(),
+            role: SessionSelectorRole::ThinkingLevel,
+            is_mode: false,
+            current_id: effort.to_string(),
+            choices: vec![
+                choice(CLI_DEFAULT, "Default"),
+                choice("low", "Low"),
+                choice("medium", "Medium"),
+                choice("high", "High"),
+                choice("xhigh", "Extra high"),
+                choice("max", "Max"),
+            ],
+        },
+    ]
+}
+
+fn apply_claude_cli_option(config_id: &str, value: String, model: &mut String, effort: &mut String) {
+    match config_id {
+        CLI_MODEL_CONFIG => *model = value,
+        CLI_EFFORT_CONFIG => *effort = value,
+        _ => {}
+    }
+}
+
+/// `--model` / `--effort` flags for the chosen picker values ("default" adds nothing).
+fn claude_cli_model_args(model: &str, effort: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    if !model.is_empty() && model != CLI_DEFAULT {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    if !effort.is_empty() && effort != CLI_DEFAULT {
+        args.push("--effort".to_string());
+        args.push(effort.to_string());
+    }
+    args
 }
 
 /// `_meta` for `session/new` on `claude-agent-acp`: no built-in tools, so the ACP session
@@ -1778,6 +1862,17 @@ mod tests {
 
         let meta = claude_acp_browser_only_meta();
         assert_eq!(meta["claudeCode"]["options"]["tools"], serde_json::json!([]));
+        assert!(claude_cli_model_args("default", "default").is_empty());
+        assert_eq!(
+            claude_cli_model_args("opus", "xhigh"),
+            vec!["--model", "opus", "--effort", "xhigh"]
+        );
+        let sels = claude_cli_selectors("sonnet", "default");
+        assert_eq!(sels[0].current_name(), Some("Sonnet"));
+        assert_eq!(sels[1].role, SessionSelectorRole::ThinkingLevel);
+        let (mut m, mut e) = ("default".to_string(), "default".to_string());
+        apply_claude_cli_option("effort", "low".into(), &mut m, &mut e);
+        assert_eq!((m.as_str(), e.as_str()), ("default", "low"));
         let cli = claude_cli_browser_only_args();
         assert!(!cli.iter().any(|a| a == "bypassPermissions"));
         assert!(cli.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()));

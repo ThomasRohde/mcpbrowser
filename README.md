@@ -82,7 +82,7 @@ Inspect imperative and declarative WebMCP tools on any site (or open the bundled
 |---|---|---|
 | **Antigravity** | Native ACP (`agy acp --stdio`) + `--mcp-stdio-bridge` | Live Model, Thinking Level & Mode dropdowns inside the composer |
 | **GitHub Copilot** | Native ACP (`copilot --acp`) | Connects automatically to the local MCP hub |
-| **Claude Code** | `claude-agent-acp` (ACP) or direct `claude -p --output-format stream-json --include-partial-messages --mcp-config` | Multi-turn `--resume` session support, live streamed text. Limited to the mcpbrowser tools: no shell, file edits or other MCP servers |
+| **Claude Code** | `claude-agent-acp` (ACP) or direct `claude -p --output-format stream-json --include-partial-messages --mcp-config` | Multi-turn `--resume` session support, live streamed text, Model & Effort pickers. Uses your Claude subscription. Limited to the mcpbrowser tools: no shell, file edits or other MCP servers |
 | **OpenAI Codex** | `codex-acp` (ACP) or direct `codex exec --json` | Multi-turn `resume` support with MCP server config |
 | **Direct LLM API** | In-process tool loop: native Claude Messages API when the base URL is `https://api.anthropic.com/v1`, else OpenAI-compatible `/v1/chat/completions` | Claude (default `claude-opus-5-5`, key from Settings or `ANTHROPIC_API_KEY`): streamed text and thinking summaries, adaptive thinking, prompt caching, refusal fallbacks, retries. Also works with Gemini, OpenAI, OpenRouter, or local Ollama |
 | **Custom ACP** | User-configured executable, args, env & extra system context | Bring any ACP-compatible agent binary |
