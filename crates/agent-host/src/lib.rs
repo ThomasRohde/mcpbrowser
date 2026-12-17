@@ -1262,7 +1262,8 @@ fn spawn_direct_api_session(
                     }));
 
                     let mut completed = false;
-                    for _step in 0..8 {
+                    let mut cancelled = false;
+                    'steps: for _step in 0..8 {
                         let tools_json: Vec<Value> = mcp_hub
                             .list_effective_tools()
                             .into_iter()
@@ -1384,11 +1385,48 @@ fn spawn_direct_api_session(
                                 name: Some(fn_name.clone()),
                             });
 
-                            let (status_label, result_str) =
-                                match mcp_hub.execute_tool_direct(&fn_name, args_val).await {
-                                    Ok(out) => ("Completed".to_string(), out),
-                                    Err(err) => ("Failed".to_string(), format!("Error: {err}")),
-                                };
+                            // Skip remaining tool calls once the user pressed Stop, but still
+                            // answer each call id so the next request stays valid.
+                            if cancelled {
+                                messages.push(serde_json::json!({
+                                    "role": "tool",
+                                    "tool_call_id": call_id,
+                                    "content": "Error: cancelled by the user"
+                                }));
+                                continue;
+                            }
+
+                            // Race the tool call against Stop, so a call that waits for an
+                            // approval (possibly with no timeout) never blocks the turn.
+                            let tool_fut = mcp_hub.execute_tool_direct(&fn_name, args_val);
+                            tokio::pin!(tool_fut);
+                            let outcome = loop {
+                                tokio::select! {
+                                    res = &mut tool_fut => break Some(res),
+                                    maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                                        Some(SessionCommand::Cancel) => break None,
+                                        Some(SessionCommand::Shutdown) | None => {
+                                            let _ = ev_tx.send(AgentEvent::Disconnected);
+                                            return;
+                                        }
+                                        Some(SessionCommand::Prompt { .. })
+                                        | Some(SessionCommand::SetMode { .. })
+                                        | Some(SessionCommand::SetConfigOption { .. }) => {}
+                                    },
+                                }
+                            };
+
+                            let (status_label, result_str) = match outcome {
+                                Some(Ok(out)) => ("Completed".to_string(), out),
+                                Some(Err(err)) => ("Failed".to_string(), format!("Error: {err}")),
+                                None => {
+                                    cancelled = true;
+                                    (
+                                        "Failed".to_string(),
+                                        "Error: cancelled by the user".to_string(),
+                                    )
+                                }
+                            };
 
                             let _ = ev_tx.send(AgentEvent::ToolCallUpdated {
                                 tool_call_id: call_id.clone(),
@@ -1401,9 +1439,17 @@ fn spawn_direct_api_session(
                                 "content": result_str
                             }));
                         }
+
+                        if cancelled {
+                            break 'steps;
+                        }
                     }
 
-                    if !completed {
+                    if cancelled {
+                        let _ = ev_tx.send(AgentEvent::TurnCompleted {
+                            stop_reason: "Cancelled".to_string(),
+                        });
+                    } else if !completed {
                         let _ = ev_tx.send(AgentEvent::TurnCompleted {
                             stop_reason: "MaxSteps".to_string(),
                         });
