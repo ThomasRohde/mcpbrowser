@@ -118,6 +118,168 @@ pub fn site_skill_path_for_origin(profile_name: &str, origin: &str) -> PathBuf {
     site_skills_dir_for_profile(profile_name).join(format!("{}.md", site_skill_slug(origin)))
 }
 
+/// Extract `scheme://host[:port]` from a URL (empty for `about:blank` or invalid URLs).
+pub fn origin_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some(idx) = trimmed.find("://") {
+        let after_scheme = &trimmed[idx + 3..];
+        let host_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let host = &after_scheme[..host_end];
+        if !host.is_empty() {
+            return format!("{}://{}", &trimmed[..idx], host);
+        }
+    }
+    String::new()
+}
+
+/// Extract the pathname portion of a URL (always starting with `/`, with `?query` and `#fragment` stripped).
+pub fn path_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some(idx) = trimmed.find("://") {
+        let after_scheme = &trimmed[idx + 3..];
+        let rest_start = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let rest = &after_scheme[rest_start..];
+        if let Some(stripped) = rest.strip_prefix('/') {
+            let end = stripped.find(['?', '#']).unwrap_or(stripped.len());
+            return format!("/{}", &stripped[..end]);
+        }
+    }
+    "/".to_string()
+}
+
+/// Normalize an optional path prefix (e.g. `"document/"` -> `Some("/document")`, `"/"` or `""` -> `None`).
+/// Rejects `..` traversal segments.
+pub fn normalize_path_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let without_qf = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let segments: Vec<&str> = without_qf
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segments.is_empty() || segments.contains(&"..") {
+        return None;
+    }
+    Some(format!("/{}", segments.join("/")))
+}
+
+/// Segment-boundary, case-insensitive path prefix check.
+/// `"/document"` matches `"/document"`, `"/document/"`, and `"/document/d/123"`,
+/// but NOT `"/documents"` or `"/spreadsheets/d/123"`.
+pub fn path_matches_prefix(url_path: &str, prefix: &str) -> bool {
+    let Some(norm_prefix) = normalize_path_prefix(prefix) else {
+        return true;
+    };
+    let clean_path = url_path.split(['?', '#']).next().unwrap_or("/");
+    let path_lower = clean_path.to_ascii_lowercase();
+    let prefix_lower = norm_prefix.to_ascii_lowercase();
+    if path_lower == prefix_lower {
+        return true;
+    }
+    path_lower
+        .strip_prefix(&prefix_lower)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Built-in app-prefix detection for well-known multi-app origins where the first path segment
+/// represents a completely separate standalone web application (e.g. `docs.new` ->
+/// `docs.google.com/document` vs `sheets.new` -> `docs.google.com/spreadsheets`).
+pub fn default_app_path_prefix(url: &str) -> Option<String> {
+    let origin = origin_from_url(url);
+    let host_port = origin.split("://").nth(1)?.to_ascii_lowercase();
+    let host = host_port.split(':').next().unwrap_or("");
+    let path = path_from_url(url);
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    let mut first = segs.next()?.to_ascii_lowercase();
+
+    // Handle Google multi-account prefix `/u/0/<app>` if ever encountered before the app segment.
+    if first == "u" {
+        if let Some(acct) = segs.next() {
+            if acct.chars().all(|c| c.is_ascii_digit()) {
+                if let Some(next_app) = segs.next() {
+                    first = next_app.to_ascii_lowercase();
+                }
+            }
+        }
+    }
+
+    let known_app = match host {
+        "docs.google.com" => matches!(
+            first.as_str(),
+            "document" | "spreadsheets" | "presentation" | "forms" | "drawings" | "videos"
+        ),
+        "outlook.office.com" | "outlook.office365.com" | "outlook.live.com" => matches!(
+            first.as_str(),
+            "mail" | "calendar" | "people" | "files" | "to-do" | "tasks" | "bookings"
+        ),
+        "www.google.com" | "google.com" => matches!(
+            first.as_str(),
+            "maps" | "flights" | "finance" | "travel"
+        ),
+        h if h.ends_with(".atlassian.net") => matches!(
+            first.as_str(),
+            "wiki" | "jira" | "servicedesk" | "projects"
+        ),
+        _ => false,
+    };
+
+    if known_app {
+        Some(format!("/{first}"))
+    } else {
+        None
+    }
+}
+
+/// Combine an origin and optional path prefix into a canonical scope key
+/// (e.g., `https://docs.google.com/document` or `https://play2048.co`).
+pub fn format_scope_key(origin: &str, path_prefix: Option<&str>) -> String {
+    let clean_origin = origin_from_url(origin);
+    let base = if clean_origin.is_empty() {
+        origin.trim().trim_end_matches('/').to_string()
+    } else {
+        clean_origin
+    };
+    if base.is_empty() {
+        return String::new();
+    }
+    match path_prefix.and_then(normalize_path_prefix) {
+        Some(prefix) => format!("{base}{prefix}"),
+        None => base,
+    }
+}
+
+/// Split a scope key (`https://docs.google.com/document` or `https://play2048.co`)
+/// into `(origin, Option<normalized_path_prefix>)`.
+pub fn split_scope_key(scope: &str) -> (String, Option<String>) {
+    let trimmed = scope.trim();
+    let origin = origin_from_url(trimmed);
+    if origin.is_empty() {
+        return (trimmed.to_string(), None);
+    }
+    let rest = &trimmed[origin.len()..];
+    (origin, normalize_path_prefix(rest))
+}
+
+/// Default canonical site scope for a URL, automatically separating known multi-app origins
+/// by their app path prefix (`docs.google.com/document` vs `docs.google.com/spreadsheets`)
+/// while keeping single-app origins concise (`https://play2048.co`).
+pub fn default_site_scope_from_url(url: &str) -> String {
+    let origin = origin_from_url(url);
+    if origin.is_empty() {
+        return String::new();
+    }
+    let prefix = default_app_path_prefix(url);
+    format_scope_key(&origin, prefix.as_deref())
+}
+
 pub fn webview_userdata_dir_for_profile(profile_name: &str) -> PathBuf {
     profile_dir(profile_name).join("webview-userdata")
 }
@@ -312,11 +474,14 @@ pub enum SiteToolMode {
     PreferNative,
 }
 
-/// Cached set of custom AI-synthesized WebMCP tools bound to a single origin (`scheme://host[:port]`).
+/// Cached set of custom AI-synthesized WebMCP tools bound to an origin (`scheme://host[:port]`)
+/// and optional path prefix (e.g. `"/document"` vs `"/spreadsheets"` on `https://docs.google.com`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SiteCustomToolPack {
     pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
     #[serde(default)]
     pub mode: SiteToolMode,
     #[serde(default)]
@@ -325,6 +490,48 @@ pub struct SiteCustomToolPack {
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
     pub tools: Vec<CustomToolSpec>,
+}
+
+impl SiteCustomToolPack {
+    /// Canonical scope key (e.g. `"https://docs.google.com/document"` or `"https://play2048.co"`).
+    pub fn scope_key(&self) -> String {
+        format_scope_key(&self.origin, self.path_prefix.as_deref())
+    }
+
+    fn normalized_prefix(&self) -> Option<String> {
+        self.path_prefix
+            .as_deref()
+            .and_then(normalize_path_prefix)
+    }
+
+    /// Returns match specificity (prefix length, or `0` for origin-wide) if this pack applies to `url`.
+    /// Prevents legacy unscoped packs on built-in multi-app hosts (like `docs.google.com`) from leaking
+    /// across distinct apps (like `/document` vs `/spreadsheets`).
+    pub fn match_specificity(&self, url: &str) -> Option<usize> {
+        let url_origin = origin_from_url(url);
+        if url_origin.is_empty() || !self.origin.eq_ignore_ascii_case(&url_origin) {
+            return None;
+        }
+        let url_path = path_from_url(url);
+        match self.normalized_prefix() {
+            Some(prefix) => {
+                if path_matches_prefix(&url_path, &prefix) {
+                    Some(prefix.len())
+                } else {
+                    None
+                }
+            }
+            None => {
+                // On known multi-app paths (e.g. docs.google.com/spreadsheets), do not leak an
+                // unscoped origin-wide pack from another app.
+                if default_app_path_prefix(url).is_some() {
+                    None
+                } else {
+                    Some(0)
+                }
+            }
+        }
+    }
 }
 
 /// Persistent per-profile cache of custom AI-synthesized site tools (`custom-tools.json`).
@@ -352,29 +559,104 @@ impl CustomToolStore {
         }
     }
 
-    pub fn get(&self, origin: &str) -> Option<&SiteCustomToolPack> {
-        let target = origin.trim();
-        if target.is_empty() {
+    fn pack_matches_scope(pack: &SiteCustomToolPack, origin: &str, prefix: Option<&str>) -> bool {
+        if !pack.origin.eq_ignore_ascii_case(origin) {
+            return false;
+        }
+        match (pack.normalized_prefix(), prefix.and_then(normalize_path_prefix)) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+            _ => false,
+        }
+    }
+
+    /// Look up a pack by exact scope key (`"https://docs.google.com/document"` or `"https://play2048.co"`).
+    pub fn get(&self, scope: &str) -> Option<&SiteCustomToolPack> {
+        let trimmed = scope.trim();
+        if trimmed.is_empty() {
             return None;
         }
+        let (origin, prefix) = split_scope_key(trimmed);
         self.packs
             .iter()
-            .find(|p| p.origin.eq_ignore_ascii_case(target))
+            .find(|p| Self::pack_matches_scope(p, &origin, prefix.as_deref()))
+    }
+
+    /// Find the most-specific cached pack matching a live tab URL (longest matching `path_prefix` wins).
+    pub fn match_url(&self, url: &str) -> Option<&SiteCustomToolPack> {
+        self.packs
+            .iter()
+            .filter_map(|p| p.match_specificity(url).map(|spec| (spec, p)))
+            .max_by_key(|(spec, _)| *spec)
+            .map(|(_, p)| p)
+    }
+
+    /// One-time migration for legacy unscoped `https://docs.google.com` packs created before
+    /// path-aware multi-app scoping existed. Infers `/document`, `/spreadsheets`, `/presentation`,
+    /// or `/forms` from the pack's tool names/code and migrates its companion site skill file too.
+    pub fn migrate_legacy_multi_app_packs(&mut self, site_skills_dir: &Path) -> bool {
+        let mut changed = false;
+        let legacy_indices: Vec<usize> = self
+            .packs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.origin.eq_ignore_ascii_case("https://docs.google.com")
+                    && p.normalized_prefix().is_none()
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+
+        for ix in legacy_indices {
+            let inferred = infer_google_docs_suite_prefix(&self.packs[ix].tools);
+            let Some(prefix) = inferred else {
+                continue;
+            };
+            let target_scope = format_scope_key("https://docs.google.com", Some(prefix));
+            if self.get(&target_scope).is_some() {
+                continue;
+            }
+            self.packs[ix].path_prefix = Some(prefix.to_string());
+            changed = true;
+
+            // Also migrate companion legacy Per-Site Skill file if present.
+            let old_skill = site_skills_dir.join(format!(
+                "{}.md",
+                site_skill_slug("https://docs.google.com")
+            ));
+            let new_skill = site_skills_dir.join(format!("{}.md", site_skill_slug(&target_scope)));
+            if old_skill.exists() && !new_skill.exists() {
+                if let Ok(raw) = std::fs::read_to_string(&old_skill) {
+                    let updated = raw.replacen(
+                        "# Site Skill — https://docs.google.com",
+                        &format!("# Site Skill — {target_scope}"),
+                        1,
+                    );
+                    SiteSkillStore::save(&new_skill, &updated);
+                    let _ = std::fs::remove_file(&old_skill);
+                }
+            }
+        }
+
+        if changed {
+            self.packs.sort_by_key(|a| a.scope_key());
+        }
+        changed
     }
 
     pub fn upsert_tools(
         &mut self,
-        origin: &str,
+        scope: &str,
         created_by: &str,
         incoming: Vec<CustomToolSpec>,
         replace_all: bool,
     ) -> usize {
         let now = Utc::now();
-        let target = origin.trim().to_string();
+        let (origin, path_prefix) = split_scope_key(scope);
         if let Some(pack) = self
             .packs
             .iter_mut()
-            .find(|p| p.origin.eq_ignore_ascii_case(&target))
+            .find(|p| Self::pack_matches_scope(p, &origin, path_prefix.as_deref()))
         {
             pack.updated_at = now;
             pack.mode = SiteToolMode::UseCustom;
@@ -399,23 +681,25 @@ impl CustomToolStore {
             tools.sort_by(|a, b| a.name.cmp(&b.name));
             let count = tools.len();
             self.packs.push(SiteCustomToolPack {
-                origin: target,
+                origin,
+                path_prefix,
                 mode: SiteToolMode::UseCustom,
                 created_by: created_by.to_string(),
                 created_at: now,
                 updated_at: now,
                 tools,
             });
-            self.packs.sort_by(|a, b| a.origin.cmp(&b.origin));
+            self.packs.sort_by_key(|a| a.scope_key());
             count
         }
     }
 
-    pub fn set_mode(&mut self, origin: &str, mode: SiteToolMode) -> bool {
+    pub fn set_mode(&mut self, scope: &str, mode: SiteToolMode) -> bool {
+        let (origin, path_prefix) = split_scope_key(scope);
         if let Some(pack) = self
             .packs
             .iter_mut()
-            .find(|p| p.origin.eq_ignore_ascii_case(origin.trim()))
+            .find(|p| Self::pack_matches_scope(p, &origin, path_prefix.as_deref()))
         {
             pack.mode = mode;
             pack.updated_at = Utc::now();
@@ -425,14 +709,14 @@ impl CustomToolStore {
         }
     }
 
-    /// Delete a single custom tool (when `tool_name` is `Some`) or the entire origin pack (when `None`).
-    /// Removes the origin pack automatically if its last tool is deleted. Returns `true` if anything changed.
-    pub fn delete(&mut self, origin: &str, tool_name: Option<&str>) -> bool {
-        let target = origin.trim();
+    /// Delete a single custom tool (when `tool_name` is `Some`) or the entire scoped pack (when `None`).
+    /// Removes the pack automatically if its last tool is deleted. Returns `true` if anything changed.
+    pub fn delete(&mut self, scope: &str, tool_name: Option<&str>) -> bool {
+        let (origin, path_prefix) = split_scope_key(scope);
         let Some(pos) = self
             .packs
             .iter()
-            .position(|p| p.origin.eq_ignore_ascii_case(target))
+            .position(|p| Self::pack_matches_scope(p, &origin, path_prefix.as_deref()))
         else {
             return false;
         };
@@ -453,6 +737,75 @@ impl CustomToolStore {
     }
 }
 
+fn infer_google_docs_suite_prefix(tools: &[CustomToolSpec]) -> Option<&'static str> {
+    if tools.is_empty() {
+        return None;
+    }
+    let mut corpus = String::new();
+    for t in tools {
+        corpus.push_str(&t.name);
+        corpus.push(' ');
+        corpus.push_str(&t.description);
+        corpus.push(' ');
+        corpus.push_str(&t.code);
+        corpus.push('\n');
+    }
+    let lower = corpus.to_ascii_lowercase();
+    let score = |keywords: &[&str]| -> usize {
+        keywords
+            .iter()
+            .map(|kw| lower.matches(kw).count())
+            .sum()
+    };
+    let candidates: [(&'static str, usize); 4] = [
+        (
+            "/document",
+            score(&[
+                "kix-",
+                "document",
+                "get_doc",
+                "compose_document",
+                "docs-title",
+                "paragraph",
+                "heading1",
+            ]),
+        ),
+        (
+            "/spreadsheets",
+            score(&[
+                "waffle",
+                "spreadsheet",
+                "get_sheet",
+                "cell_value",
+                "formula-bar",
+                "grid-container",
+                "a1notation",
+            ]),
+        ),
+        (
+            "/presentation",
+            score(&[
+                "punch-",
+                "presentation",
+                "speaker_notes",
+                "slide_count",
+                "add_slide",
+            ]),
+        ),
+        (
+            "/forms",
+            score(&["freebird", "google forms", "form_question", "submit_form"]),
+        ),
+    ];
+    let mut sorted = candidates;
+    sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    if sorted[0].1 > 0 && sorted[0].1 > sorted[1].1 {
+        Some(sorted[0].0)
+    } else {
+        None
+    }
+}
+
 /// Curated default authoring skill seeded into each profile so every embedded AI agent
 /// writes resilient, CSP-proof, concise custom WebMCP tools on the first try.
 pub const DEFAULT_CUSTOM_TOOLS_SKILL: &str = r#"# mcpbrowser Custom WebMCP Tool Authoring Skill (Global)
@@ -469,6 +822,7 @@ Follow this playbook whenever building or refining custom WebMCP tools for a web
    - Whenever users or agents are likely to perform repeated steps on a site (playing multiple turns in a game, filling multi-field forms, adding several items to a cart, updating multiple rows/filters), **also build a batch tool** (e.g., `play_moves({ directions: ["up", "left", "down"], stopOnNoChange: true })`, `fill_form({ fields })`, `bulk_action({ ids, action })`) instead of forcing one LLM round-trip per step.
    - Always include clean safety guardrails in batch tools: cap batch length per call (e.g., max 20–50 steps/items), support `stopOnNoChange` / `stopOnError`, wait briefly for UI/state updates between steps, and return a concise step summary plus the final state.
 4. **Save with `browser_save_custom_tools`:** Your tool `code` runs as the body of `async (args) => { <code> }` via CSP-proof CDP `Runtime.evaluate` (`awaitPromise: true`, `userGesture: true`). Return a plain JSON-serializable object or string.
+   - **Multi-app origins & redirects:** Known multi-app hosts (such as `docs.google.com/document` vs `docs.google.com/spreadsheets` vs `/presentation` vs `/forms`, `outlook.office.com/mail` vs `/calendar`, `*.atlassian.net/wiki` vs `/jira`) are automatically scoped by their app path prefix (`siteScope` in `browser_get_page_info`). For any other host that hosts multiple distinct web apps under separate paths (e.g., `corp.example.com/crm` vs `/billing`), pass `pathPrefix: "/crm"` to `browser_save_custom_tools` and `browser_propose_skill_update` so their tools and skills stay cleanly separated.
 5. **Verify Live:** Immediately invoke your newly saved read, action, and batch tools to confirm they work on the live page. If anything fails or returns stale state, fix and re-save with `browser_save_custom_tools`.
 
 ## 2. Selector & DOM Resilience
@@ -778,5 +1132,206 @@ mod tests {
         let json = serde_json::to_string(&sess).unwrap();
         let parsed: SavedSession = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, sess);
+    }
+
+    #[test]
+    fn multi_app_origins_isolate_docs_sheets_slides_outlook_and_custom_prefixes() {
+        // Google Workspace apps under docs.google.com get distinct automatic scopes
+        assert_eq!(
+            default_site_scope_from_url("https://docs.google.com/document/d/1abc/edit"),
+            "https://docs.google.com/document"
+        );
+        assert_eq!(
+            default_site_scope_from_url("https://docs.google.com/spreadsheets/d/1xyz/edit#gid=0"),
+            "https://docs.google.com/spreadsheets"
+        );
+        assert_eq!(
+            default_site_scope_from_url("https://docs.google.com/presentation/d/1pqr/edit"),
+            "https://docs.google.com/presentation"
+        );
+        assert_eq!(
+            default_site_scope_from_url("https://docs.google.com/forms/d/1fgh/edit"),
+            "https://docs.google.com/forms"
+        );
+        // Multi-account /u/0/ prefix is handled cleanly
+        assert_eq!(
+            default_site_scope_from_url("https://docs.google.com/u/0/spreadsheets/d/1xyz/edit"),
+            "https://docs.google.com/spreadsheets"
+        );
+        // Outlook & Atlassian multi-app hosts
+        assert_eq!(
+            default_site_scope_from_url("https://outlook.office.com/mail/inbox"),
+            "https://outlook.office.com/mail"
+        );
+        assert_eq!(
+            default_site_scope_from_url("https://outlook.office.com/calendar/view/week"),
+            "https://outlook.office.com/calendar"
+        );
+        assert_eq!(
+            default_site_scope_from_url("https://acme.atlassian.net/wiki/spaces/ENG"),
+            "https://acme.atlassian.net/wiki"
+        );
+        assert_eq!(
+            default_site_scope_from_url("https://acme.atlassian.net/jira/your-work"),
+            "https://acme.atlassian.net/jira"
+        );
+        // Single-app origins remain concise origin-only scopes
+        assert_eq!(
+            default_site_scope_from_url("https://play2048.co/game"),
+            "https://play2048.co"
+        );
+        assert_eq!(
+            default_site_scope_from_url("https://github.com/ThomasRohde/mcpbrowser"),
+            "https://github.com"
+        );
+
+        // Segment-boundary matching prevents /crm from matching /crm-legacy
+        assert!(path_matches_prefix("/crm", "/crm"));
+        assert!(path_matches_prefix("/crm/deals/42", "/crm"));
+        assert!(!path_matches_prefix("/crm-legacy/deals", "/crm"));
+
+        // Separate cached packs under docs.google.com do not collide
+        let mut store = CustomToolStore::default();
+        let doc_tool = CustomToolSpec {
+            name: "compose_document".into(),
+            description: "Write into Google Docs".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            annotations: Default::default(),
+            code: "return { ok: true };".into(),
+        };
+        let sheet_tool = CustomToolSpec {
+            name: "get_sheet_cells".into(),
+            description: "Read Google Sheets cells".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            annotations: Default::default(),
+            code: "return { cells: [] };".into(),
+        };
+        store.upsert_tools(
+            "https://docs.google.com/document",
+            "Antigravity",
+            vec![doc_tool],
+            false,
+        );
+        store.upsert_tools(
+            "https://docs.google.com/spreadsheets",
+            "Antigravity",
+            vec![sheet_tool],
+            false,
+        );
+
+        let docs_match = store
+            .match_url("https://docs.google.com/document/d/999/edit")
+            .expect("docs pack should match");
+        assert_eq!(docs_match.scope_key(), "https://docs.google.com/document");
+        assert_eq!(docs_match.tools[0].name, "compose_document");
+
+        let sheets_match = store
+            .match_url("https://docs.google.com/spreadsheets/d/888/edit")
+            .expect("sheets pack should match");
+        assert_eq!(
+            sheets_match.scope_key(),
+            "https://docs.google.com/spreadsheets"
+        );
+        assert_eq!(sheets_match.tools[0].name, "get_sheet_cells");
+
+        assert!(
+            store
+                .match_url("https://docs.google.com/presentation/d/777/edit")
+                .is_none(),
+            "slides should not inherit docs or sheets tools"
+        );
+
+        // Explicit custom pathPrefix on any enterprise host beats origin-wide fallback
+        let generic_tool = CustomToolSpec {
+            name: "get_portal_user".into(),
+            description: "Generic portal tool".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            annotations: Default::default(),
+            code: "return {};".into(),
+        };
+        let crm_tool = CustomToolSpec {
+            name: "list_crm_deals".into(),
+            description: "CRM deals tool".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            annotations: Default::default(),
+            code: "return [];".into(),
+        };
+        store.upsert_tools("https://corp.example.com", "Agent", vec![generic_tool], false);
+        store.upsert_tools("https://corp.example.com/crm", "Agent", vec![crm_tool], false);
+
+        assert_eq!(
+            store
+                .match_url("https://corp.example.com/crm/deals/1")
+                .unwrap()
+                .tools[0]
+                .name,
+            "list_crm_deals"
+        );
+        assert_eq!(
+            store
+                .match_url("https://corp.example.com/crm-legacy/deals/1")
+                .unwrap()
+                .tools[0]
+                .name,
+            "get_portal_user"
+        );
+    }
+
+    #[test]
+    fn legacy_unscoped_google_docs_pack_migrates_without_leaking_to_sheets() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mcpbrowser-migrate-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        let mut store = CustomToolStore::default();
+        store.upsert_tools(
+            "https://docs.google.com",
+            "Antigravity",
+            vec![CustomToolSpec {
+                name: "get_doc_state".into(),
+                description: "Reads active Google Doc title and kix-appview-editor state".into(),
+                input_schema: serde_json::json!({ "type": "object" }),
+                annotations: Default::default(),
+                code: "return document.querySelector('.kix-appview-editor') ? 'ok' : '';".into(),
+            }],
+            false,
+        );
+
+        // Even BEFORE migration, an unscoped docs.google.com pack must never leak onto /spreadsheets
+        assert!(
+            store
+                .match_url("https://docs.google.com/spreadsheets/d/abc/edit")
+                .is_none()
+        );
+
+        let old_skill = tmp_dir.join(format!("{}.md", site_skill_slug("https://docs.google.com")));
+        SiteSkillStore::save(
+            &old_skill,
+            "# Site Skill — https://docs.google.com\n\nGoogle Docs notes.\n",
+        );
+
+        assert!(store.migrate_legacy_multi_app_packs(&tmp_dir));
+        assert!(store.get("https://docs.google.com").is_none());
+        let migrated = store
+            .match_url("https://docs.google.com/document/d/abc/edit")
+            .expect("migrated pack should match Google Docs");
+        assert_eq!(migrated.scope_key(), "https://docs.google.com/document");
+        assert!(
+            store
+                .match_url("https://docs.google.com/spreadsheets/d/abc/edit")
+                .is_none()
+        );
+
+        let new_skill = tmp_dir.join(format!(
+            "{}.md",
+            site_skill_slug("https://docs.google.com/document")
+        ));
+        assert!(!old_skill.exists());
+        let migrated_md = std::fs::read_to_string(&new_skill).unwrap();
+        assert!(migrated_md.starts_with("# Site Skill — https://docs.google.com/document"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

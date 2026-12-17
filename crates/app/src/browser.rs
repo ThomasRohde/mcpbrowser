@@ -611,7 +611,12 @@ impl BrowserApp {
         let custom_tools_path = storage::custom_tools_path_for_profile(&profile_name);
         let skill_path = storage::custom_tools_skill_path_for_profile(&profile_name);
         let history = HistoryStore::load(&history_path);
-        let custom_tools = CustomToolStore::load(&custom_tools_path);
+        let mut custom_tools = CustomToolStore::load(&custom_tools_path);
+        if custom_tools.migrate_legacy_multi_app_packs(&storage::site_skills_dir_for_profile(
+            &profile_name,
+        )) {
+            custom_tools.save(&custom_tools_path);
+        }
         let custom_skill_text = CustomToolSkillStore::load_or_seed(&skill_path);
         let persisted_store = PersistedChats::load(&chats_path);
         let persisted_active_chat = persisted_store.active_entries;
@@ -2196,27 +2201,90 @@ impl BrowserApp {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
+    /// Canonical custom-tool & site-skill scope for `tab` (e.g. `https://docs.google.com/document`
+    /// vs `https://docs.google.com/spreadsheets`, or `https://play2048.co`).
+    fn tab_site_scope(&self, tab: &TabState) -> String {
+        if !tab.is_inprivate {
+            if let Some(pack) = self.custom_tools.match_url(&tab.url) {
+                return pack.scope_key();
+            }
+        }
+        let default_scope = storage::default_site_scope_from_url(&tab.url);
+        if !default_scope.is_empty() {
+            default_scope
+        } else {
+            tab.origin.clone()
+        }
+    }
+
+    /// Resolve a requested optional `pathPrefix` against `tab`'s live URL.
+    /// Rejects non-HTTP(S) origins or prefixes that do not match the current tab's URL path.
+    fn resolve_requested_scope(
+        &self,
+        tab: &TabState,
+        requested_path_prefix: Option<&str>,
+    ) -> Result<String, String> {
+        let origin = {
+            let from_url = origin_from_url(&tab.url);
+            if !from_url.is_empty() {
+                from_url
+            } else {
+                tab.origin.clone()
+            }
+        };
+        if !origin.starts_with("http://") && !origin.starts_with("https://") {
+            return Err("Custom tools and per-site skills are only supported on http:// or https:// websites.".to_string());
+        }
+        if let Some(raw_prefix) = requested_path_prefix {
+            let trimmed = raw_prefix.trim();
+            if trimmed.is_empty() || trimmed == "/" {
+                return Ok(origin);
+            }
+            let Some(norm) = storage::normalize_path_prefix(trimmed) else {
+                return Err(format!("Invalid pathPrefix '{raw_prefix}'."));
+            };
+            let tab_path = storage::path_from_url(&tab.url);
+            if !storage::path_matches_prefix(&tab_path, &norm) {
+                return Err(format!(
+                    "pathPrefix '{norm}' does not match the active page path '{tab_path}'."
+                ));
+            }
+            return Ok(storage::format_scope_key(&origin, Some(&norm)));
+        }
+        let scope = self.tab_site_scope(tab);
+        if scope.is_empty() {
+            Ok(origin)
+        } else {
+            Ok(scope)
+        }
+    }
+
     fn sync_mcp_hub(&self) {
         let active = self.active_tab().filter(|t| !t.is_inprivate);
         let active_origin = active
             .map(|t| {
-                if !t.origin.is_empty() {
-                    t.origin.clone()
+                let from_url = origin_from_url(&t.url);
+                if !from_url.is_empty() {
+                    from_url
                 } else {
-                    origin_from_url(&t.url)
+                    t.origin.clone()
                 }
             })
             .unwrap_or_default();
-        let active_has_site_skill = !active_origin.is_empty()
+        let active_site_scope = active
+            .map(|t| self.tab_site_scope(t))
+            .unwrap_or_default();
+        let active_has_site_skill = !active_site_scope.is_empty()
             && SiteSkillStore::exists_non_empty(&storage::site_skill_path_for_origin(
                 &self.profile_name,
-                &active_origin,
+                &active_site_scope,
             ));
         let snapshot = BrowserSnapshot {
             active_tab: self.active_tab_id,
             active_url: active.map(|t| t.url.clone()).unwrap_or_default(),
             active_title: active.map(|t| t.title.clone()).unwrap_or_default(),
             active_origin,
+            active_site_scope,
             active_has_site_skill,
             active_tools: active.map(|t| t.tools.clone()).unwrap_or_default(),
             tabs: self
@@ -3153,6 +3221,7 @@ impl BrowserApp {
             }
             McpCommand::SaveCustomTools {
                 tab_id,
+                path_prefix,
                 replace_all,
                 tools,
                 response_tx,
@@ -3167,18 +3236,13 @@ impl BrowserApp {
                     ));
                     return;
                 }
-                let origin = if !target_tab.origin.is_empty() {
-                    target_tab.origin.clone()
-                } else {
-                    origin_from_url(&target_tab.url)
+                let scope = match self.resolve_requested_scope(target_tab, path_prefix.as_deref()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = response_tx.send(Err(err));
+                        return;
+                    }
                 };
-                if !origin.starts_with("http://") && !origin.starts_with("https://") {
-                    let _ = response_tx.send(Err(
-                        "Custom tools can only be saved for http:// or https:// websites."
-                            .to_string(),
-                    ));
-                    return;
-                }
 
                 // Always require explicit human code review before saving custom JS tools.
                 let call_id = Uuid::new_v4().to_string();
@@ -3187,14 +3251,14 @@ impl BrowserApp {
                     tab_id,
                     TraceKind::UserInteraction,
                     format!(
-                        "Review requested to cache {} custom tool(s) for {origin}: {}",
+                        "Review requested to cache {} custom tool(s) for {scope}: {}",
                         tools.len(),
                         summary_names.join(", ")
                     ),
                     None,
                 );
                 let preview = serde_json::json!({
-                    "origin": origin,
+                    "siteScope": scope,
                     "replaceAll": replace_all,
                     "tools": tools.iter().map(|t| serde_json::json!({
                         "name": t.name,
@@ -3207,7 +3271,7 @@ impl BrowserApp {
                     call_id,
                     tab_id,
                     tool_name: format!("Save {} custom tool(s)", tools.len()),
-                    origin,
+                    origin: scope,
                     arguments: preview,
                     action: PendingApprovalAction::SaveCustomTools {
                         replace_all,
@@ -3221,6 +3285,7 @@ impl BrowserApp {
             }
             McpCommand::DeleteCustomTools {
                 tab_id,
+                path_prefix,
                 tool_name,
                 response_tx,
             } => {
@@ -3234,10 +3299,12 @@ impl BrowserApp {
                     ));
                     return;
                 }
-                let origin = if !target_tab.origin.is_empty() {
-                    target_tab.origin.clone()
-                } else {
-                    origin_from_url(&target_tab.url)
+                let scope = match self.resolve_requested_scope(target_tab, path_prefix.as_deref()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = response_tx.send(Err(err));
+                        return;
+                    }
                 };
                 let label = match &tool_name {
                     Some(n) => format!("Delete custom tool '{n}'"),
@@ -3248,9 +3315,9 @@ impl BrowserApp {
                     call_id,
                     tab_id,
                     tool_name: label,
-                    origin: origin.clone(),
+                    origin: scope.clone(),
                     arguments: serde_json::json!({
-                        "origin": origin,
+                        "siteScope": scope,
                         "toolName": tool_name,
                     }),
                     action: PendingApprovalAction::DeleteCustomTools {
@@ -3269,17 +3336,15 @@ impl BrowserApp {
                 let mut combined = self.custom_skill_text.clone();
                 if let Some(tid) = tab_id {
                     if let Some(tab) = self.tabs.iter().find(|t| t.id == tid && !t.is_inprivate) {
-                        let origin = if !tab.origin.is_empty() {
-                            tab.origin.clone()
-                        } else {
-                            origin_from_url(&tab.url)
-                        };
-                        if !origin.is_empty() {
-                            let site_path =
-                                storage::site_skill_path_for_origin(&self.profile_name, &origin);
+                        let site_scope = self.tab_site_scope(tab);
+                        if !site_scope.is_empty() {
+                            let site_path = storage::site_skill_path_for_origin(
+                                &self.profile_name,
+                                &site_scope,
+                            );
                             if let Some(site_md) = SiteSkillStore::load(&site_path) {
                                 combined.push_str(&format!(
-                                    "\n\n---\n\n<!-- Active Per-Site Skill for {origin} -->\n\n{site_md}"
+                                    "\n\n---\n\n<!-- Active Per-Site Skill for {site_scope} -->\n\n{site_md}"
                                 ));
                             }
                         }
@@ -3301,23 +3366,20 @@ impl BrowserApp {
                     ));
                     return;
                 }
-                let origin = if !tab.origin.is_empty() {
-                    tab.origin.clone()
-                } else {
-                    origin_from_url(&tab.url)
-                };
-                if origin.is_empty() {
+                let site_scope = self.tab_site_scope(tab);
+                if site_scope.is_empty() {
                     let _ = response_tx.send(Ok("No website origin on active tab.".to_string()));
                     return;
                 }
-                let site_path = storage::site_skill_path_for_origin(&self.profile_name, &origin);
+                let site_path =
+                    storage::site_skill_path_for_origin(&self.profile_name, &site_scope);
                 match SiteSkillStore::load(&site_path) {
                     Some(md) => {
                         let _ = response_tx.send(Ok(md));
                     }
                     None => {
                         let _ = response_tx.send(Ok(format!(
-                            "No per-site skill is saved for {origin} yet. Use `browser_propose_skill_update` with `scope: \"site\"` to propose one."
+                            "No per-site skill is saved for {site_scope} yet. Use `browser_propose_skill_update` with `scope: \"site\"` to propose one."
                         )));
                     }
                 }
@@ -3325,6 +3387,7 @@ impl BrowserApp {
             McpCommand::ProposeSkillUpdate {
                 tab_id,
                 scope,
+                path_prefix,
                 title,
                 rationale,
                 rule_markdown,
@@ -3348,22 +3411,18 @@ impl BrowserApp {
                             ));
                             return;
                         }
-                        let origin = if !target_tab.origin.is_empty() {
-                            target_tab.origin.clone()
-                        } else {
-                            origin_from_url(&target_tab.url)
-                        };
-                        if !origin.starts_with("http://") && !origin.starts_with("https://") {
-                            let _ = response_tx.send(Err(
-                                "Per-site skills can only be saved for http:// or https:// websites."
-                                    .to_string(),
-                            ));
-                            return;
-                        }
+                        let site_scope =
+                            match self.resolve_requested_scope(target_tab, path_prefix.as_deref()) {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    let _ = response_tx.send(Err(err));
+                                    return;
+                                }
+                            };
                         (
                             tid,
-                            origin.clone(),
-                            format!("Agent proposed Site Skill update for {origin}: {title}"),
+                            site_scope.clone(),
+                            format!("Agent proposed Site Skill update for {site_scope}: {title}"),
                         )
                     }
                 };
@@ -3408,29 +3467,33 @@ impl BrowserApp {
         let mut native_available_origin: Option<(String, usize)> = None;
 
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            let origin = if !tab.origin.is_empty() {
-                tab.origin.clone()
-            } else {
-                origin_from_url(&tab.url)
+            let origin = {
+                let from_url = origin_from_url(&tab.url);
+                if !from_url.is_empty() {
+                    from_url
+                } else {
+                    tab.origin.clone()
+                }
             };
-            if tab.origin.is_empty() && !origin.is_empty() {
+            if !origin.is_empty() && tab.origin != origin {
                 tab.origin = origin.clone();
             }
 
-            let custom_pack = if tab.is_inprivate || origin.is_empty() {
+            let custom_pack = if tab.is_inprivate || tab.url.is_empty() {
                 None
             } else {
-                self.custom_tools.get(&origin)
+                self.custom_tools.match_url(&tab.url)
             };
 
             let effective = match custom_pack {
                 Some(pack) if pack.mode == SiteToolMode::UseCustom && !pack.tools.is_empty() => {
+                    let scope = pack.scope_key();
                     if !tab.native_tools.is_empty() {
-                        native_available_origin = Some((origin.clone(), tab.native_tools.len()));
+                        native_available_origin = Some((scope.clone(), tab.native_tools.len()));
                     }
                     pack.tools
                         .iter()
-                        .map(|spec| spec.to_descriptor(&origin))
+                        .map(|spec| spec.to_descriptor(&scope))
                         .collect()
                 }
                 _ => tab.native_tools.clone(),
@@ -3475,10 +3538,11 @@ impl BrowserApp {
 
     fn reconcile_tabs_for_origin(
         &mut self,
-        origin: &str,
+        scope: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (target_origin, _) = storage::split_scope_key(scope);
         let matching: Vec<TabId> = self
             .tabs
             .iter()
@@ -3488,8 +3552,8 @@ impl BrowserApp {
                 } else {
                     ""
                 };
-                tab_origin.eq_ignore_ascii_case(origin)
-                    || origin_from_url(&t.url).eq_ignore_ascii_case(origin)
+                tab_origin.eq_ignore_ascii_case(&target_origin)
+                    || origin_from_url(&t.url).eq_ignore_ascii_case(&target_origin)
             })
             .map(|t| t.id)
             .collect();
@@ -3569,22 +3633,18 @@ impl BrowserApp {
             return;
         }
 
-        let origin = if !tab.origin.is_empty() {
-            tab.origin.clone()
-        } else {
-            origin_from_url(&tab.url)
-        };
+        let site_scope = self.tab_site_scope(&tab);
         self.inspector_open = true;
         self.inspector_tab = InspectorTab::Agent;
 
         let prompt = match refine_tool_name {
             Some(tool_name) => format!(
-                "Inspect the active page ({} — {}) using `browser_inspect_dom` and read `browser_get_authoring_skill` (which includes both the Global Skill and any Per-Site Skill). Then fix or improve the cached custom WebMCP tool `{tool_name}` (adding batch support if helpful) using `browser_save_custom_tools` and verify it live. Use `browser_propose_skill_update` with `scope: \"site\"` for site-specific schemas/workflows or `scope: \"global\"` for reusable cross-site patterns.",
-                tab.title, origin
+                "Inspect the active page ({} — scope `{}`) using `browser_inspect_dom` and read `browser_get_authoring_skill` (which includes both the Global Skill and any Per-Site Skill for this scope). Then fix or improve the cached custom WebMCP tool `{tool_name}` (adding batch support if helpful) using `browser_save_custom_tools` and verify it live. Use `browser_propose_skill_update` with `scope: \"site\"` for site-specific schemas/workflows or `scope: \"global\"` for reusable cross-site patterns.",
+                tab.title, site_scope
             ),
             None => format!(
-                "This site ({} — {}) has no native WebMCP tools. First read `browser_get_authoring_skill` (Global + Per-Site skill), then analyze the live page with `browser_inspect_dom` and design clean, reusable custom WebMCP tools (read-only state tools, focused action tools, AND batch/compound tools where repeated sequential actions make sense). Save them via `browser_save_custom_tools`, immediately test them live once approved, and propose useful lessons via `browser_propose_skill_update` (`scope: \"site\"` for site-specific quirks/strategy, `scope: \"global\"` for generalizable cross-site patterns).",
-                tab.title, origin
+                "This page ({} — scope `{}`) has no native WebMCP tools. First read `browser_get_authoring_skill` (Global + Per-Site skill), then analyze the live page with `browser_inspect_dom` and design clean, reusable custom WebMCP tools (read-only state tools, focused action tools, AND batch/compound tools where repeated sequential actions make sense). If this host runs multiple distinct web apps under different path prefixes (and isn't already path-scoped), pass `pathPrefix` to `browser_save_custom_tools` and `browser_propose_skill_update`. Save via `browser_save_custom_tools`, immediately test them live once approved, and propose useful lessons via `browser_propose_skill_update` (`scope: \"site\"` for site-specific quirks/strategy, `scope: \"global\"` for generalizable cross-site patterns).",
+                tab.title, site_scope
             ),
         };
         self.send_agent_prompt(Some(prompt), window, cx);
@@ -3680,21 +3740,17 @@ impl BrowserApp {
             }
             return;
         }
-        let origin = if !tab.origin.is_empty() {
-            tab.origin.clone()
-        } else {
-            origin_from_url(&tab.url)
-        };
+        let site_scope = self.tab_site_scope(tab);
         let Some(spec) = self
             .custom_tools
-            .get(&origin)
+            .match_url(&tab.url)
             .filter(|p| p.mode == SiteToolMode::UseCustom)
             .and_then(|p| p.tools.iter().find(|t| t.name == tool_name))
             .cloned()
         else {
             if let Some(tx) = response_tx {
                 let _ = tx.send(Err(format!(
-                    "Custom tool '{tool_name}' is not active for {origin}."
+                    "Custom tool '{tool_name}' is not active for {site_scope}."
                 )));
             }
             return;
@@ -4603,8 +4659,25 @@ impl BrowserApp {
                 }
             }
             HostEvent::SourceChanged { tab_id, url } => {
+                let scope_changed = if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+                    let old_scope = self.tab_site_scope(tab);
+                    let new_pack_scope = if !tab.is_inprivate {
+                        self.custom_tools.match_url(&url).map(|p| p.scope_key())
+                    } else {
+                        None
+                    };
+                    let new_scope = new_pack_scope
+                        .unwrap_or_else(|| storage::default_site_scope_from_url(&url));
+                    !old_scope.eq_ignore_ascii_case(&new_scope)
+                } else {
+                    false
+                };
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.url = url.clone();
+                    let new_origin = origin_from_url(&url);
+                    if !new_origin.is_empty() {
+                        tab.origin = new_origin;
+                    }
                 }
                 if tab_id == self.active_tab_id {
                     self.url_input.update(cx, |s, cx| {
@@ -4612,7 +4685,11 @@ impl BrowserApp {
                     });
                 }
                 self.save_session();
-                self.sync_mcp_hub();
+                if scope_changed {
+                    self.reconcile_tab_tools(tab_id, window, cx);
+                } else {
+                    self.sync_mcp_hub();
+                }
             }
             HostEvent::TitleChanged { tab_id, title } => {
                 let mut updated: Option<(String, String, bool)> = None;
@@ -8121,20 +8198,10 @@ impl BrowserApp {
         let native_tools_count = tab.map_or(0, |t| t.native_tools.len());
         let is_inprivate_tab = tab.is_some_and(|t| t.is_inprivate);
         let is_new_tab = tab.is_none_or(|t| t.is_new_tab());
-        let tab_origin = tab
-            .map(|t| {
-                if !t.origin.is_empty() {
-                    t.origin.clone()
-                } else {
-                    origin_from_url(&t.url)
-                }
-            })
-            .unwrap_or_default();
-        let custom_pack = if !is_inprivate_tab && !tab_origin.is_empty() {
-            self.custom_tools.get(&tab_origin).cloned()
-        } else {
-            None
-        };
+        let tab_origin = tab.map(|t| self.tab_site_scope(t)).unwrap_or_default();
+        let custom_pack = tab
+            .filter(|t| !t.is_inprivate && !t.url.is_empty())
+            .and_then(|t| self.custom_tools.match_url(&t.url).cloned());
         let custom_active = custom_pack
             .as_ref()
             .is_some_and(|p| p.mode == SiteToolMode::UseCustom && !p.tools.is_empty());
@@ -8535,7 +8602,13 @@ impl BrowserApp {
                             .xsmall()
                             .text_color(theme.warning),
                     )
-                    .child(div().truncate().child(format!("Custom tools by {author}"))),
+                    .child(div().truncate().child({
+                        let (_, prefix) = storage::split_scope_key(origin);
+                        match prefix {
+                            Some(p) => format!("Custom tools by {author} · {p}"),
+                            None => format!("Custom tools by {author}"),
+                        }
+                    })),
             )
             .child(
                 div()
@@ -10195,13 +10268,7 @@ impl BrowserApp {
                 let active_tab_origin = self
                     .active_tab()
                     .filter(|t| !t.is_inprivate && !t.is_new_tab())
-                    .map(|t| {
-                        if !t.origin.is_empty() {
-                            t.origin.clone()
-                        } else {
-                            origin_from_url(&t.url)
-                        }
-                    })
+                    .map(|t| self.tab_site_scope(t))
                     .filter(|o| o.starts_with("http://") || o.starts_with("https://"));
 
                 div()
@@ -10483,13 +10550,14 @@ impl BrowserApp {
                                         )),
                                 )
                                 .children(cached_packs.into_iter().enumerate().map(|(ix, pack)| {
-                                    let origin_toggle = pack.origin.clone();
-                                    let origin_skill = pack.origin.clone();
-                                    let origin_del = pack.origin.clone();
+                                    let scope_key = pack.scope_key();
+                                    let origin_toggle = scope_key.clone();
+                                    let origin_skill = scope_key.clone();
+                                    let origin_del = scope_key.clone();
                                     let has_sk = SiteSkillStore::exists_non_empty(
                                         &storage::site_skill_path_for_origin(
                                             &self.profile_name,
-                                            &pack.origin,
+                                            &scope_key,
                                         ),
                                     );
                                     let next_mode = if pack.mode == SiteToolMode::UseCustom {
@@ -10516,7 +10584,7 @@ impl BrowserApp {
                                                         .font_medium()
                                                         .text_color(theme.foreground)
                                                         .truncate()
-                                                        .child(pack.origin.clone()),
+                                                        .child(scope_key),
                                                 )
                                                 .child(
                                                     div()
@@ -11693,18 +11761,7 @@ impl Render for BrowserApp {
 }
 
 fn origin_from_url(url: &str) -> String {
-    let trimmed = url.trim();
-    if let Some(idx) = trimmed.find("://") {
-        let after_scheme = &trimmed[idx + 3..];
-        let host_end = after_scheme
-            .find(['/', '?', '#'])
-            .unwrap_or(after_scheme.len());
-        let host = &after_scheme[..host_end];
-        if !host.is_empty() {
-            return format!("{}://{}", &trimmed[..idx], host);
-        }
-    }
-    String::new()
+    storage::origin_from_url(url)
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

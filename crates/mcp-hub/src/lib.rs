@@ -88,6 +88,7 @@ pub struct BrowserSnapshot {
     pub active_url: String,
     pub active_title: String,
     pub active_origin: String,
+    pub active_site_scope: String,
     pub active_has_site_skill: bool,
     pub active_tools: Vec<ToolDescriptor>,
     pub tabs: Vec<TabSummary>,
@@ -102,6 +103,7 @@ impl Default for BrowserSnapshot {
             active_url: String::new(),
             active_title: String::new(),
             active_origin: String::new(),
+            active_site_scope: String::new(),
             active_has_site_skill: false,
             active_tools: Vec::new(),
             tabs: Vec::new(),
@@ -148,12 +150,14 @@ pub enum McpCommand {
     },
     SaveCustomTools {
         tab_id: TabId,
+        path_prefix: Option<String>,
         replace_all: bool,
         tools: Vec<CustomToolSpec>,
         response_tx: oneshot::Sender<Result<String, String>>,
     },
     DeleteCustomTools {
         tab_id: TabId,
+        path_prefix: Option<String>,
         tool_name: Option<String>,
         response_tx: oneshot::Sender<Result<String, String>>,
     },
@@ -168,6 +172,7 @@ pub enum McpCommand {
     ProposeSkillUpdate {
         tab_id: Option<TabId>,
         scope: SkillScope,
+        path_prefix: Option<String>,
         title: String,
         rationale: String,
         rule_markdown: String,
@@ -923,11 +928,17 @@ async fn execute_tool_shared(
             let snap = shared.snapshot.read().expect("snapshot lock poisoned").clone();
             let active_exposed = snap.tabs.iter().any(|t| t.id == snap.active_tab);
             let has_custom = active_exposed && snap.active_tools.iter().any(|t| t.source.is_custom());
+            let active_scope = if !snap.active_site_scope.is_empty() {
+                snap.active_site_scope.as_str()
+            } else {
+                snap.active_origin.as_str()
+            };
             let payload = serde_json::json!({
                 "activeTab": if active_exposed { serde_json::json!(snap.active_tab) } else { Value::Null },
                 "title": if active_exposed { snap.active_title.as_str() } else { "" },
                 "url": if active_exposed { snap.active_url.as_str() } else { "" },
                 "origin": if active_exposed { snap.active_origin.as_str() } else { "" },
+                "siteScope": if active_exposed { active_scope } else { "" },
                 "inPrivateActive": !active_exposed && !snap.tabs.is_empty(),
                 "exposurePolicy": snap.exposure_policy,
                 "toolMode": if has_custom { "custom" } else { "native" },
@@ -1213,6 +1224,10 @@ async fn execute_tool_shared(
         }
         "browser_save_custom_tools" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
+            let path_prefix = args
+                .get("pathPrefix")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let replace_all = args
                 .get("replaceAll")
                 .and_then(|v| v.as_bool())
@@ -1229,6 +1244,7 @@ async fn execute_tool_shared(
                 .cmd_tx
                 .send(McpCommand::SaveCustomTools {
                     tab_id,
+                    path_prefix,
                     replace_all,
                     tools: parsed,
                     response_tx,
@@ -1243,6 +1259,10 @@ async fn execute_tool_shared(
         }
         "browser_delete_custom_tools" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
+            let path_prefix = args
+                .get("pathPrefix")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let tool_name = args
                 .get("toolName")
                 .and_then(|v| v.as_str())
@@ -1253,6 +1273,7 @@ async fn execute_tool_shared(
                 .cmd_tx
                 .send(McpCommand::DeleteCustomTools {
                     tab_id,
+                    path_prefix,
                     tool_name,
                     response_tx,
                 })
@@ -1316,6 +1337,10 @@ async fn execute_tool_shared(
             } else {
                 None
             };
+            let path_prefix = args
+                .get("pathPrefix")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let title = args
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -1348,6 +1373,7 @@ async fn execute_tool_shared(
                 .send(McpCommand::ProposeSkillUpdate {
                     tab_id,
                     scope,
+                    path_prefix,
                     title,
                     rationale,
                     rule_markdown,
@@ -1621,13 +1647,17 @@ fn builtin_browser_tools() -> Vec<Tool> {
                 "type": "integer",
                 "description": "Optional numeric tab ID (defaults to active tab)"
             },
+            "pathPrefix": {
+                "type": "string",
+                "description": "Optional URL path prefix to isolate tools on multi-app origins (e.g. '/document' vs '/spreadsheets', or '/crm'). Omit to use the automatic siteScope (known multi-app origins like docs.google.com/document and docs.google.com/spreadsheets are auto-scoped); pass '' for whole-origin."
+            },
             "replaceAll": {
                 "type": "boolean",
-                "description": "If true, replace all existing custom tools for this origin; otherwise upsert by tool name (default false)"
+                "description": "If true, replace all existing custom tools for this site scope; otherwise upsert by tool name (default false)"
             },
             "tools": {
                 "type": "array",
-                "description": "Custom WebMCP tools to cache for this site's origin (requires user approval)",
+                "description": "Custom WebMCP tools to cache for this site scope (requires user approval)",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -1664,9 +1694,13 @@ fn builtin_browser_tools() -> Vec<Tool> {
                 "type": "integer",
                 "description": "Optional numeric tab ID (defaults to active tab)"
             },
+            "pathPrefix": {
+                "type": "string",
+                "description": "Optional URL path prefix override; omit to target the active tab's matched siteScope"
+            },
             "toolName": {
                 "type": "string",
-                "description": "Optional single custom tool name to remove; omit to delete all custom tools cached for this origin"
+                "description": "Optional single custom tool name to remove; omit to delete all custom tools cached for this site scope"
             }
         }
     })));
@@ -1704,6 +1738,10 @@ fn builtin_browser_tools() -> Vec<Tool> {
             "tabId": {
                 "type": "integer",
                 "description": "Optional numeric tab ID when scope is 'site' (defaults to active tab)"
+            },
+            "pathPrefix": {
+                "type": "string",
+                "description": "Optional URL path prefix when scope is 'site' (e.g. '/spreadsheets' or '/crm'); omit to use the active tab's automatic siteScope"
             },
             "title": {
                 "type": "string",
@@ -1986,6 +2024,7 @@ mod tests {
             active_url: "http://127.0.0.1:9999/".into(),
             active_title: "Store".into(),
             active_origin: "http://127.0.0.1:9999".into(),
+            active_site_scope: "http://127.0.0.1:9999".into(),
             active_has_site_skill: false,
             active_tools: vec![t1.clone()],
             tabs: Vec::new(),
@@ -2081,6 +2120,7 @@ mod tests {
             active_url: "https://example.com/".into(),
             active_title: "Example".into(),
             active_origin: "https://example.com".into(),
+            active_site_scope: "https://example.com".into(),
             active_has_site_skill: false,
             active_tools: Vec::new(),
             tabs: vec![
