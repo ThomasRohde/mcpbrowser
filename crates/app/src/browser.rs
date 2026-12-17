@@ -291,6 +291,20 @@ enum PendingApprovalAction {
     },
 }
 
+impl PendingApprovalAction {
+    /// True when the waiting tool call is gone (it timed out or the agent turn was
+    /// stopped), so approving it must not run anything.
+    fn is_abandoned(&self) -> bool {
+        match self {
+            PendingApprovalAction::WebMcp { response_tx } => response_tx.is_closed(),
+            PendingApprovalAction::Cdp { response_tx, .. }
+            | PendingApprovalAction::SaveCustomTools { response_tx, .. }
+            | PendingApprovalAction::DeleteCustomTools { response_tx, .. }
+            | PendingApprovalAction::SkillUpdate { response_tx, .. } => response_tx.is_closed(),
+        }
+    }
+}
+
 struct PendingApproval {
     call_id: String,
     tab_id: TabId,
@@ -4197,6 +4211,15 @@ impl BrowserApp {
         self.sync_taskbar_attention(false);
     }
 
+    /// Drop approval cards whose tool call is gone (timed out or stopped).
+    fn prune_abandoned_approvals(&mut self) {
+        let before = self.pending_approvals.len();
+        self.pending_approvals.retain(|a| !a.action.is_abandoned());
+        if self.pending_approvals.len() != before {
+            self.sync_taskbar_attention(false);
+        }
+    }
+
     fn resolve_approval(
         &mut self,
         call_id: &str,
@@ -4213,6 +4236,22 @@ impl BrowserApp {
             return;
         };
         let req = self.pending_approvals.remove(pos);
+
+        if req.action.is_abandoned() {
+            self.sync_taskbar_attention(false);
+            if approve {
+                self.set_status_toast(
+                    format!(
+                        "'{}' was already cancelled or timed out, so nothing ran",
+                        req.tool_name
+                    ),
+                    true,
+                    cx,
+                );
+            }
+            cx.notify();
+            return;
+        }
 
         if approve {
             // Global skill updates are profile-wide (not bound to a tab origin).
@@ -4808,6 +4847,8 @@ impl BrowserApp {
                 }
             }
             AgentEvent::TurnCompleted { .. } => {
+                // A stopped turn drops its waiting tool call; clear its approval card.
+                self.prune_abandoned_approvals();
                 self.agent_busy = false;
                 self.agent_status = self
                     .agent_connected_name
