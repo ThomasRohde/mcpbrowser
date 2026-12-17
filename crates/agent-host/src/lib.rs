@@ -1379,12 +1379,6 @@ fn spawn_direct_api_session(
                             let args_val: Value = serde_json::from_str(raw_args)
                                 .unwrap_or_else(|_| serde_json::json!({}));
 
-                            let _ = ev_tx.send(AgentEvent::ToolCallStarted {
-                                tool_call_id: call_id.clone(),
-                                title: fn_name.clone(),
-                                name: Some(fn_name.clone()),
-                            });
-
                             // Skip remaining tool calls once the user pressed Stop, but still
                             // answer each call id so the next request stays valid.
                             if cancelled {
@@ -1395,6 +1389,12 @@ fn spawn_direct_api_session(
                                 }));
                                 continue;
                             }
+
+                            let _ = ev_tx.send(AgentEvent::ToolCallStarted {
+                                tool_call_id: call_id.clone(),
+                                title: fn_name.clone(),
+                                name: Some(fn_name.clone()),
+                            });
 
                             // Race the tool call against Stop, so a call that waits for an
                             // approval (possibly with no timeout) never blocks the turn.
