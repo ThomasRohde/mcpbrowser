@@ -1,6 +1,8 @@
 //! Local Streamable HTTP & stdio-bridge MCP server exposing WebView2 WebMCP tools
 //! to both embedded agents and external MCP clients (e.g., Antigravity, Claude Desktop).
 
+mod output;
+
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -13,6 +15,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use output::ToolOutput;
 use rmcp::ErrorData as McpError;
 use rmcp::ServiceExt as _;
 use rmcp::handler::server::ServerHandler;
@@ -30,7 +33,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 use webmcp_protocol::{
-    CookieSpec, CustomToolSpec, TabId, ToolContentBlock, ToolDescriptor, ToolInvocationResult,
+    CookieSpec, CustomToolSpec, TabId, ToolDescriptor, ToolInvocationResult,
 };
 
 /// Controls which open tabs' WebMCP tools are exposed to connected agents.
@@ -116,6 +119,8 @@ impl Default for BrowserSnapshot {
 
 /// Commands dispatched from an MCP client or Direct LLM runner into the GPUI browser UI.
 pub enum McpCommand {
+    /// A client cancelled or timed out. Drop only cards whose receivers are gone.
+    PruneAbandonedApprovals,
     InvokePageTool {
         call_id: String,
         tab_id: TabId,
@@ -210,9 +215,13 @@ async fn await_with_approval_timeout<T>(
 ) -> Result<Result<T, oneshot::error::RecvError>, String> {
     match shared.approval_timeout_secs.load(Ordering::Relaxed) {
         0 => Ok(rx.await),
-        secs => tokio::time::timeout(Duration::from_secs(secs), rx)
-            .await
-            .map_err(|_| approval_wait_label(secs)),
+        secs => {
+            let result = tokio::time::timeout(Duration::from_secs(secs), rx).await;
+            result.map_err(|_| {
+                let _ = shared.cmd_tx.send(McpCommand::PruneAbandonedApprovals);
+                approval_wait_label(secs)
+            })
+        }
     }
 }
 
@@ -319,7 +328,9 @@ impl McpHubHandle {
 
     /// Execute any exposed tool directly through the same router & HITL gate as MCP clients.
     pub async fn execute_tool_direct(&self, name: &str, args: Value) -> Result<String, String> {
-        execute_tool_shared(&self.shared, name, args).await
+        execute_tool_shared(&self.shared, name, args)
+            .await
+            .map(|result| result.text)
     }
 }
 
@@ -909,7 +920,7 @@ impl ServerHandler for McpHubHandler {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let name = request.name.as_ref();
         let args = request
@@ -917,8 +928,19 @@ impl ServerHandler for McpHubHandler {
             .map(Value::Object)
             .unwrap_or_else(|| serde_json::json!({}));
 
-        match execute_tool_shared(&self.shared, name, args).await {
-            Ok(text) => Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into()),
+        // The MCP client's deadline may be shorter than the user's approval
+        // timeout. Drop the waiting receiver before asking the UI to prune it.
+        let outcome = tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => None,
+            result = execute_tool_shared(&self.shared, name, args) => Some(result),
+        };
+        let result = outcome.unwrap_or_else(|| {
+            let _ = self.shared.cmd_tx.send(McpCommand::PruneAbandonedApprovals);
+            Err("Tool call cancelled by the MCP client".to_string())
+        });
+        match result {
+            Ok(output) => Ok(output.into_mcp().into()),
             Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err)]).into()),
         }
     }
@@ -960,8 +982,8 @@ async fn execute_tool_shared(
     shared: &Arc<SharedHubState>,
     name: &str,
     args: Value,
-) -> Result<String, String> {
-    match name {
+) -> Result<ToolOutput, String> {
+    let builtin = match name {
         "browser_get_page_info" => {
             let snap = shared.snapshot.read().expect("snapshot lock poisoned").clone();
             let active_exposed = snap.tabs.iter().any(|t| t.id == snap.active_tab);
@@ -993,7 +1015,7 @@ async fn execute_tool_shared(
                     Vec::new()
                 }
             });
-            return Ok(serde_json::to_string_pretty(&payload).unwrap_or_default());
+            Ok(serde_json::to_string_pretty(&payload).unwrap_or_default())
         }
         "browser_list_tabs" => {
             let tabs = shared
@@ -1002,7 +1024,7 @@ async fn execute_tool_shared(
                 .expect("snapshot lock poisoned")
                 .tabs
                 .clone();
-            return Ok(serde_json::to_string_pretty(&tabs).unwrap_or_default());
+            Ok(serde_json::to_string_pretty(&tabs).unwrap_or_default())
         }
         "browser_switch_tab" => {
             let Some(tab_num) = args.get("tabId").and_then(|v| v.as_u64()) else {
@@ -1026,11 +1048,11 @@ async fn execute_tool_shared(
                     response_tx,
                 })
                 .map_err(|_| "Browser UI is no longer running".to_string())?;
-            return match tokio::time::timeout(Duration::from_secs(10), response_rx).await {
+            match tokio::time::timeout(Duration::from_secs(10), response_rx).await {
                 Ok(Ok(Ok(msg))) => Ok(msg),
                 Ok(Ok(Err(err))) => Err(err),
                 _ => Err("Switch tab command timed out".to_string()),
-            };
+            }
         }
         "browser_navigate" => {
             let Some(url) = args.get("url").and_then(|v| v.as_str()) else {
@@ -1044,11 +1066,11 @@ async fn execute_tool_shared(
                     response_tx,
                 })
                 .map_err(|_| "Browser UI is no longer running".to_string())?;
-            return match tokio::time::timeout(Duration::from_secs(15), response_rx).await {
+            match tokio::time::timeout(Duration::from_secs(15), response_rx).await {
                 Ok(Ok(Ok(final_url))) => Ok(format!("Navigated active tab to {final_url}")),
                 Ok(Ok(Err(err))) => Err(err),
                 _ => Err("Navigation command timed out".to_string()),
-            };
+            }
         }
         "browser_read_page" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
@@ -1101,12 +1123,12 @@ async fn execute_tool_shared(
   return out;
 }})()"#
             );
-            return run_cdp_eval_string(shared, tab_id, "browser_read_page", expr).await;
+            run_cdp_eval_string(shared, tab_id, "browser_read_page", expr).await
         }
         "browser_get_selection" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
             let expr = "(window.getSelection ? window.getSelection().toString() : '')".to_string();
-            return run_cdp_eval_string(shared, tab_id, "browser_get_selection", expr).await;
+            run_cdp_eval_string(shared, tab_id, "browser_get_selection", expr).await
         }
         "browser_extract_links" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
@@ -1137,7 +1159,7 @@ async fn execute_tool_shared(
   return JSON.stringify(links, null, 2);
 }})()"#
             );
-            return run_cdp_eval_string(shared, tab_id, "browser_extract_links", expr).await;
+            run_cdp_eval_string(shared, tab_id, "browser_extract_links", expr).await
         }
         "browser_capture_screenshot" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
@@ -1166,12 +1188,12 @@ async fn execute_tool_shared(
             let decoded = base64_decode_simple(b64).map_err(|e| format!("PNG decode failed: {e}"))?;
             std::fs::write(&file_path, &decoded)
                 .map_err(|e| format!("Failed to save screenshot: {e}"))?;
-            return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            Ok(serde_json::to_string_pretty(&serde_json::json!({
                 "tabId": tab_id.0,
                 "path": file_path.display().to_string(),
                 "bytes": decoded.len(),
             }))
-            .unwrap_or_default());
+            .unwrap_or_default())
         }
         "browser_inspect_dom" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
@@ -1258,7 +1280,7 @@ async fn execute_tool_shared(
   }}, null, 2);
 }})()"#
             );
-            return run_cdp_eval_string(shared, tab_id, "browser_inspect_dom", expr).await;
+            run_cdp_eval_string(shared, tab_id, "browser_inspect_dom", expr).await
         }
         "browser_save_custom_tools" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
@@ -1288,14 +1310,14 @@ async fn execute_tool_shared(
                     response_tx,
                 })
                 .map_err(|_| "Browser UI is no longer running".to_string())?;
-            return match await_with_approval_timeout(shared, response_rx).await {
+            match await_with_approval_timeout(shared, response_rx).await {
                 Ok(Ok(Ok(msg))) => Ok(msg),
                 Ok(Ok(Err(err))) => Err(err),
                 Ok(Err(_)) => Err("Custom tool save request was cancelled".to_string()),
                 Err(wait) => Err(format!(
                     "Timed out waiting for user approval of custom tools ({wait})"
                 )),
-            };
+            }
         }
         "browser_delete_custom_tools" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
@@ -1318,14 +1340,14 @@ async fn execute_tool_shared(
                     response_tx,
                 })
                 .map_err(|_| "Browser UI is no longer running".to_string())?;
-            return match await_with_approval_timeout(shared, response_rx).await {
+            match await_with_approval_timeout(shared, response_rx).await {
                 Ok(Ok(Ok(msg))) => Ok(msg),
                 Ok(Ok(Err(err))) => Err(err),
                 Ok(Err(_)) => Err("Custom tool delete request was cancelled".to_string()),
                 Err(wait) => Err(format!(
                     "Timed out waiting for custom tool deletion approval ({wait})"
                 )),
-            };
+            }
         }
         "browser_get_authoring_skill" => {
             let tab_id = resolve_target_tab_id(shared, &args).ok();
@@ -1337,11 +1359,11 @@ async fn execute_tool_shared(
                     response_tx,
                 })
                 .map_err(|_| "Browser UI is no longer running".to_string())?;
-            return match tokio::time::timeout(Duration::from_secs(10), response_rx).await {
+            match tokio::time::timeout(Duration::from_secs(10), response_rx).await {
                 Ok(Ok(Ok(skill))) => Ok(skill),
                 Ok(Ok(Err(err))) => Err(err),
                 _ => Err("Failed to load custom tools authoring skill".to_string()),
-            };
+            }
         }
         "browser_get_site_skill" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
@@ -1353,11 +1375,11 @@ async fn execute_tool_shared(
                     response_tx,
                 })
                 .map_err(|_| "Browser UI is no longer running".to_string())?;
-            return match tokio::time::timeout(Duration::from_secs(10), response_rx).await {
+            match tokio::time::timeout(Duration::from_secs(10), response_rx).await {
                 Ok(Ok(Ok(skill))) => Ok(skill),
                 Ok(Ok(Err(err))) => Err(err),
                 _ => Err("Failed to load per-site skill".to_string()),
-            };
+            }
         }
         "browser_propose_skill_update" => {
             let scope = match args
@@ -1422,20 +1444,27 @@ async fn execute_tool_shared(
                     response_tx,
                 })
                 .map_err(|_| "Browser UI is no longer running".to_string())?;
-            return match await_with_approval_timeout(shared, response_rx).await {
+            match await_with_approval_timeout(shared, response_rx).await {
                 Ok(Ok(Ok(msg))) => Ok(msg),
                 Ok(Ok(Err(err))) => Err(err),
                 Ok(Err(_)) => Err("Skill update proposal was cancelled".to_string()),
                 Err(wait) => Err(format!(
                     "Timed out waiting for user approval of skill update ({wait})"
                 )),
-            };
+            }
         }
-        _ => {}
-    }
+        _ => return execute_page_tool(shared, name, args).await,
+    };
+    builtin.map(ToolOutput::plain)
+}
 
+async fn execute_page_tool(
+    shared: &Arc<SharedHubState>,
+    name: &str,
+    args: Value,
+) -> Result<ToolOutput, String> {
     // Resolve target tab + WebMCP tool (either active tab or namespaced background tab)
-    let (tab_id, actual_tool_name, origin, read_only_hint) = {
+    let (tab_id, actual_tool_name, origin, read_only_hint, has_schema) = {
         let guard = shared.snapshot.read().expect("snapshot lock poisoned");
         if let Some(found) = guard.active_tools.iter().find(|t| t.name == name) {
             (
@@ -1443,6 +1472,7 @@ async fn execute_tool_shared(
                 found.name.clone(),
                 found.origin.clone(),
                 found.is_read_only(),
+                found.output_schema.is_some(),
             )
         } else if guard.exposure_policy == TabExposurePolicy::AllTabsNamespaced {
             let Some((target_tab_id, raw_tool_name)) = parse_namespaced_tool(name) else {
@@ -1465,6 +1495,7 @@ async fn execute_tool_shared(
                 found.name.clone(),
                 found.origin.clone(),
                 found.is_read_only(),
+                found.output_schema.is_some(),
             )
         } else {
             return Err(format!(
@@ -1491,36 +1522,7 @@ async fn execute_tool_shared(
         .map_err(|_| "Browser UI is no longer running".to_string())?;
 
     match await_with_approval_timeout(shared, response_rx).await {
-        Ok(Ok(Ok(res))) => {
-            let mut parts = Vec::new();
-            for block in &res.content {
-                match block {
-                    ToolContentBlock::Text { text } => parts.push(text.clone()),
-                    ToolContentBlock::Json { data } => {
-                        parts.push(
-                            serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string()),
-                        );
-                    }
-                }
-            }
-            if parts.is_empty() {
-                if let Some(err) = &res.error {
-                    parts.push(err.clone());
-                } else if let Some(raw) = &res.raw_result {
-                    parts.push(
-                        serde_json::to_string_pretty(raw).unwrap_or_else(|_| raw.to_string()),
-                    );
-                } else {
-                    parts.push("OK".to_string());
-                }
-            }
-            let joined = parts.join("\n");
-            if res.ok {
-                Ok(joined)
-            } else {
-                Err(joined)
-            }
-        }
+        Ok(Ok(Ok(res))) => ToolOutput::page(res, has_schema),
         Ok(Ok(Err(err))) => Err(err),
         Ok(Err(_)) => Err("Tool call was cancelled before completing".to_string()),
         Err(wait) => Err(format!(

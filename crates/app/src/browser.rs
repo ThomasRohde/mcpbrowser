@@ -3591,6 +3591,10 @@ impl BrowserApp {
                     cx.notify();
                 }
             }
+            McpCommand::PruneAbandonedApprovals => {
+                self.prune_abandoned_approvals();
+                cx.notify();
+            }
             McpCommand::InvokePageTool {
                 call_id,
                 tab_id,
@@ -3600,6 +3604,9 @@ impl BrowserApp {
                 read_only_hint,
                 response_tx,
             } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 let Some(target_tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
                     let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
                     return;

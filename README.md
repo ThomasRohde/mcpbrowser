@@ -8,7 +8,7 @@
 
 Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** (reusing the system Evergreen runtime — no bundled Chromium).
 
-[![Release v1.6.0](https://img.shields.io/badge/Release-v1.6.0-22C55E)](#windows-installer--release)
+[![Release v1.6.1](https://img.shields.io/badge/Release-v1.6.1-22C55E)](#windows-installer--release)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white)](#windows-installer--release)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white)](#building-from-source)
 [![GPUI + gpui-kit](https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit%201.0-3B82F6)](#architecture)
@@ -63,6 +63,8 @@ Inspect imperative and declarative WebMCP tools on any site (or open the bundled
 In **Tools → Form**, enter a value in each field. For a **JSON array** such as `partIds`, paste `["pump","candle"]`. For a **JSON object**, paste the object itself, for example `{"offset":[1,2],"enabled":false}`. Use **JSON** to inspect or edit the complete argument object. If a property has no matching form field, the editor keeps the original JSON and tells you which property needs attention.
 
 The runner fills in required samples and schema defaults. Leave other optional fields blank or choose **Unset** to omit them. Enter `[]`, `{}`, `0` or `false` when you intend to send that value. Form checks JSON syntax and the declared array or object shape before calling the tool. The page checks nested constraints and tool-specific rules.
+
+**Using an MCP client.** Some sites register tools only after you grant access in the current tab. In RG Machines, open **Site tools** and choose **Allow site tools**. A tool with an `outputSchema` now returns its JSON object as `structuredContent` alongside text. If a write times out, check the page state before retrying. A cancelled request can no longer be approved, but a completed edit may already be visible.
 
 ![WebMCP Tools Inspector](docs/screenshots/tools-inspector.png)
 
@@ -202,7 +204,7 @@ mcpbrowser/
 `mcpbrowser` reuses the **system Microsoft Edge WebView2 Evergreen Runtime** (pre-installed on Windows 11 and modern Windows 10), keeping the installer lightweight (~12 MB) with zero bundled Chromium. The installer also bundles `extensions/edge-handoff/` cleanly without requiring administrator privileges.
 
 ### Download from GitHub Releases
-Grab `mcpbrowser-Setup-1.0.0-x64.exe` (installer) or standalone portable `mcpbrowser.exe` plus `SHA256SUMS.txt` from the **Releases** page.
+Grab the [current Windows installer](https://github.com/ThomasRohde/mcpbrowser/releases/latest) or standalone portable `mcpbrowser.exe` plus `SHA256SUMS.txt` from the **Releases** page.
 
 ### Build the Windows Installer Locally
 Prerequisites: Rust toolchain (edition 2024), Windows SDK (`rc.exe`), and [Inno Setup 6](https://jrsoftware.org/isinfo.php).
