@@ -8,6 +8,7 @@ mod settings;
 mod storage;
 mod theme;
 mod updater;
+mod url_suggest;
 mod webview_element;
 
 use std::sync::Arc;

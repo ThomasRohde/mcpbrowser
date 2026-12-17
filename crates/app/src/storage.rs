@@ -452,6 +452,20 @@ impl HistoryStore {
         matches.into_iter().take(limit).collect()
     }
 
+    /// Remove one URL from history. Returns true when it was there.
+    pub fn remove(&mut self, url: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.url != url);
+        self.entries.len() != before
+    }
+
+    /// Remove all history. Returns how many entries were removed.
+    pub fn clear(&mut self) -> usize {
+        let removed = self.entries.len();
+        self.entries.clear();
+        removed
+    }
+
     fn trim(&mut self) {
         if self.entries.len() > 5000 {
             self.entries
@@ -1148,6 +1162,12 @@ mod tests {
         assert_eq!(top[0].url, "https://github.com");
         assert_eq!(top[0].visit_count, 2);
         assert_eq!(top[0].title, "GitHub Home");
+
+        assert!(store.remove("https://docs.rs"));
+        assert!(!store.remove("https://docs.rs"));
+        assert_eq!(store.entries.len(), 1);
+        assert_eq!(store.clear(), 1);
+        assert!(store.entries.is_empty());
     }
 
     #[test]
