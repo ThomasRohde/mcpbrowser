@@ -193,6 +193,10 @@ pub(crate) fn spawn_claude_cli_session(
                         if let Some(p) = process.take() {
                             p.kill().await;
                         }
+                        let _ = ev_tx.send(AgentEvent::SelectorsUpdated(claude_cli_selectors(
+                            &options.model,
+                            &options.effort,
+                        )));
                     }
                     continue;
                 }
@@ -323,6 +327,9 @@ pub(crate) fn spawn_claude_cli_session(
                         Some(SessionCommand::SetConfigOption { config_id, value_id }) => {
                             if options.apply(&config_id, &value_id) {
                                 restart_after_turn = true;
+                                let _ = ev_tx.send(AgentEvent::SelectorsUpdated(
+                                    claude_cli_selectors(&options.model, &options.effort),
+                                ));
                             }
                         }
                         Some(SessionCommand::Prompt { .. })

@@ -8,7 +8,7 @@
 
 Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** (reusing the system Evergreen runtime — no bundled Chromium).
 
-[![Release v1.5.1](https://img.shields.io/badge/Release-v1.5.1-22C55E)](#windows-installer--release)
+[![Release v1.5.2](https://img.shields.io/badge/Release-v1.5.2-22C55E)](#windows-installer--release)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white)](#windows-installer--release)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white)](#building-from-source)
 [![GPUI + gpui-kit](https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit%201.0-3B82F6)](#architecture)
@@ -91,6 +91,20 @@ Inspect imperative and declarative WebMCP tools on any site (or open the bundled
 - **Native Webpage Right-Click AI Menu:** Right-click any text selection or webpage to choose **Ask AI Agent about selection** or **Summarize page with AI Agent**.
 - **`@tab` Multi-Tab Context & Persistent Chat History:** Attach multiple open tabs from the composer `+` menu for cross-tab comparisons, and resume saved per-profile chats from the Agent header or `Ctrl+K`.
 - **Human-in-the-Loop (HITL) Safety & Origin Memory:** Mutating WebMCP tools show inline approval cards (**Allow Once**, **Always Allow Origin**, **Deny**, **Block Origin**) persisted per profile, with optional auto-approval for `readOnlyHint: true` tools.
+
+### Using Codex
+
+MCPBrowser prefers `codex-acp` and points it at your installed Codex CLI. Set `CODEX_PATH` to an absolute path to the native executable to override discovery. With only the adapter installed, its bundled runtime is used. With only Codex installed, `codex exec` runs in a read-only sandbox and cannot request elevated local access. Browser tools have their own approval policy.
+
+Check the CLI version and sign-in method in the agent header and select a model in the composer. If Codex rejects a model, select another and use **Restore prompt** to review the request before sending it again. **Reconnect** starts a fresh session. Neither action replays previous tool calls.
+
+ACP permission cards apply to one request. Closing the session or stopping the turn declines outstanding cards. Website approval preferences are separate.
+
+To run the opt-in integration checks, install both tools, sign in with Codex, then run the following command. The tests use your account and consume model usage. They start a local MCP hub with a synthetic tab, check a greeting, retrieve the random tab title, verify recall and stop a running turn.
+
+```sh
+cargo test -p agent-host live_codex -- --ignored --nocapture --test-threads=1
+```
 
 ### Dual-Mode WebMCP Runtime (`webmcp-bridge-js` + `webview-host`)
 - **Current W3C Draft Imperative API:** `document.modelContext.registerTool(..., { signal })`, `waitForToolsUntil`, `outputSchema`, `annotations.readOnlyHint`, and `client.requestUserInteraction(...)` HITL callbacks.

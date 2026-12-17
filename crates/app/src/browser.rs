@@ -576,6 +576,7 @@ pub struct BrowserApp {
     agent_status: String,
     agent_connected_name: Option<String>,
     agent_selectors: Vec<SessionSelector>,
+    agent_permissions: Vec<(Uuid, String, oneshot::Sender<bool>)>,
     agent_busy: bool,
     queued_prompt: Option<String>,
     last_user_prompt: Option<String>,
@@ -1012,6 +1013,7 @@ impl BrowserApp {
             agent_status: "Offline".to_string(),
             agent_connected_name: None,
             agent_selectors: Vec::new(),
+            agent_permissions: Vec::new(),
             agent_busy: false,
             queued_prompt: None,
             last_user_prompt: None,
@@ -1090,7 +1092,7 @@ impl BrowserApp {
         if !self.settings.agent_attention_taskbar {
             return TaskbarAttention::None;
         }
-        let pending_count = self.pending_approvals.len()
+        let pending_count = self.pending_approvals.len() + self.agent_permissions.len()
             + self.tabs.iter().filter(|t| t.pending_hitl.is_some()).count();
         if pending_count > 0 {
             TaskbarAttention::ApprovalNeeded(pending_count)
@@ -1781,17 +1783,11 @@ impl BrowserApp {
         choice_name: String,
         cx: &mut Context<Self>,
     ) {
+        if self.agent_busy {
+            self.set_status_toast("Wait for the current turn to finish", false, cx);
+            return;
+        }
         if let Some(handle) = &self.agent_session {
-            if is_mode {
-                handle.set_mode(choice_id.clone());
-            } else {
-                handle.set_config_option(config_id.clone(), choice_id.clone());
-            }
-            for sel in &mut self.agent_selectors {
-                if (is_mode && sel.is_mode) || (!is_mode && sel.config_id == config_id) {
-                    sel.current_id = choice_id.clone();
-                }
-            }
             // Remember Claude Code CLI picks for the next session.
             if !is_mode
                 && self.settings.selected_agent == AgentKind::ClaudeCode
@@ -1799,8 +1795,33 @@ impl BrowserApp {
             {
                 self.save_settings();
             }
-            self.set_status_toast(format!("Switched to {choice_name}"), false, cx);
+            if is_mode {
+                handle.set_mode(choice_id);
+            } else {
+                handle.set_config_option(config_id, choice_id);
+            }
+            self.set_status_toast(format!("Requesting {choice_name}"), false, cx);
         }
+    }
+
+    fn answer_agent_permission(&mut self, id: Uuid, allow: bool, cx: &mut Context<Self>) {
+        if let Some(index) = self.agent_permissions.iter().position(|(key, _, _)| *key == id) {
+            let (_, _, reply) = self.agent_permissions.remove(index);
+            let _ = reply.send(allow);
+            self.sync_taskbar_attention(false);
+            cx.notify();
+        }
+    }
+
+    fn stop_agent_turn(&mut self, cx: &mut Context<Self>) {
+        self.agent_permissions.clear();
+        if self.queued_prompt.take().is_some() {
+            self.agent_busy = false;
+        } else if let Some(handle) = &self.agent_session {
+            handle.cancel_turn();
+        }
+        self.sync_taskbar_attention(false);
+        cx.notify();
     }
 
     fn focus_url_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2100,11 +2121,7 @@ impl BrowserApp {
             return;
         }
         if self.agent_busy {
-            if let Some(handle) = &self.agent_session {
-                handle.cancel_turn();
-            }
-            self.queued_prompt = None;
-            cx.notify();
+            self.stop_agent_turn(cx);
         }
     }
 
@@ -4508,6 +4525,7 @@ impl BrowserApp {
         self.cancel_all_pending_approvals(cancel_reason);
         self.agent_connected_name = None;
         self.agent_selectors.clear();
+        self.agent_permissions.clear();
         self.agent_busy = false;
         self.queued_prompt = None;
         self.unseen_agent_completion = false;
@@ -4564,6 +4582,7 @@ impl BrowserApp {
         }
         self.agent_connected_name = None;
         self.agent_selectors.clear();
+        self.agent_permissions.clear();
         self.agent_busy = false;
 
         self.settings.custom_agent.command = self.custom_cmd_input.read(cx).value().to_string();
@@ -4588,7 +4607,6 @@ impl BrowserApp {
             custom_prof,
             direct_api,
             Some(self.settings.claude_cli.clone()),
-            true,
         ) {
             Ok((handle, mut ev_rx)) => {
                 self.agent_session = Some(handle);
@@ -4636,6 +4654,9 @@ impl BrowserApp {
             prefix.push_str("[Instructions: ");
             prefix.push_str(extra_ctx);
             prefix.push_str("]\n");
+        }
+        if self.settings.selected_agent == AgentKind::OpenAiCodex {
+            prefix.push_str(agent_host::CODEX_BROWSER_CONTEXT);
         }
         if let Some(tab) = self.active_tab() {
             let names: Vec<&str> = tab.tools.iter().map(|t| t.name.as_str()).collect();
@@ -4764,6 +4785,15 @@ impl BrowserApp {
             return;
         }
         match event {
+            AgentEvent::Permission { title, reply } => {
+                if self.agent_busy && !reply.is_closed() {
+                    self.agent_permissions.push((Uuid::new_v4(), title, reply));
+                    self.sync_taskbar_attention(true);
+                }
+            }
+            AgentEvent::Warning(text) => {
+                self.push_chat_entry(ChatEntry::Notice { text, is_error: false }, cx);
+            }
             AgentEvent::Status(msg) => {
                 self.agent_status = msg;
             }
@@ -4866,6 +4896,7 @@ impl BrowserApp {
                 }
             }
             AgentEvent::TurnCompleted { .. } => {
+                self.agent_permissions.clear();
                 // A stopped turn drops its waiting tool call; clear its approval card.
                 self.prune_abandoned_approvals();
                 self.agent_busy = false;
@@ -4885,6 +4916,8 @@ impl BrowserApp {
                 }
             }
             AgentEvent::Error(err) => {
+                self.agent_permissions.clear();
+                self.prune_abandoned_approvals();
                 self.agent_busy = false;
                 self.queued_prompt = None;
                 self.agent_status = "Error".to_string();
@@ -4905,6 +4938,8 @@ impl BrowserApp {
                 }
             }
             AgentEvent::Disconnected => {
+                self.agent_permissions.clear();
+                self.sync_taskbar_attention(false);
                 self.agent_session = None;
                 self.agent_connected_name = None;
                 self.agent_selectors.clear();
@@ -6927,7 +6962,7 @@ impl BrowserApp {
 
         let model_primary_label = model_sel
             .as_ref()
-            .and_then(|s| s.current_name().map(String::from))
+            .map(|s| s.current_name().unwrap_or("Choose model").to_string())
             .unwrap_or_else(|| selected.short_label().to_string());
         let thinking_sub_label = thinking_sel
             .as_ref()
@@ -7068,7 +7103,7 @@ impl BrowserApp {
                                         if busy {
                                             self.agent_status.clone()
                                         } else {
-                                            "Ready".to_string()
+                                            self.agent_connected_name.clone().unwrap_or_else(|| "Ready".into())
                                         }
                                     } else if is_connected {
                                         self.agent_status.clone()
@@ -7162,6 +7197,23 @@ impl BrowserApp {
                             }),
                     ),
             )
+            // Agent permissions are separate from remembered website permissions.
+            .children(self.agent_permissions.iter().map(|(key, title, _)| {
+                let id = *key;
+                div().flex().flex_col().gap_1().px_3().py_2()
+                    .child(div().text_sm().child(format!("Allow {} once?", selected.short_label())))
+                    .child(div().id(SharedString::from(format!("permission-{id}")))
+                        .max_h(px(120.)).overflow_y_scroll().text_xs().child(title.clone()))
+                    .child(div().flex().gap_2()
+                        .child(Button::new(SharedString::from(format!("deny-{id}")))
+                            .small().label("Deny").on_click(cx.listener(move |this, _, _, cx| {
+                                this.answer_agent_permission(id, false, cx);
+                            })))
+                        .child(Button::new(SharedString::from(format!("allow-{id}")))
+                            .small().primary().label("Allow once").on_click(cx.listener(move |this, _, _, cx| {
+                                this.answer_agent_permission(id, true, cx);
+                            }))))
+            }))
             // Inline HITL Approval Cards (surface above transcript when a mutating tool,
             // custom tool save, or skill update proposal needs explicit human approval)
             .when(!self.pending_approvals.is_empty(), |this| {
@@ -8000,6 +8052,7 @@ impl BrowserApp {
                                     .into_any_element()
                             }
                             ChatEntry::Notice { text, is_error } => div()
+                                .flex().flex_col().gap_1()
                                 .px_3()
                                 .py_1()
                                 .child(
@@ -8020,6 +8073,31 @@ impl BrowserApp {
                                         })
                                         .child(text),
                                 )
+                                .when(is_error && !is_busy && ix + 1 == app.chat_entries.len()
+                                    && app.settings.selected_agent == AgentKind::OpenAiCodex, |card| {
+                                    let reconnect = app_entity.clone();
+                                    let restore = app_entity.clone();
+                                    card.child(div().flex().gap_2()
+                                        .child(Button::new("codex-reconnect").xsmall().label("Reconnect")
+                                            .on_click(move |_, window, cx| {
+                                                reconnect.update(cx, |this, cx| this.connect_agent(window, cx));
+                                            }))
+                                        .when_some(app.last_user_prompt.clone(), |row, prompt| {
+                                            row.child(Button::new("codex-restore").xsmall().label("Restore prompt")
+                                                .on_click(move |_, window, cx| {
+                                                    restore.update(cx, |this, cx| {
+                                                        if this.prompt_input.read(cx).value().is_empty() {
+                                                            this.prompt_input.update(cx, |input, cx| {
+                                                                input.set_value(prompt.clone(), window, cx);
+                                                            });
+                                                            this.focus_agent_chat(window, cx);
+                                                        } else {
+                                                            this.set_status_toast("Your current draft is still in the composer", false, cx);
+                                                        }
+                                                    });
+                                                }))
+                                        }))
+                                })
                                 .into_any_element(),
                         }
                     },
@@ -8550,11 +8628,7 @@ impl BrowserApp {
                                                     .icon(IconName::Square)
                                                     .tooltip("Stop (Esc)")
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        if let Some(h) = &this.agent_session {
-                                                            h.cancel_turn();
-                                                        }
-                                                        this.queued_prompt = None;
-                                                        cx.notify();
+                                                        this.stop_agent_turn(cx);
                                                     }))
                                             } else {
                                                 Button::new("btn-send-prompt")

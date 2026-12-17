@@ -18,6 +18,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Clearer Claude Code Errors:** If Claude Code is not signed in, the chat says to run `claude` and sign in with `/login`.
 - **Tool Names:** Claude Code tool chips show `browser_navigate` instead of `mcp__mcpbrowser__browser_navigate`.
 
+## [1.5.2] - 2026-12-17
+
+### Fixed
+- Codex now uses the installed CLI with the ACP adapter when available. The agent panel shows the CLI version and sign-in method, and the composer lists available models.
+- Model errors now offer recovery options. You can reconnect or restore a prompt without replaying tool calls. Failed turns stay marked as failed even after partial output.
+- **Stop** and **Esc** now interrupt active ACP turns.
+
+### Security
+- ACP permission requests now require one-time consent. Stopping a turn or disconnecting dismisses pending requests.
+- The direct Codex CLI fallback now runs in a read-only sandbox and receives prompts through standard input.
+
 ## [1.5.1] - 2026-12-17
 
 ### Added
