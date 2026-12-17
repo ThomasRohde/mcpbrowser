@@ -8,7 +8,7 @@
 
 Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** (reusing the system Evergreen runtime — no bundled Chromium).
 
-[![Release v1.6.1](https://img.shields.io/badge/Release-v1.6.1-22C55E)](#windows-installer--release)
+[![Release v1.7.0](https://img.shields.io/badge/Release-v1.7.0-22C55E)](#windows-installer--release)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white)](#windows-installer--release)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white)](#building-from-source)
 [![GPUI + gpui-kit](https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit%201.0-3B82F6)](#architecture)
@@ -28,7 +28,7 @@ Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** 
 `mcpbrowser` is an everyday Windows browser built from the ground up for **AI-assisted browsing and WebMCP**:
 
 - **Continue seamlessly from Microsoft Edge:** Built-in Windows Primary Account SSO, 1-click Edge Bookmarks / History / DPAPI Cookie migration, JSON & Netscape `cookies.txt` import, plus a bundled Manifest V3 **Edge Companion Extension** (`extensions/edge-handoff/`) that transfers any live Edge tab — including `HttpOnly` and Edge 127+ App-Bound Encrypted (`v20`) sessions — into `mcpbrowser` in one click.
-- **Universal AI browsing & AI-Synthesized Custom WebMCP Tools:** Built-in `browser_read_page`, `browser_inspect_dom`, `browser_get_selection`, `browser_extract_links`, and `browser_capture_screenshot` tools, native right-click **"Ask AI Agent about selection"** / **"Summarize page with AI Agent"**, `@tab` multi-tab context chips, and **on-demand Custom WebMCP Tools** — ask any embedded agent to analyze a non-WebMCP site (like `play2048.co`), build & cache CSP-proof custom (including **batch**) tools per origin with mandatory code review, evolve **two-layer Global + Per-Site Skills**, and revert in 1 click whenever the site adds native WebMCP tools.
+- **Universal AI browsing & AI-Synthesized Custom WebMCP Tools:** Built-in `browser_read_page`, `browser_inspect_dom`, `browser_get_selection`, `browser_extract_links`, and `browser_capture_screenshot` tools, native right-click **"Ask AI Agent about selection"** / **"Summarize page with AI Agent"**, `@tab` multi-tab context chips, and **on-demand Custom WebMCP Tools** — ask any embedded agent to analyze a non-WebMCP site (like `play2048.co`), build & cache CSP-proof custom (including **batch**) tools per origin with mandatory code review, evolve **two-layer Global + Per-Site Skills**, and keep them as a fallback when a site adds native WebMCP tools.
 - **First-class WebMCP support:** Native `document.modelContext.registerTool(...)`, declarative `<form toolname="...">`, schema-generated Form Runner, Conformance Scorecards, and multi-tab MCP exposure for **Antigravity, GitHub Copilot, Claude Code, OpenAI Codex, the native Claude API, Direct OpenAI-compatible APIs (Gemini / OpenAI / Ollama), and Custom ACP agents**.
 - **Real daily-driver ergonomics:** Native GPUI New Tab / Start Page, Smart Omnibox (URL vs. Google / DuckDuckGo / Bing / Perplexity / Kagi), Session Restore, `Ctrl+Shift+T` closed-tab recovery, real Favicons, Audio/Mute tabs, Pinned Tabs, Per-Tab Zoom, Find in Page (`Ctrl+F`), Download Manager (`Ctrl+J`), Multi-Profile & InPrivate tabs (`Ctrl+Shift+N`).
 
@@ -98,6 +98,17 @@ The runner fills in required samples and schema defaults. Leave other optional f
 - **Native Webpage Right-Click AI Menu:** Right-click any text selection or webpage to choose **Ask AI Agent about selection** or **Summarize page with AI Agent**.
 - **`@tab` Multi-Tab Context & Persistent Chat History:** Attach multiple open tabs from the composer `+` menu for cross-tab comparisons, and resume saved per-profile chats from the Agent header or `Ctrl+K`.
 - **Human-in-the-Loop (HITL) Safety & Origin Memory:** Mutating WebMCP tools show inline approval cards (**Allow Once**, **Always Allow Origin**, **Deny**, **Block Origin**) persisted per profile, with optional auto-approval for `readOnlyHint: true` tools.
+
+### When a site has tools but the agent cannot see them
+
+1. Open the site in the tab you want the agent to use. Some sites register tools only after you grant access in that tab. On RG Machines, open **Site tools** and choose the level you need. Reloading or switching projects ends that grant.
+2. Native registrations take priority. Saved tools still work as a fallback on pages without native tools or a recognized Site tools button. Saving a pack used to select custom tools automatically, so older packs now follow this fallback rule. **Tools → Use custom** explicitly selects the saved pack for the displayed site scope. **Use native tools** archives that pack without deleting it.
+3. If the browser shows the right count and the agent has an old list, click **Rescan page WebMCP tools**. This asks connected MCP clients to refresh without reloading the page or ending a grant.
+4. Ask the agent to call `browser_get_page_info`. Check `toolMode`, `nativeToolCount`, `toolHint` and `webmcpTools`. Detecting a Site tools button does not grant access.
+5. After a reload, pass `{"waitForReady":true}`. To wait for a particular registration, use `{"waitForTool":"rg_get_context","timeoutMs":5000}`. The wait lasts up to 15 seconds and returns the current inventory with `waitTimedOut`. Refresh the client's tool list when access changes.
+6. Send arrays and objects as JSON values. An array argument such as `{"parts":[{"id":"ball"}]}` must retain its JSON type.
+
+`browser_capture_screenshot` returns the local PNG path and byte count. MCP clients also receive the PNG as an inline image unless they pass `{"includeImage":false}`. The text-only Direct LLM API loop receives file information only.
 
 ### Using Codex
 

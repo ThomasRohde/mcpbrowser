@@ -515,7 +515,7 @@ impl SavedSession {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SiteToolMode {
-    /// Custom AI-synthesized tools are active for this origin.
+    /// Use the saved tools on sites without native tools, or when explicitly selected.
     #[default]
     UseCustom,
     /// Native WebMCP tools are preferred; custom tools remain archived until re-enabled or deleted.
@@ -532,6 +532,10 @@ pub struct SiteCustomToolPack {
     pub path_prefix: Option<String>,
     #[serde(default)]
     pub mode: SiteToolMode,
+    /// Older versions set useCustom on every save. Only a deliberate user
+    /// selection should replace a site's own tools, including after a restart.
+    #[serde(default)]
+    pub prefer_custom: bool,
     #[serde(default)]
     pub created_by: String,
     pub created_at: DateTime<Utc>,
@@ -541,6 +545,12 @@ pub struct SiteCustomToolPack {
 }
 
 impl SiteCustomToolPack {
+    pub fn use_custom(&self, native_available: bool) -> bool {
+        !self.tools.is_empty()
+            && self.mode == SiteToolMode::UseCustom
+            && (self.prefer_custom || !native_available)
+    }
+
     /// Canonical scope key (e.g. `"https://docs.google.com/document"` or `"https://play2048.co"`).
     pub fn scope_key(&self) -> String {
         format_scope_key(&self.origin, self.path_prefix.as_deref())
@@ -696,6 +706,7 @@ impl CustomToolStore {
         changed
     }
 
+    /// Saving an edit preserves the user's existing tool preference.
     pub fn upsert_tools(
         &mut self,
         scope: &str,
@@ -711,7 +722,6 @@ impl CustomToolStore {
             .find(|p| Self::pack_matches_scope(p, &origin, path_prefix.as_deref()))
         {
             pack.updated_at = now;
-            pack.mode = SiteToolMode::UseCustom;
             if !created_by.trim().is_empty() {
                 pack.created_by = created_by.to_string();
             }
@@ -736,6 +746,7 @@ impl CustomToolStore {
                 origin,
                 path_prefix,
                 mode: SiteToolMode::UseCustom,
+                prefer_custom: false,
                 created_by: created_by.to_string(),
                 created_at: now,
                 updated_at: now,
@@ -754,6 +765,7 @@ impl CustomToolStore {
             .find(|p| Self::pack_matches_scope(p, &origin, path_prefix.as_deref()))
         {
             pack.mode = mode;
+            pack.prefer_custom = mode == SiteToolMode::UseCustom;
             pack.updated_at = Utc::now();
             true
         } else {
@@ -1060,6 +1072,32 @@ impl SiteSkillStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_saved_packs_yield_to_native_tools_unless_explicitly_selected() {
+        let scope = "https://example.test";
+        let mut store: CustomToolStore = serde_json::from_value(serde_json::json!({
+            "packs": [{
+                "origin":scope, "mode":"useCustom",
+                "createdAt":"2026-01-01T00:00:00Z", "updatedAt":"2026-01-01T00:00:00Z",
+                "tools":[{"name":"read_parts","description":"Inspect","inputSchema":{"type":"object"},
+                          "annotations":{}, "code":"return {};"}]
+            }]
+        })).unwrap();
+        let saved = store.get(scope).unwrap();
+        assert!(saved.use_custom(false));
+        assert!(!saved.use_custom(true));
+        let tools = saved.tools.clone();
+        store.set_mode(scope, SiteToolMode::UseCustom);
+        let mut restored: CustomToolStore = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        assert!(restored.get(scope).unwrap().use_custom(true));
+        restored.set_mode(scope, SiteToolMode::PreferNative);
+        restored.upsert_tools(scope, "agent", tools.clone(), true);
+        let archived = restored.get(scope).unwrap();
+        assert_eq!(archived.tools, tools);
+        assert!(!archived.use_custom(true));
+        assert!(!archived.use_custom(false));
+    }
 
     #[test]
     fn custom_tool_store_roundtrip_mode_and_delete() {

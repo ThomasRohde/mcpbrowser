@@ -1,6 +1,6 @@
 param(
     [switch]$CleanTarget,
-    [string]$Version = "1.6.1"
+    [string]$Version = "1.7.0"
 )
 
 $ErrorActionPreference = "Stop"
