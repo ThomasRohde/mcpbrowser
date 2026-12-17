@@ -92,6 +92,20 @@ Inspect imperative and declarative WebMCP tools on any site (or open the bundled
 - **`@tab` Multi-Tab Context & Persistent Chat History:** Attach multiple open tabs from the composer `+` menu for cross-tab comparisons, and resume saved per-profile chats from the Agent header or `Ctrl+K`.
 - **Human-in-the-Loop (HITL) Safety & Origin Memory:** Mutating WebMCP tools show inline approval cards (**Allow Once**, **Always Allow Origin**, **Deny**, **Block Origin**) persisted per profile, with optional auto-approval for `readOnlyHint: true` tools.
 
+### Using Codex
+
+MCPBrowser prefers `codex-acp` and points it at your installed Codex CLI. Set `CODEX_PATH` to an absolute path to the native executable to override discovery. With only the adapter installed, its bundled runtime is used. With only Codex installed, `codex exec` runs in a read-only sandbox and cannot request elevated local access. Browser tools have their own approval policy.
+
+Check the CLI version and sign-in method in the agent header and select a model in the composer. If Codex rejects a model, select another and use **Restore prompt** to review the request before sending it again. **Reconnect** starts a fresh session. Neither action replays previous tool calls.
+
+ACP permission cards apply to one request. Closing the session or stopping the turn declines outstanding cards. Website approval preferences are separate.
+
+To run the opt-in integration checks, install both tools, sign in with Codex, then run the following command. The tests use your account and consume model usage. They start a local MCP hub with a synthetic tab, check a greeting, retrieve the random tab title, verify recall and stop a running turn.
+
+```sh
+cargo test -p agent-host live_codex -- --ignored --nocapture --test-threads=1
+```
+
 ### Dual-Mode WebMCP Runtime (`webmcp-bridge-js` + `webview-host`)
 - **Current W3C Draft Imperative API:** `document.modelContext.registerTool(..., { signal })`, `waitForToolsUntil`, `outputSchema`, `annotations.readOnlyHint`, and `client.requestUserInteraction(...)` HITL callbacks.
 - **Toggleable Legacy Compatibility:** `navigator.modelContext` (`registerTool`, `unregisterTool`, `provideContext`, `clearContext`).
