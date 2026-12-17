@@ -162,7 +162,7 @@ fn prefix_completion(
     // `form` is a suffix of `url_lower`, which has the same byte length as `url`.
     let form_start = url.len() - form.len();
     let host_end = form.find(['/', '?', '#']).unwrap_or(form.len());
-    let mut end = if needle.len() < host_end {
+    let mut end = if needle.len() <= host_end {
         host_end
     } else {
         form.len()
@@ -397,6 +397,24 @@ mod tests {
         assert_eq!(p.inline.unwrap().url, "https://example.com/?next=/docs/");
         let p = predict(&entries, "rust.test/b", now, 8);
         assert_eq!(p.inline.unwrap().url, "https://rust.test/book/");
+    }
+
+    #[test]
+    fn fully_typed_host_does_not_complete_a_deep_link() {
+        let now = Utc::now();
+        let entries = vec![entry("https://example.com/deep/page", "Deep", 3, 1, now)];
+        assert_eq!(
+            predict(&entries, "example.co", now, 8).inline.unwrap().text,
+            "example.com"
+        );
+        assert!(predict(&entries, "example.com", now, 8).inline.is_none());
+        assert_eq!(
+            predict(&entries, "example.com/", now, 8)
+                .inline
+                .unwrap()
+                .text,
+            "example.com/deep/page"
+        );
     }
 
     #[test]
