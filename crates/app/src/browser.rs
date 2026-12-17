@@ -68,6 +68,7 @@ const CHAT_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis
 /// profiles get them too (the editable skill file is only seeded once).
 const CUSTOM_TOOL_RUNTIME_LIMITS: &str = "\n\n## Runtime Limits (enforced by mcpbrowser)\n- A custom tool runs on the page's main thread. While it runs, the page cannot draw or take input.\n- Return within about 1 s. mcpbrowser stops a custom tool after 30 s and reports an error.\n- Do not run heavy searches (for example expectimax or minimax over many moves) in one call. Keep look-ahead shallow, or do the planning yourself and send moves in small batches.\n- In loops, `await new Promise(r => setTimeout(r, 100))` or more between steps so the page can render. Never use delays under 50 ms between synthetic input events.\n- Cap batch tools at about 50 steps per call. Do not offer \"play until the end\" options.\n- Do not keep large tables or caches on `window` between calls.\n";
 
+use crate::favorites;
 use crate::omnibox::{SearchEngine, resolve_omnibox_input};
 use crate::report::WebMcpReport;
 use crate::settings::{APPROVAL_TIMEOUT_CHOICES, AppSettings, Bookmark, ThemePreset};
@@ -334,6 +335,8 @@ struct PendingApproval {
     tool_name: String,
     origin: String,
     arguments: serde_json::Value,
+    /// Plain-language summary shown above the raw arguments (for example which favorites a delete removes).
+    preview: Option<String>,
     action: PendingApprovalAction,
 }
 
@@ -451,6 +454,7 @@ enum PaletteAction {
     ToggleDock,
     ToggleBookmarksBar,
     ToggleBookmark,
+    OpenFavorites,
     NewTab,
     NewInPrivateTab,
     ReopenClosedTab,
@@ -539,6 +543,8 @@ enum ChatEntry {
 
 pub struct BrowserApp {
     playground_url: String,
+    /// Base URL of the separate loopback server for the Favorites page (its own origin).
+    favorites_base_url: String,
     runtime: Arc<tokio::runtime::Runtime>,
     mcp_hub: McpHubHandle,
     root_focus: FocusHandle,
@@ -613,6 +619,8 @@ pub struct BrowserApp {
     /// busy until the late reply arrives or the tab navigates. Maps request id to tab.
     expired_custom_execs: HashMap<String, TabId>,
     pending_approvals: Vec<PendingApproval>,
+    /// Snapshots of the favorites before each change from the Favorites page (newest last).
+    favorites_undo: Vec<Vec<Bookmark>>,
     attached_tab_ids: Vec<TabId>,
     copied_notice: Option<String>,
     copied_message_id: Option<usize>,
@@ -674,6 +682,7 @@ pub struct BrowserApp {
 impl BrowserApp {
     pub fn new(
         playground_url: String,
+        favorites_base_url: String,
         runtime: Arc<tokio::runtime::Runtime>,
         mcp_hub: McpHubHandle,
         mcp_cmd_rx: Option<mpsc::UnboundedReceiver<McpCommand>>,
@@ -893,7 +902,9 @@ impl BrowserApp {
                 }
                 let tid = TabId(next_tab_id);
                 next_tab_id += 1;
-                let mut tab = TabState::new(tid, st.url);
+                // The Favorites page is saved by its alias because the local port changes per run.
+                let url = favorites::resolve_alias(&st.url, &favorites_base_url).unwrap_or(st.url);
+                let mut tab = TabState::new(tid, url);
                 if !st.title.trim().is_empty() {
                     tab.title = st.title;
                 }
@@ -1003,6 +1014,7 @@ impl BrowserApp {
 
         let mut app = Self {
             playground_url,
+            favorites_base_url,
             runtime,
             mcp_hub,
             root_focus,
@@ -1081,6 +1093,7 @@ impl BrowserApp {
             pending_custom_execs: HashMap::new(),
             expired_custom_execs: HashMap::new(),
             pending_approvals: Vec::new(),
+            favorites_undo: Vec::new(),
             attached_tab_ids: Vec::new(),
             copied_notice: None,
             copied_message_id: None,
@@ -1992,12 +2005,14 @@ impl BrowserApp {
             return;
         };
         let url = tab.url.trim().to_string();
-        if url.is_empty() || url == "about:blank" || url == NEW_TAB_URL {
+        if url.is_empty() || url == "about:blank" || url == NEW_TAB_URL || self.is_favorites_tab(&tab)
+        {
             return;
         }
         if let Some(pos) = self.settings.bookmarks.iter().position(|b| b.url == url) {
             let removed = self.settings.bookmarks.remove(pos);
             self.save_settings();
+            self.favorites_changed_elsewhere(cx);
             self.set_status_toast(format!("Removed bookmark · {}", removed.title), false, cx);
         } else {
             let title = if tab.title.trim().is_empty() || tab.title == "New Tab" {
@@ -2005,13 +2020,11 @@ impl BrowserApp {
             } else {
                 tab.title.clone()
             };
-            self.settings.bookmarks.push(Bookmark {
-                title: title.clone(),
-                url,
-                folder: None,
-                on_bar: true,
-            });
+            self.settings
+                .bookmarks
+                .push(Bookmark::new(title.clone(), url, None, true));
             self.save_settings();
+            self.favorites_changed_elsewhere(cx);
             self.set_status_toast(format!("Bookmarked · {title}"), false, cx);
         }
     }
@@ -2042,7 +2055,11 @@ impl BrowserApp {
             tabs: regular_tabs
                 .into_iter()
                 .map(|t| SavedTab {
-                    url: t.url.clone(),
+                    url: if self.is_favorites_tab(t) {
+                        favorites::FAVORITES_ALIAS.to_string()
+                    } else {
+                        t.url.clone()
+                    },
                     title: t.title.clone(),
                     pinned: t.pinned,
                 })
@@ -2159,6 +2176,7 @@ impl BrowserApp {
                 cx.notify();
             }
             PaletteAction::ToggleBookmark => self.toggle_bookmark_active(cx),
+            PaletteAction::OpenFavorites => self.open_favorites_page(window, cx),
             PaletteAction::NewTab => {
                 self.open_new_tab(NEW_TAB_URL.to_string(), window, cx);
             }
@@ -2783,6 +2801,9 @@ impl BrowserApp {
     }
 
     fn resolve_url(&self, raw: &str) -> String {
+        if let Some(url) = favorites::resolve_alias(raw, &self.favorites_base_url) {
+            return url;
+        }
         resolve_omnibox_input(raw, self.settings.search_engine)
     }
 
@@ -3339,16 +3360,14 @@ impl BrowserApp {
                         existing.folder = bm.folder;
                         existing.on_bar = bm.on_bar;
                     } else {
-                        self.settings.bookmarks.push(Bookmark {
-                            title: bm.title,
-                            url: bm.url,
-                            folder: bm.folder,
-                            on_bar: bm.on_bar,
-                        });
+                        let mut new_bm = Bookmark::new(bm.title, bm.url, bm.folder, bm.on_bar);
+                        new_bm.added_at = None;
+                        self.settings.bookmarks.push(new_bm);
                         added += 1;
                     }
                 }
                 self.save_settings();
+                self.favorites_changed_elsewhere(cx);
                 summary_parts.push(format!("{added} new bookmarks ({bar_count} on bar)"));
             }
             Err(err) => {
@@ -3468,6 +3487,14 @@ impl BrowserApp {
                     ));
                     return;
                 }
+                if url.trim().to_ascii_lowercase().starts_with("javascript:")
+                    && self.active_tab().is_some_and(|t| self.is_favorites_tab(t))
+                {
+                    let _ = response_tx.send(Err(
+                        "javascript: URLs cannot run on the Favorites page.".to_string(),
+                    ));
+                    return;
+                }
                 let normalized = self.resolve_url(&url);
                 self.navigate_active_to(&normalized, window, cx);
                 let _ = response_tx.send(Ok(normalized));
@@ -3568,6 +3595,13 @@ impl BrowserApp {
                     ));
                     return;
                 }
+                if self.is_favorites_tab(target_tab) {
+                    let _ = response_tx.send(Err(
+                        "CDP is not available on the Favorites page. Use its favorites tools."
+                            .to_string(),
+                    ));
+                    return;
+                }
                 let origin = if !target_tab.origin.is_empty() {
                     target_tab.origin.clone()
                 } else {
@@ -3603,6 +3637,7 @@ impl BrowserApp {
                     );
                     self.pending_approvals.push(PendingApproval {
                         call_id,
+                        preview: None,
                         tab_id,
                         tool_name,
                         origin,
@@ -3656,10 +3691,32 @@ impl BrowserApp {
                     return;
                 }
 
+                // On the built-in Favorites page, destructive tools always ask, even when
+                // the origin is allowed, and the card says which favorites change.
+                let favorites_page =
+                    favorites::is_favorites_url(&target_tab.url, &self.favorites_base_url);
+                let destructive_favorites_tool = favorites_page
+                    && target_tab
+                        .tools
+                        .iter()
+                        .find(|t| t.name == tool_name)
+                        .is_none_or(|t| {
+                            t.annotations.destructive_hint != Some(false)
+                                && t.annotations.read_only_hint != Some(true)
+                        });
+                let approval_preview = if favorites_page {
+                    favorites::op_for_tool(&tool_name).and_then(|op| {
+                        favorites::describe_op(op, &arguments, &self.settings.bookmarks)
+                    })
+                } else {
+                    None
+                };
+
                 let auto_allowed = (self.settings.auto_approve_readonly && read_only_hint)
-                    || self.settings.approved_origins.contains(&origin)
-                    || (!bare_origin.is_empty()
-                        && self.settings.approved_origins.contains(&bare_origin));
+                    || (!destructive_favorites_tool
+                        && (self.settings.approved_origins.contains(&origin)
+                            || (!bare_origin.is_empty()
+                                && self.settings.approved_origins.contains(&bare_origin))));
 
                 if auto_allowed {
                     self.dispatch_mcp_tool_call(
@@ -3679,6 +3736,7 @@ impl BrowserApp {
                     );
                     self.pending_approvals.push(PendingApproval {
                         call_id,
+                        preview: approval_preview,
                         tab_id,
                         tool_name,
                         origin,
@@ -3705,6 +3763,12 @@ impl BrowserApp {
                 if target_tab.is_inprivate {
                     let _ = response_tx.send(Err(
                         "Custom tools cannot be saved or used in InPrivate tabs.".to_string(),
+                    ));
+                    return;
+                }
+                if self.is_favorites_tab(target_tab) {
+                    let _ = response_tx.send(Err(
+                        "Custom tools cannot be saved for the Favorites page. Use its favorites tools.".to_string(),
                     ));
                     return;
                 }
@@ -3741,6 +3805,7 @@ impl BrowserApp {
                 });
                 self.pending_approvals.push(PendingApproval {
                     call_id,
+                    preview: None,
                     tab_id,
                     tool_name: format!("Save {} custom tool(s)", tools.len()),
                     origin: scope,
@@ -3786,6 +3851,7 @@ impl BrowserApp {
                 let call_id = Uuid::new_v4().to_string();
                 self.pending_approvals.push(PendingApproval {
                     call_id,
+                    preview: None,
                     tab_id,
                     tool_name: label,
                     origin: scope.clone(),
@@ -3905,6 +3971,7 @@ impl BrowserApp {
                 self.push_trace(self.active_tab_id, TraceKind::UserInteraction, trace_label, None);
                 self.pending_approvals.push(PendingApproval {
                     call_id,
+                    preview: None,
                     tab_id: bound_tab_id,
                     tool_name: format!("Skill Update: {title}"),
                     origin: target_origin,
@@ -4206,11 +4273,13 @@ impl BrowserApp {
             }
             return;
         };
-        if tab.is_inprivate {
+        if tab.is_inprivate || self.is_favorites_tab(tab) {
             if let Some(tx) = response_tx {
-                let _ = tx.send(Err(
-                    "Custom tools cannot execute in InPrivate tabs.".to_string(),
-                ));
+                let _ = tx.send(Err(if tab.is_inprivate {
+                    "Custom tools cannot execute in InPrivate tabs.".to_string()
+                } else {
+                    "Custom tools cannot run on the Favorites page.".to_string()
+                }));
             }
             return;
         }
@@ -5787,8 +5856,220 @@ impl BrowserApp {
             HostEvent::BridgeMessage { tab_id, message } => {
                 self.handle_bridge_message(tab_id, message, window, cx);
             }
+            HostEvent::InternalRequest {
+                tab_id,
+                source_url,
+                request_id,
+                op,
+                args,
+            } => {
+                self.handle_internal_request(
+                    tab_id,
+                    &source_url,
+                    request_id,
+                    &op,
+                    args,
+                    window,
+                    cx,
+                );
+            }
         }
         cx.notify();
+    }
+
+    // --- Favorites page (built-in page with WebMCP tools) ---
+
+    fn is_favorites_tab(&self, tab: &TabState) -> bool {
+        favorites::is_favorites_url(&tab.url, &self.favorites_base_url)
+    }
+
+    fn reply_internal(
+        &self,
+        tab_id: TabId,
+        request_id: String,
+        result: Result<serde_json::Value, String>,
+    ) {
+        let msg = match result {
+            Ok(result) => HostToBridgeMessage::InternalResponse {
+                request_id,
+                ok: true,
+                result,
+                error: None,
+            },
+            Err(err) => HostToBridgeMessage::InternalResponse {
+                request_id,
+                ok: false,
+                result: serde_json::Value::Null,
+                error: Some(err),
+            },
+        };
+        if let Some(host) = &self.webview_host {
+            let _ = host.send_bridge_message(tab_id, &msg);
+        }
+    }
+
+    /// Favorites changed outside the Favorites page (star button, Edge import). Older undo
+    /// snapshots would drop that change, so they are cleared.
+    fn favorites_changed_elsewhere(&mut self, cx: &mut Context<Self>) {
+        self.favorites_undo.clear();
+        self.notify_favorites_changed(cx);
+    }
+
+    /// Tell every open Favorites page to reload its list, and redraw the Favorites bar.
+    fn notify_favorites_changed(&self, cx: &mut Context<Self>) {
+        if let Some(host) = &self.webview_host {
+            let msg = HostToBridgeMessage::InternalEvent {
+                name: "favoritesChanged".into(),
+                data: serde_json::Value::Null,
+            };
+            for tab in self.tabs.iter().filter(|t| self.is_favorites_tab(t)) {
+                let _ = host.send_bridge_message(tab.id, &msg);
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_favorites_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .tabs
+            .iter()
+            .find(|t| !t.is_inprivate && self.is_favorites_tab(t))
+            .map(|t| t.id)
+        {
+            self.switch_tab(id, window, cx);
+        } else {
+            self.open_new_tab(favorites::FAVORITES_ALIAS.to_string(), window, cx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_internal_request(
+        &mut self,
+        tab_id: TabId,
+        source_url: &str,
+        request_id: String,
+        op: &str,
+        args: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Only the built-in Favorites page may use this channel. The URL comes from
+        // WebView2, so a page cannot fake it.
+        if !favorites::is_favorites_url(source_url, &self.favorites_base_url) {
+            tracing::warn!("Ignoring internal request '{op}' from {source_url}");
+            return;
+        }
+        let Some(op) = op.strip_prefix("favorites.") else {
+            self.reply_internal(
+                tab_id,
+                request_id,
+                Err(format!("Unknown operation '{op}'.")),
+            );
+            return;
+        };
+        match op {
+            "check_links" => self.check_favorite_links(tab_id, request_id, &args, cx),
+            "open" => {
+                let id = args.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                match self.settings.bookmarks.iter().find(|b| b.id == id) {
+                    Some(bm) => {
+                        let (url, title) = (bm.url.clone(), bm.title.clone());
+                        self.reply_internal(
+                            tab_id,
+                            request_id,
+                            Ok(serde_json::json!({ "opened": url, "title": title, "newTab": true })),
+                        );
+                        self.open_new_tab(url, window, cx);
+                    }
+                    None => self.reply_internal(
+                        tab_id,
+                        request_id,
+                        Err(format!("No favorite with id '{id}'.")),
+                    ),
+                }
+            }
+            "undo" => {
+                let result = match self.favorites_undo.pop() {
+                    Some(previous) => {
+                        self.settings.bookmarks = previous;
+                        self.save_settings();
+                        self.notify_favorites_changed(cx);
+                        Ok(serde_json::json!({
+                            "undone": true,
+                            "total": self.settings.bookmarks.len(),
+                            "moreUndoSteps": self.favorites_undo.len(),
+                        }))
+                    }
+                    None => Err("Nothing to undo.".to_string()),
+                };
+                self.reply_internal(tab_id, request_id, result);
+            }
+            _ => {
+                let before = self.settings.bookmarks.clone();
+                let result = favorites::execute(
+                    op,
+                    &args,
+                    &mut self.settings.bookmarks,
+                    &self.history.entries,
+                    chrono::Utc::now(),
+                );
+                if matches!(&result, Ok(out) if out.changed) {
+                    self.favorites_undo.push(before);
+                    if self.favorites_undo.len() > FAVORITES_UNDO_LIMIT {
+                        self.favorites_undo.remove(0);
+                    }
+                    self.save_settings();
+                    self.notify_favorites_changed(cx);
+                }
+                self.reply_internal(tab_id, request_id, result.map(|o| o.result));
+            }
+        }
+    }
+
+    /// Request each favorite URL and report dead links. Runs on the tokio runtime.
+    fn check_favorite_links(
+        &mut self,
+        tab_id: TabId,
+        request_id: String,
+        args: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let wanted: Option<HashSet<String>> = args.get("ids").and_then(|v| v.as_array()).map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        });
+        let targets: Vec<(String, String)> = self
+            .settings
+            .bookmarks
+            .iter()
+            .filter(|b| wanted.as_ref().is_none_or(|w| w.contains(&b.id)))
+            .filter(|b| {
+                let u = b.url.to_ascii_lowercase();
+                u.starts_with("http://") || u.starts_with("https://")
+            })
+            .take(FAVORITE_LINK_CHECK_LIMIT)
+            .map(|b| (b.id.clone(), b.url.clone()))
+            .collect();
+        let task = self.runtime.spawn(favorites_link_check(targets));
+        cx.spawn(async move |this, cx| {
+            let result = match task.await {
+                Ok(rows) => {
+                    let dead = rows.iter().filter(|r| !r.ok).count();
+                    Ok(serde_json::json!({
+                        "checked": rows.len(),
+                        "dead": dead,
+                        "results": rows.iter().map(|r| serde_json::json!({
+                            "id": r.id, "url": r.url, "ok": r.ok, "status": r.status, "detail": r.detail,
+                        })).collect::<Vec<_>>(),
+                        "note": "A site can block automated requests, so check a dead link with the user before you delete it.",
+                    }))
+                }
+                Err(err) => Err(format!("Link check failed: {err}")),
+            };
+            let _ = this.update(cx, |app, _cx| app.reply_internal(tab_id, request_id, result));
+        })
+        .detach();
     }
 
     fn handle_bridge_message(
@@ -5861,6 +6142,9 @@ impl BrowserApp {
             } => {
                 self.push_trace(tab_id, kind, summary, detail);
             }
+            // The WebView2 host turns these into `HostEvent::InternalRequest` (with the
+            // trusted source URL), so one should never arrive here.
+            BridgeToHostMessage::InternalRequest { .. } => {}
         }
     }
 
@@ -6094,6 +6378,12 @@ impl BrowserApp {
             items.push(NativeMenuItem::Separator);
         }
         items.push(NativeMenuItem::Action {
+            id: 2,
+            label: "Manage favorites".to_string(),
+            checked: false,
+            enabled: true,
+        });
+        items.push(NativeMenuItem::Action {
             id: 1,
             label: if self.settings.show_bookmarks_bar {
                 "Hide Favorites Bar\tCtrl+Shift+B".to_string()
@@ -6109,6 +6399,8 @@ impl BrowserApp {
                 this.settings.show_bookmarks_bar = !this.settings.show_bookmarks_bar;
                 this.save_settings();
                 cx.notify();
+            } else if cmd == 2 {
+                this.open_favorites_page(window, cx);
             } else if cmd >= 100 {
                 if let Some(url) = urls.get((cmd - 100) as usize) {
                     this.navigate_active_to(url, window, cx);
@@ -8021,15 +8313,30 @@ impl BrowserApp {
                                         raw_pretty
                                     };
                                     div()
-                                        .id(SharedString::from(format!("approve-args-scroll-{call_id}")))
-                                        .p_2()
-                                        .rounded_md()
-                                        .bg(theme.background)
-                                        .max_h(px(190.0))
-                                        .overflow_y_scroll()
-                                        .text_xs()
-                                        .text_color(theme.foreground)
-                                        .child(args_pretty)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .when_some(req.preview.clone(), |d, preview| {
+                                            d.child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(theme.foreground)
+                                                    .child(preview),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("approve-args-scroll-{call_id}")))
+                                                .p_2()
+                                                .rounded_md()
+                                                .bg(theme.background)
+                                                .max_h(px(190.0))
+                                                .overflow_y_scroll()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(args_pretty),
+                                        )
                                         .into_any_element()
                                 }
                             };
@@ -11219,8 +11526,10 @@ impl BrowserApp {
                                                 .ghost()
                                                 .label("Clear Bookmarks")
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.settings.bookmarks.clear();
+                                                    this.favorites_undo
+                                                        .push(std::mem::take(&mut this.settings.bookmarks));
                                                     this.save_settings();
+                                                    this.notify_favorites_changed(cx);
                                                     this.set_status_toast(
                                                         "Cleared all saved bookmarks",
                                                         false,
@@ -13023,6 +13332,12 @@ impl BrowserApp {
                     PaletteAction::ToggleBookmark,
                 ),
                 (
+                    "Manage Favorites".to_string(),
+                    IconName::Star,
+                    vec!["favorites", "bookmarks", "organize", "manage"],
+                    PaletteAction::OpenFavorites,
+                ),
+                (
                     "Toggle Side Panel (Ctrl+B)".to_string(),
                     IconName::PanelRightClose,
                     vec!["sidebar", "dock", "panel"],
@@ -13509,6 +13824,91 @@ fn failed_invocation(
 }
 
 /// A note for the agent when a custom tool blocked the page's main thread too long.
+/// Undo steps kept for the Favorites page.
+const FAVORITES_UNDO_LIMIT: usize = 20;
+/// Most favorites one link check requests.
+const FAVORITE_LINK_CHECK_LIMIT: usize = 100;
+
+struct LinkCheckRow {
+    id: String,
+    url: String,
+    ok: bool,
+    status: Option<u16>,
+    detail: String,
+}
+
+/// HEAD each URL (GET when HEAD is refused), 8 at a time. Dead means a network
+/// error, a timeout, or HTTP 404/410.
+async fn favorites_link_check(targets: Vec<(String, String)>) -> Vec<LinkCheckRow> {
+    let client = match reqwest::Client::builder()
+        .user_agent(format!(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) mcpbrowser/{}",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .timeout(std::time::Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::limited(8))
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return targets
+                .into_iter()
+                .map(|(id, url)| LinkCheckRow {
+                    id,
+                    url,
+                    ok: true,
+                    status: None,
+                    detail: format!("not checked: {err}"),
+                })
+                .collect();
+        }
+    };
+    let limiter = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut set = tokio::task::JoinSet::new();
+    for (ix, (id, url)) in targets.into_iter().enumerate() {
+        let client = client.clone();
+        let limiter = limiter.clone();
+        set.spawn(async move {
+            let _permit = limiter.acquire_owned().await.ok();
+            let mut resp = client.head(&url).send().await;
+            // Some servers refuse HEAD. A HEAD that timed out or failed to connect is
+            // not retried, so a batch stays within the page's wait time.
+            if matches!(&resp, Ok(r) if matches!(r.status().as_u16(), 403 | 405 | 501)) {
+                resp = client.get(&url).send().await;
+            }
+            let row = match resp {
+                Ok(r) => {
+                    let code = r.status().as_u16();
+                    LinkCheckRow {
+                        id,
+                        url,
+                        ok: !matches!(code, 404 | 410),
+                        status: Some(code),
+                        detail: format!("HTTP {code}"),
+                    }
+                }
+                Err(err) => LinkCheckRow {
+                    id,
+                    url,
+                    ok: false,
+                    status: None,
+                    detail: if err.is_timeout() {
+                        "timed out".to_string()
+                    } else if err.is_connect() {
+                        "could not connect (site down or name not found)".to_string()
+                    } else {
+                        err.to_string()
+                    },
+                },
+            };
+            (ix, row)
+        });
+    }
+    let mut rows: Vec<(usize, LinkCheckRow)> = set.join_all().await;
+    rows.sort_by_key(|(ix, _)| *ix);
+    rows.into_iter().map(|(_, r)| r).collect()
+}
+
 fn slow_tool_note(duration_ms: u64) -> Option<String> {
     (duration_ms > SLOW_TOOL_NOTE_MS).then(|| {
         format!(

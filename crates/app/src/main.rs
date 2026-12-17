@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod browser;
+mod favorites;
 mod omnibox;
 mod playground_server;
 mod report;
@@ -59,6 +60,8 @@ fn main() {
     let playground_url = playground_server::start_playground_server()
         .expect("failed to start local WebMCP playground server");
     tracing::info!("WebMCP Playground running at {playground_url}");
+    let favorites_base_url = playground_server::start_favorites_server()
+        .expect("failed to start local Favorites page server");
 
     let (mcp_hub, mcp_cmd_rx) = runtime
         .block_on(mcp_hub::start_mcp_hub())
@@ -85,12 +88,13 @@ fn main() {
             };
 
             let initial_url = playground_url.clone();
+            let favorites_base = favorites_base_url.clone();
             let rt = runtime.clone();
             let hub = mcp_hub.clone();
             let cmd_rx = mcp_cmd_rx.take();
 
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| BrowserApp::new(initial_url, rt, hub, cmd_rx, window, cx))
+                cx.new(|cx| BrowserApp::new(initial_url, favorites_base, rt, hub, cmd_rx, window, cx))
             })
             .detach_and_log_err(cx);
         });

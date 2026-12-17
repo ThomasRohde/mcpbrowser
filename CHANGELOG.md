@@ -4,11 +4,16 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.4] - 2026-12-17
 
 ### Added
 - **Address Bar Predictions from History:** As you type in the address bar, mcpbrowser completes the address inline from sites you visited (typing `git` completes to `github.com`; type past the host to complete the full URL) and shows a dropdown of up to 8 matches. Sites rank by how often and how recently you visited them, and by how well the address or page title matches. Use **↑ / ↓** to pick a row, **Enter** to open it, **Escape** to close the list, and **Backspace** to remove the completed part. Click **×** on a row to remove that site from history. The page is hidden while the list is open, because WebView2 draws above the browser UI.
 - **Clear Browsing History:** **Settings → General & Omnibox** shows how many pages are in history (max 5,000 per profile, InPrivate tabs are never saved), has a **Clear history** button, and a switch to turn address bar predictions off.
+- **Favorites Page with Agent Tools:** Open `mcpbrowser://favorites`, choose **Manage favorites** in the All Favorites menu, or search "Manage Favorites" in `Ctrl+K`. The page lists your favorites by folder, with search, edit, move, delete, duplicate finder, dead-link check and undo. It also registers 19 WebMCP tools, so an agent can list, search, add, edit, move, sort and delete favorites, rename or remove folders, find duplicates and dead links, suggest favorites to prune, suggest new favorites from your browsing history, suggest folders, and undo its last change.
+- **Safer Favorites Changes:** Favorites tools that delete something always ask for your approval, even when the page is allowed. The approval card names the favorites that will change. CDP and custom tools do not work on the Favorites page, and only that page can read or change favorites.
+
+### Changed
+- Favorites now have a stable id and an added date. Existing favorites get an id when the app starts.
 
 ## [1.5.3] - 2026-12-17
 

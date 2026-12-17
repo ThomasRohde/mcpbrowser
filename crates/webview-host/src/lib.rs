@@ -210,6 +210,15 @@ pub enum HostEvent {
         tab_id: TabId,
         message: BridgeToHostMessage,
     },
+    /// An `internalRequest` from a page, with the URL of the document that sent it
+    /// (read from WebView2, not from the page), so the app can trust only its own pages.
+    InternalRequest {
+        tab_id: TabId,
+        source_url: String,
+        request_id: String,
+        op: String,
+        args: serde_json::Value,
+    },
     CdpResult {
         tab_id: TabId,
         request_id: String,
@@ -1460,6 +1469,25 @@ mod win {
                 if unsafe { args.WebMessageAsJson(&mut raw) }.is_ok() {
                     let json = take_pwstr(raw);
                     match serde_json::from_str::<BridgeToHostMessage>(&json) {
+                        Ok(BridgeToHostMessage::InternalRequest {
+                            request_id,
+                            op,
+                            args: req_args,
+                        }) => {
+                            let mut src = PWSTR::null();
+                            let source_url = if unsafe { args.Source(&mut src) }.is_ok() {
+                                take_pwstr(src)
+                            } else {
+                                String::new()
+                            };
+                            let _ = tx.send(HostEvent::InternalRequest {
+                                tab_id,
+                                source_url,
+                                request_id,
+                                op,
+                                args: req_args,
+                            });
+                        }
                         Ok(message) => {
                             let _ = tx.send(HostEvent::BridgeMessage { tab_id, message });
                         }

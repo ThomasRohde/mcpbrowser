@@ -240,6 +240,14 @@ pub enum BridgeToHostMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<Value>,
     },
+    /// Request from a built-in mcpbrowser page (for example the Favorites page) to the host.
+    /// The host checks the sending document's URL and ignores requests from other pages.
+    InternalRequest {
+        request_id: String,
+        op: String,
+        #[serde(default)]
+        args: Value,
+    },
 }
 
 /// Messages sent FROM the Rust host TO the injected page JS bridge via `PostWebMessageAsJson`.
@@ -263,6 +271,21 @@ pub enum HostToBridgeMessage {
     },
     /// Scroll to and briefly highlight a declarative `<form toolname>` in the page.
     HighlightTool { tool_name: String },
+    /// Reply to an `InternalRequest` from a built-in mcpbrowser page.
+    InternalResponse {
+        request_id: String,
+        ok: bool,
+        #[serde(default)]
+        result: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Push notification to a built-in mcpbrowser page (for example `favoritesChanged`).
+    InternalEvent {
+        name: String,
+        #[serde(default)]
+        data: Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,6 +387,30 @@ fn default_cookie_path() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_request_and_response_use_camel_case_wire_names() {
+        let raw = r#"{"type":"internalRequest","requestId":"r1","op":"favorites.list","args":{"folder":"Dev"}}"#;
+        let msg: BridgeToHostMessage = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            msg,
+            BridgeToHostMessage::InternalRequest {
+                request_id: "r1".into(),
+                op: "favorites.list".into(),
+                args: serde_json::json!({"folder": "Dev"}),
+            }
+        );
+        let reply = HostToBridgeMessage::InternalResponse {
+            request_id: "r1".into(),
+            ok: false,
+            result: Value::Null,
+            error: Some("nope".into()),
+        };
+        let json = serde_json::to_value(&reply).unwrap();
+        assert_eq!(json["type"], "internalResponse");
+        assert_eq!(json["requestId"], "r1");
+        assert_eq!(json["error"], "nope");
+    }
 
     #[test]
     fn roundtrip_bridge_to_host_snapshot() {
