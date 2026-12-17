@@ -280,6 +280,40 @@ pub fn default_site_scope_from_url(url: &str) -> String {
     format_scope_key(&origin, prefix.as_deref())
 }
 
+/// Check whether a tab's current `(url, origin)` still satisfies an approval's expected scope.
+///
+/// Supports both whole-origin scopes (`https://play2048.co`, or explicit `pathPrefix: ""` on
+/// `https://docs.google.com`) and path-scoped multi-app scopes (`https://docs.google.com/spreadsheets`,
+/// `https://corp.example.com/crm`). Rejects navigation to a different origin or a different app path.
+pub fn url_matches_approval_scope(tab_url: &str, tab_origin: &str, expected_scope: &str) -> bool {
+    let current_origin = {
+        let from_url = origin_from_url(tab_url);
+        if !from_url.is_empty() {
+            from_url
+        } else {
+            tab_origin.trim().to_string()
+        }
+    };
+    let trimmed_expected = expected_scope.trim();
+    if trimmed_expected.is_empty() {
+        return current_origin.is_empty();
+    }
+    let (expected_origin, expected_prefix) = split_scope_key(trimmed_expected);
+    if current_origin.is_empty() || !current_origin.eq_ignore_ascii_case(&expected_origin) {
+        return false;
+    }
+    match expected_prefix {
+        None => true,
+        Some(prefix) => {
+            let current_path = path_from_url(tab_url);
+            path_matches_prefix(&current_path, &prefix)
+                || default_app_path_prefix(tab_url)
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
+        }
+    }
+}
+
 pub fn webview_userdata_dir_for_profile(profile_name: &str) -> PathBuf {
     profile_dir(profile_name).join("webview-userdata")
 }
@@ -515,7 +549,11 @@ impl SiteCustomToolPack {
         let url_path = path_from_url(url);
         match self.normalized_prefix() {
             Some(prefix) => {
-                if path_matches_prefix(&url_path, &prefix) {
+                if path_matches_prefix(&url_path, &prefix)
+                    || default_app_path_prefix(url)
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
+                {
                     Some(prefix.len())
                 } else {
                     None
@@ -1333,5 +1371,78 @@ mod tests {
         assert!(migrated_md.starts_with("# Site Skill — https://docs.google.com/document"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn post_approval_scope_validation_handles_origin_multi_app_and_navigation_away() {
+        // 1. Standard whole-origin site
+        assert!(url_matches_approval_scope(
+            "https://play2048.co/game",
+            "https://play2048.co",
+            "https://play2048.co"
+        ));
+        assert!(url_matches_approval_scope(
+            "https://play2048.co/settings",
+            "https://play2048.co",
+            "https://play2048.co"
+        ));
+        assert!(!url_matches_approval_scope(
+            "https://evil.example/game",
+            "https://evil.example",
+            "https://play2048.co"
+        ));
+
+        // 2. Auto-scoped multi-app site (Google Sheets) with pathPrefix omitted or explicit "/spreadsheets"
+        let sheets_url = "https://docs.google.com/spreadsheets/d/1abc/edit?gid=0#gid=0";
+        let auto_scope = default_site_scope_from_url(sheets_url);
+        assert_eq!(auto_scope, "https://docs.google.com/spreadsheets");
+        assert!(url_matches_approval_scope(
+            sheets_url,
+            "https://docs.google.com",
+            &auto_scope
+        ));
+        // Hash/query update on the same sheet still passes
+        assert!(url_matches_approval_scope(
+            "https://docs.google.com/spreadsheets/d/1abc/edit?gid=99#gid=99",
+            "https://docs.google.com",
+            "https://docs.google.com/spreadsheets"
+        ));
+        // Multi-account /u/0/spreadsheets URL also matches "/spreadsheets"
+        assert!(url_matches_approval_scope(
+            "https://docs.google.com/u/0/spreadsheets/d/1abc/edit",
+            "https://docs.google.com",
+            "https://docs.google.com/spreadsheets"
+        ));
+
+        // 3. Explicit pathPrefix: "" whole-origin override on a multi-app origin
+        assert!(url_matches_approval_scope(
+            sheets_url,
+            "https://docs.google.com",
+            "https://docs.google.com"
+        ));
+
+        // 4. Custom enterprise pathPrefix with segment-boundary enforcement
+        assert!(url_matches_approval_scope(
+            "https://corp.example.com/crm/deals/42",
+            "https://corp.example.com",
+            "https://corp.example.com/crm"
+        ));
+        assert!(!url_matches_approval_scope(
+            "https://corp.example.com/crm-legacy/deals/42",
+            "https://corp.example.com",
+            "https://corp.example.com/crm"
+        ));
+
+        // 5. Navigating away (different app path on same origin, or different origin) cancels approval
+        assert!(!url_matches_approval_scope(
+            "https://docs.google.com/document/d/999/edit",
+            "https://docs.google.com",
+            "https://docs.google.com/spreadsheets"
+        ));
+        assert!(!url_matches_approval_scope(
+            "https://sheets.other.example/spreadsheets/d/1abc/edit",
+            "https://sheets.other.example",
+            "https://docs.google.com/spreadsheets"
+        ));
     }
 }

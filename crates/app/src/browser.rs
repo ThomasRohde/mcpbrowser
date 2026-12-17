@@ -2244,7 +2244,11 @@ impl BrowserApp {
                 return Err(format!("Invalid pathPrefix '{raw_prefix}'."));
             };
             let tab_path = storage::path_from_url(&tab.url);
-            if !storage::path_matches_prefix(&tab_path, &norm) {
+            let matches_path = storage::path_matches_prefix(&tab_path, &norm)
+                || storage::default_app_path_prefix(&tab.url)
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&norm));
+            if !matches_path {
                 return Err(format!(
                     "pathPrefix '{norm}' does not match the active page path '{tab_path}'."
                 ));
@@ -3173,7 +3177,11 @@ impl BrowserApp {
                     ));
                     return;
                 }
-                if self.settings.denied_origins.contains(&origin) {
+                let (bare_origin, _) = storage::split_scope_key(&origin);
+                if self.settings.denied_origins.contains(&origin)
+                    || (!bare_origin.is_empty()
+                        && self.settings.denied_origins.contains(&bare_origin))
+                {
                     self.push_trace(
                         tab_id,
                         TraceKind::UserInteraction,
@@ -3188,7 +3196,9 @@ impl BrowserApp {
                 }
 
                 let auto_allowed = (self.settings.auto_approve_readonly && read_only_hint)
-                    || self.settings.approved_origins.contains(&origin);
+                    || self.settings.approved_origins.contains(&origin)
+                    || (!bare_origin.is_empty()
+                        && self.settings.approved_origins.contains(&bare_origin));
 
                 if auto_allowed {
                     self.dispatch_mcp_tool_call(
@@ -3983,16 +3993,6 @@ impl BrowserApp {
         }
     }
 
-    fn current_tab_origin(&self, tab_id: TabId) -> Option<String> {
-        self.tabs.iter().find(|t| t.id == tab_id).map(|t| {
-            if !t.origin.is_empty() {
-                t.origin.clone()
-            } else {
-                origin_from_url(&t.url)
-            }
-        })
-    }
-
     fn cancel_pending_approvals_for_tab(&mut self, tab_id: TabId, reason: &str) {
         let mut remaining = Vec::with_capacity(self.pending_approvals.len());
         for req in self.pending_approvals.drain(..) {
@@ -4061,23 +4061,34 @@ impl BrowserApp {
                 return;
             }
 
-            // Revalidate that the target tab still exists, is not InPrivate, has not navigated
-            // to another origin, and is not now on a denied origin before executing.
-            let target_inprivate = self
+            // Revalidate that the target tab still exists, is not InPrivate, still matches the
+            // approved origin/path scope, and is not now on a denied origin before executing.
+            let scope_valid = self
                 .tabs
                 .iter()
                 .find(|t| t.id == req.tab_id)
-                .is_some_and(|t| t.is_inprivate);
-            let current_origin = self.current_tab_origin(req.tab_id);
-            let origin_valid = !target_inprivate
-                && match &current_origin {
-                    Some(cur) => {
-                        cur == &req.origin
-                            && (cur.is_empty() || !self.settings.denied_origins.contains(cur))
+                .is_some_and(|tab| {
+                    if tab.is_inprivate {
+                        return false;
                     }
-                    None => false,
-                };
-            if !origin_valid {
+                    if !storage::url_matches_approval_scope(&tab.url, &tab.origin, &req.origin) {
+                        return false;
+                    }
+                    let bare_origin = {
+                        let from_url = origin_from_url(&tab.url);
+                        if !from_url.is_empty() {
+                            from_url
+                        } else {
+                            tab.origin.clone()
+                        }
+                    };
+                    let denied = (!req.origin.is_empty()
+                        && self.settings.denied_origins.contains(&req.origin))
+                        || (!bare_origin.is_empty()
+                            && self.settings.denied_origins.contains(&bare_origin));
+                    !denied
+                });
+            if !scope_valid {
                 let err_msg = format!(
                     "Cancelled '{}': tab closed or navigated away from {} before approval completed.",
                     req.tool_name, req.origin
@@ -4686,6 +4697,44 @@ impl BrowserApp {
                 }
                 self.save_session();
                 if scope_changed {
+                    // Cancel any pending approvals whose bound scope no longer matches the new URL
+                    // (e.g. an SPA navigation from /spreadsheets -> /document), while preserving
+                    // approvals whose scope still matches (such as hash/query updates or whole-origin).
+                    let (new_url, new_origin) = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .map(|t| (t.url.clone(), t.origin.clone()))
+                        .unwrap_or_default();
+                    let mut remaining = Vec::with_capacity(self.pending_approvals.len());
+                    for req in self.pending_approvals.drain(..) {
+                        if req.tab_id == tab_id
+                            && !storage::url_matches_approval_scope(
+                                &new_url,
+                                &new_origin,
+                                &req.origin,
+                            )
+                        {
+                            let err_msg = format!(
+                                "Cancelled '{}': tab navigated away from {} before approval completed.",
+                                req.tool_name, req.origin
+                            );
+                            match req.action {
+                                PendingApprovalAction::WebMcp { response_tx } => {
+                                    let _ = response_tx.send(Err(err_msg));
+                                }
+                                PendingApprovalAction::Cdp { response_tx, .. }
+                                | PendingApprovalAction::SaveCustomTools { response_tx, .. }
+                                | PendingApprovalAction::DeleteCustomTools { response_tx, .. }
+                                | PendingApprovalAction::SkillUpdate { response_tx, .. } => {
+                                    let _ = response_tx.send(Err(err_msg));
+                                }
+                            }
+                        } else {
+                            remaining.push(req);
+                        }
+                    }
+                    self.pending_approvals = remaining;
                     self.reconcile_tab_tools(tab_id, window, cx);
                 } else {
                     self.sync_mcp_hub();
