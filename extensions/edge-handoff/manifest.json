@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Continue in mcpbrowser",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Sync all live Microsoft Edge login cookies or hand off the active tab into mcpbrowser in one click.",
   "icons": {
     "16": "icon.png",

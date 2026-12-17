@@ -4,6 +4,12 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-17
+
+### Fixed
+- **WebView2 & canvas SPA resize on window maximize/restore:** Added a GPUI `observe_window_bounds` hook, invoked `ICoreWebView2Controller::NotifyParentWindowPositionChanged()` across bounds/visibility/tab-switch updates, and added a debounced post-resize settle pass (`sync_active_bounds` + `window.dispatchEvent(new Event('resize'))`) so pages like **Google Docs** reflow cleanly to the full maximized viewport.
+- **Keep side inspector width fixed on maximize:** Marked the right-hand inspector panel `.fixed()` (still manually resizable via the divider) and added `.min_w_0()` / `.min_h_0()` flex guards so maximizing gives 100% of the newly exposed width to the webpage instead of stretching the sidebar proportionally.
+
 ## [1.4.0] - 2026-12-17
 
 ### Changed
