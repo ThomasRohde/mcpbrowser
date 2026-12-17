@@ -206,10 +206,13 @@ fn strip_scheme(url: &str) -> &str {
 
 /// `http://www.x.com/` and `https://x.com` are one row in the dropdown.
 fn dedupe_key(url: &str) -> String {
-    let lower = url.to_ascii_lowercase();
-    let no_scheme = strip_scheme(&lower);
-    let no_www = no_scheme.strip_prefix("www.").unwrap_or(no_scheme);
-    no_www.trim_end_matches('/').to_string()
+    let no_scheme = strip_scheme(url);
+    let host_end = no_scheme.find(['/', '?', '#']).unwrap_or(no_scheme.len());
+    // Only the host is case-insensitive; paths and queries keep their case.
+    let host = no_scheme[..host_end].to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    let rest = no_scheme[host_end..].trim_end_matches('/');
+    format!("{host}{rest}")
 }
 
 #[cfg(test)]
@@ -357,6 +360,18 @@ mod tests {
         assert_eq!(p.suggestions.len(), 2);
         assert_eq!(p.suggestions[0].url, "https://example.com/");
         assert_ne!(p.suggestions[1].url, "http://www.example.com");
+    }
+
+    #[test]
+    fn keeps_urls_that_differ_only_in_path_case() {
+        let now = Utc::now();
+        let entries = vec![
+            entry("https://example.com/Foo", "A", 1, 1, now),
+            entry("https://EXAMPLE.com/foo/", "B", 1, 1, now),
+            entry("http://www.example.com/foo", "C", 1, 1, now),
+        ];
+        let p = predict(&entries, "example.com/", now, 8);
+        assert_eq!(p.suggestions.len(), 2);
     }
 
     #[test]

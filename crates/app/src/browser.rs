@@ -2690,7 +2690,8 @@ impl BrowserApp {
     fn close_omnibox_dropdown(&mut self, cx: &mut Context<Self>) {
         self.omnibox.pointer_inside = false;
         self.omnibox.selected = None;
-        self.omnibox.inline = None;
+        // Keep `inline`: Enter on the completed text after a blur must still open
+        // the visited URL. `omnibox_submit_target` only uses it while the text matches.
         self.omnibox.suggestions.clear();
         if self.omnibox.open {
             self.omnibox.open = false;
@@ -2787,6 +2788,7 @@ impl BrowserApp {
 
     fn navigate_active_to(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.close_omnibox_dropdown(cx);
+        self.omnibox.inline = None;
         let url = self.resolve_url(raw_url);
         let tab_id = self.active_tab_id;
         self.cancel_pending_approvals_for_tab(
