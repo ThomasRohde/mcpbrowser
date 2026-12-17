@@ -21,9 +21,9 @@ pub struct UrlSuggestion {
 pub struct InlineCompletion {
     /// The full text to show: what was typed, followed by the predicted rest.
     pub text: String,
-    /// The URL to open when the completed text is submitted. It keeps the
-    /// scheme of the visited page, so `intranet` opens `http://intranet/`
-    /// and not `https://`.
+    /// The URL to open when the completed text is submitted. It is the shown
+    /// text with the visited page's scheme in front (so `intranet` opens
+    /// `http://intranet` and not `https://`), unless a scheme was typed.
     pub url: String,
 }
 
@@ -175,15 +175,15 @@ fn prefix_completion(
         return None;
     }
     let rest = &url[form_start + needle.len()..form_start + end];
-    let target = &url[..form_start + end];
-    Some(InlineCompletion {
-        text: format!("{typed}{rest}"),
-        url: if target.contains("://") {
-            target.to_string()
-        } else {
-            url.to_string()
-        },
-    })
+    let text = format!("{typed}{rest}");
+    // Open exactly what is shown, so a typed scheme or typed path casing wins.
+    // Without a typed scheme, keep the visited page's scheme (and `www.`).
+    let url = if typed.contains("://") {
+        text.clone()
+    } else {
+        format!("{}{text}", &url[..form_start])
+    };
+    Some(InlineCompletion { text, url })
 }
 
 /// True when `needle` starts a word in `haystack` (after `.`, `/`, `-`, a space, ...).
@@ -261,7 +261,9 @@ mod tests {
             entry("http://intranet.local:8080/home", "Intranet", 3, 1, now),
         ];
         let p = predict(&entries, "RU", now, 8);
-        assert_eq!(p.inline.unwrap().text, "RUst-lang.org");
+        let inline = p.inline.unwrap();
+        assert_eq!(inline.text, "RUst-lang.org");
+        assert_eq!(inline.url, "https://www.RUst-lang.org");
 
         let p = predict(&entries, "www.ru", now, 8);
         assert_eq!(p.inline.unwrap().text, "www.rust-lang.org");
@@ -269,12 +271,28 @@ mod tests {
         let p = predict(&entries, "https://ru", now, 8);
         let inline = p.inline.unwrap();
         assert_eq!(inline.text, "https://rust-lang.org");
-        assert_eq!(inline.url, "https://www.rust-lang.org");
+        assert_eq!(inline.url, "https://rust-lang.org");
+
+        // A typed scheme is never replaced by the visited one.
+        let p = predict(&entries, "https://intra", now, 8);
+        let inline = p.inline.unwrap();
+        assert_eq!(inline.text, "https://intranet.local:8080");
+        assert_eq!(inline.url, "https://intranet.local:8080");
 
         let p = predict(&entries, "intra", now, 8);
         let inline = p.inline.unwrap();
         assert_eq!(inline.text, "intranet.local:8080");
         assert_eq!(inline.url, "http://intranet.local:8080");
+    }
+
+    #[test]
+    fn opens_the_typed_path_casing() {
+        let now = Utc::now();
+        let entries = vec![entry("https://example.com/FooBar", "Foo", 1, 1, now)];
+        let p = predict(&entries, "example.com/foo", now, 8);
+        let inline = p.inline.unwrap();
+        assert_eq!(inline.text, "example.com/fooBar");
+        assert_eq!(inline.url, "https://example.com/fooBar");
     }
 
     #[test]
