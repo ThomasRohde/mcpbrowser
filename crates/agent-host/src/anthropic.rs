@@ -193,6 +193,24 @@ pub fn history_content(content: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// Tool calls to run for a streamed message, with their stream indexes.
+///
+/// After a server-side fallback, calls made before the last `fallback` block belong to the
+/// declined model: they are left out of the history, so they must not run either.
+pub fn executable_tool_uses(content: &[Value]) -> Vec<(usize, Value)> {
+    let start = content
+        .iter()
+        .rposition(|b| b.get("type").and_then(Value::as_str) == Some("fallback"))
+        .unwrap_or(0);
+    content
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter(|(_, b)| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .map(|(ix, b)| (ix, b.clone()))
+        .collect()
+}
+
 /// Minimal server-sent-events parser: feed bytes, get `(event, data)` pairs.
 #[derive(Default)]
 pub struct SseParser {
@@ -735,12 +753,7 @@ pub(crate) fn spawn_claude_api_session(
                     _ => {}
                 }
 
-                let tool_uses: Vec<(usize, Value)> = content
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, b)| b.get("type").and_then(Value::as_str) == Some("tool_use"))
-                    .map(|(ix, b)| (ix, b.clone()))
-                    .collect();
+                let tool_uses = executable_tool_uses(&msg.content);
 
                 messages.push(json!({ "role": "assistant", "content": history_content(&content) }));
 
@@ -1023,6 +1036,14 @@ mod tests {
         let kept = history_content(&content);
         let types: Vec<&str> = kept.iter().map(|b| b["type"].as_str().unwrap()).collect();
         assert_eq!(types, vec!["text", "fallback", "thinking", "text"]);
+        // Only the tool call after the fallback runs, with its stream index.
+        let mut with_tool = content.clone();
+        with_tool.push(json!({"type":"tool_use","id":"t1","name":"y","input":{}}));
+        let runs = executable_tool_uses(&with_tool);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].0, 6);
+        assert_eq!(runs[0].1["id"], "t1");
+        assert_eq!(executable_tool_uses(&content[..3]).len(), 1);
         // Without a fallback block the content is kept unchanged.
         assert_eq!(history_content(&content[..2]), content[..2].to_vec());
     }
