@@ -28,8 +28,8 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, Theme, ThemeMode,
-    TitleBar, h_resizable, resizable_panel,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar, h_resizable,
+    resizable_panel,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -51,11 +51,12 @@ use webview_host::{
 
 use crate::omnibox::{SearchEngine, resolve_omnibox_input};
 use crate::report::WebMcpReport;
-use crate::settings::{AppSettings, Bookmark};
+use crate::settings::{AppSettings, Bookmark, ThemePreset};
 use crate::storage::{
     self, CustomToolSkillStore, CustomToolStore, HistoryEntry, HistoryStore, NEW_TAB_URL,
     SavedSession, SavedTab, SiteSkillStore, SiteToolMode,
 };
+use crate::theme as app_theme;
 use crate::updater::{self, ReleaseInfo, UpdateEvent};
 use crate::webview_element::WebViewViewport;
 
@@ -224,6 +225,18 @@ impl TabState {
     fn is_new_tab(&self) -> bool {
         self.url == NEW_TAB_URL
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SettingsSection {
+    Appearance,
+    General,
+    Notifications,
+    EdgeImport,
+    WebMcp,
+    SkillsAndTools,
+    AgentsAndBridge,
+    Updates,
 }
 
 #[derive(Debug, Clone)]
@@ -567,6 +580,7 @@ pub struct BrowserApp {
     tool_schema_open: bool,
     tool_code_open: bool,
     site_skill_preview_open: bool,
+    open_settings_sections: HashSet<SettingsSection>,
 
     // GitHub Releases Auto-Updater state
     update_tx: mpsc::UnboundedSender<UpdateEvent>,
@@ -997,6 +1011,10 @@ impl BrowserApp {
             tool_schema_open: false,
             tool_code_open: false,
             site_skill_preview_open: false,
+            open_settings_sections: HashSet::from([
+                SettingsSection::Appearance,
+                SettingsSection::General,
+            ]),
             update_tx,
             update_timer_gen: Arc::new(AtomicU64::new(0)),
             update_checking: false,
@@ -1365,17 +1383,44 @@ impl BrowserApp {
     }
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.dark_mode = !self.settings.dark_mode;
-        let mode = if self.settings.dark_mode {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        };
-        Theme::change(mode, Some(window), cx);
+        self.set_dark_mode(!self.settings.dark_mode, window, cx);
+    }
+
+    fn set_dark_mode(&mut self, dark_mode: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.dark_mode == dark_mode {
+            return;
+        }
+        self.settings.dark_mode = dark_mode;
+        app_theme::apply_app_theme(self.settings.theme_preset, self.settings.dark_mode, cx);
         if let Some(host) = &self.webview_host {
             host.set_color_scheme(self.settings.dark_mode);
         }
         self.save_settings();
+        cx.notify();
+    }
+
+    fn set_theme_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
+        if self.settings.theme_preset == preset {
+            return;
+        }
+        self.settings.theme_preset = preset;
+        app_theme::apply_app_theme(self.settings.theme_preset, self.settings.dark_mode, cx);
+        self.save_settings();
+        self.set_status_toast(format!("Theme -> {}", preset.label()), false, cx);
+        cx.notify();
+    }
+
+    fn toggle_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        if !self.open_settings_sections.remove(&section) {
+            self.open_settings_sections.insert(section);
+        }
+        cx.notify();
+    }
+
+    fn open_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.inspector_open = true;
+        self.inspector_tab = InspectorTab::Settings;
+        self.open_settings_sections.insert(section);
         cx.notify();
     }
 
@@ -1939,8 +1984,7 @@ impl BrowserApp {
                 cx.notify();
             }
             PaletteAction::CheckForUpdates => {
-                self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Settings;
+                self.open_settings_section(SettingsSection::Updates, cx);
                 self.trigger_update_check(true, cx);
             }
             PaletteAction::RescanTools => {
@@ -1948,8 +1992,7 @@ impl BrowserApp {
                 self.set_status_toast("Rescanned page WebMCP tools", false, cx);
             }
             PaletteAction::RunCdpProbe => {
-                self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Settings;
+                self.open_settings_section(SettingsSection::WebMcp, cx);
                 self.run_cdp_webmcp_probe(cx);
             }
             PaletteAction::OpenDevTools => {
@@ -3741,9 +3784,7 @@ impl BrowserApp {
         self.site_skill_editor_input.update(cx, |s, cx| {
             s.set_value(initial, window, cx);
         });
-        self.inspector_open = true;
-        self.inspector_tab = InspectorTab::Settings;
-        cx.notify();
+        self.open_settings_section(SettingsSection::SkillsAndTools, cx);
     }
 
     fn save_editing_site_skill(&mut self, cx: &mut Context<Self>) {
@@ -5572,9 +5613,7 @@ impl BrowserApp {
                                     .tooltip("New mcpbrowser release available on GitHub")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.update_banner_dismissed = false;
-                                        this.inspector_open = true;
-                                        this.inspector_tab = InspectorTab::Settings;
-                                        cx.notify();
+                                        this.open_settings_section(SettingsSection::Updates, cx);
                                     })),
                             )
                         })
@@ -5835,9 +5874,10 @@ impl BrowserApp {
                                                 .primary()
                                                 .label("Import from Edge")
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.inspector_open = true;
-                                                    this.inspector_tab = InspectorTab::Settings;
-                                                    cx.notify();
+                                                    this.open_settings_section(
+                                                        SettingsSection::EdgeImport,
+                                                        cx,
+                                                    );
                                                 })),
                                         )
                                         .child(
@@ -6610,14 +6650,13 @@ impl BrowserApp {
                     .items_center()
                     .justify_between()
                     .px_3()
-                    .py_2()
+                    .py_1p5()
                     .gap_2()
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
                         TabBar::new("dock-tabs")
                             .segmented()
-                            .small()
                             .selected_index(active_tab.index())
                             .on_click(cx.listener(|this, idx: &usize, _, cx| {
                                 this.inspector_tab = InspectorTab::from_index(*idx);
@@ -9663,9 +9702,102 @@ impl BrowserApp {
             )
     }
 
+    fn render_settings_section(
+        &self,
+        id: &'static str,
+        section: SettingsSection,
+        title: &'static str,
+        summary: String,
+        body: impl FnOnce() -> AnyElement,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let is_open = self.open_settings_sections.contains(&section);
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id(id)
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.accent.opacity(0.65)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_settings_section(section, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(
+                                Icon::new(if is_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(title),
+                            ),
+                    )
+                    .when(!summary.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .max_w(px(170.0))
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(summary),
+                        )
+                    }),
+            )
+            .when(is_open, |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .pb_3()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border.opacity(0.7))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(body()),
+                )
+            })
+    }
+
     fn render_settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let cfg = &self.settings.bridge_config;
+        let cfg = self.settings.bridge_config.clone();
         let native_active_now = self
             .webview_host
             .as_ref()
@@ -9685,1277 +9817,82 @@ impl BrowserApp {
         let edge_import_status = self.edge_import_status.clone();
         let copied_notice = self.copied_notice.clone();
 
+        let appearance_summary = format!(
+            "{} · {}",
+            self.settings.theme_preset.label(),
+            if self.settings.dark_mode {
+                "Dark"
+            } else {
+                "Light"
+            }
+        );
+        let general_summary = self.settings.search_engine.label().to_string();
+        let notifications_summary = match (
+            self.settings.agent_attention_sound,
+            self.settings.agent_attention_taskbar,
+        ) {
+            (true, true) => "Sound & Taskbar".to_string(),
+            (true, false) => "Sound only".to_string(),
+            (false, true) => "Taskbar only".to_string(),
+            (false, false) => "Off".to_string(),
+        };
+        let edge_summary = if edge_profiles.is_empty() {
+            "Manual".to_string()
+        } else if edge_profiles.len() == 1 {
+            "1 profile".to_string()
+        } else {
+            format!("{} profiles", edge_profiles.len())
+        };
+        let webmcp_rules_count = approved.len() + denied.len();
+        let webmcp_summary = if webmcp_rules_count == 0 {
+            self.settings.tab_exposure_policy.label().to_string()
+        } else {
+            format!(
+                "{} · {} rule(s)",
+                self.settings.tab_exposure_policy.label(),
+                webmcp_rules_count
+            )
+        };
+        let cached_packs = self.custom_tools.packs.clone();
+        let site_skills = SiteSkillStore::list_for_profile(&self.profile_name);
+        let skills_summary = format!(
+            "{} site(s) · {} skill(s)",
+            cached_packs.len(),
+            site_skills.len()
+        );
+        let agents_summary = self.settings.selected_agent.short_label().to_string();
+        let updates_summary = if let Some(rel) = &self.available_update {
+            format!("{} available", rel.tag_name)
+        } else {
+            format!("v{}", updater::current_version())
+        };
+
         div()
             .id("settings-panel-scroll")
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .flex_1()
             .overflow_y_scroll()
             .p_3()
-            .gap_3()
-            // Section -1: Continue from Microsoft Edge
-            .child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.primary.opacity(0.35))
-                    .bg(theme.background)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme.primary)
-                                    .child("CONTINUE FROM MICROSOFT EDGE"),
-                            )
-                            .child(
-                                Button::new("btn-refresh-edge")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::RefreshCw)
-                                    .tooltip("Re-scan Edge profiles")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.edge_profiles = edge_import::discover_edge_profiles();
-                                        this.selected_edge_profile_idx = 0;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Step 1 imports Bookmarks & History from Edge. Because Edge encrypts logins with Windows v20 App-Bound Encryption, Step 2 uses the 1-click Edge Companion Extension to sync 100% of your logins (YouTube, Google, GitHub, M365) at once."),
-                    )
-                    .when(!edge_profiles.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .children(edge_profiles.iter().enumerate().map(|(ix, prof)| {
-                                    let label = if let Some(user) = &prof.user_name {
-                                        format!("{} ({})", prof.display_name, truncate_str(user, 18))
-                                    } else {
-                                        prof.display_name.clone()
-                                    };
-                                    Button::new(SharedString::from(format!("edge-prof-{ix}")))
-                                        .xsmall()
-                                        .when(ix == selected_edge_idx, |b| b.primary())
-                                        .when(ix != selected_edge_idx, |b| b.outline())
-                                        .label(label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_edge_profile_idx = ix;
-                                            cx.notify();
-                                        }))
-                                })),
-                        )
+            .gap_2()
+            // 1. Appearance & Theme
+            .child(self.render_settings_section(
+                "sec-settings-appearance",
+                SettingsSection::Appearance,
+                "Appearance & Theme",
+                appearance_summary,
+                || {
+                    let is_dark = self.settings.dark_mode;
+                    let active_preset = self.settings.theme_preset;
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
                         .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(
-                                    Button::new("btn-run-edge-import")
-                                        .xsmall()
-                                        .primary()
-                                        .icon(IconName::Download)
-                                        .label("1. Import Bookmarks & History")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.run_edge_profile_import(cx);
-                                        })),
-                                )
-                                .when(!self.settings.bookmarks.is_empty(), |row| {
-                                    row.child(
-                                        Button::new("btn-clear-all-bookmarks")
-                                            .xsmall()
-                                            .ghost()
-                                            .label("Clear Bookmarks")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.settings.bookmarks.clear();
-                                                this.save_settings();
-                                                this.set_status_toast(
-                                                    "Cleared all saved bookmarks",
-                                                    false,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                }),
-                        )
-                    })
-                    .when(edge_profiles.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("No Microsoft Edge profile directory detected in %LOCALAPPDATA%."),
-                        )
-                    })
-                    .when_some(edge_import_status, |d, note| {
-                        d.child(
-                            div()
-                                .p_2()
-                                .rounded_md()
-                                .bg(theme.secondary.opacity(0.6))
-                                .text_xs()
-                                .text_color(theme.foreground)
-                                .child(note),
-                        )
-                    })
-                    // Step 2: Live Edge Companion Extension (Sync ALL logins in 1 click)
-                    .child(
-                        div()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(theme.foreground)
-                                    .child("2. Sync ALL Edge Logins (1-Time Extension Setup)"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "Load the extension folder in edge://extensions (Developer Mode), paste the persistent token once (server {}), and click 'Sync ALL Edge Logins'.",
-                                        handoff_url
-                                    )),
-                            )
-                            .when(handoff_port_conflict, |col| {
-                                col.child(
-                                    div()
-                                        .p_2()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(theme.warning.opacity(0.6))
-                                        .bg(theme.warning.opacity(0.12))
-                                        .text_xs()
-                                        .text_color(theme.warning)
-                                        .child(format!(
-                                            "Port 47891 is already in use. This instance is listening on {} — copy this Server URL into the Edge extension popup.",
-                                            handoff_url
-                                        )),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("btn-copy-handoff-token")
-                                            .xsmall()
-                                            .primary()
-                                            .icon(IconName::Copy)
-                                            .label("Copy Pairing Token")
-                                            .on_click(cx.listener({
-                                                let tok = handoff_token.clone();
-                                                move |this, _, _, cx| {
-                                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                                        tok.clone(),
-                                                    ));
-                                                    this.set_status_toast(
-                                                        "Copied persistent Pairing Token",
-                                                        false,
-                                                        cx,
-                                                    );
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("btn-open-ext-folder")
-                                            .xsmall()
-                                            .outline()
-                                            .icon(IconName::FolderOpen)
-                                            .label("Extension Folder")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open_extension_folder(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("btn-copy-handoff-url")
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::Copy)
-                                            .label("Copy Server URL")
-                                            .on_click(cx.listener({
-                                                let url = handoff_url.clone();
-                                                move |this, _, _, cx| {
-                                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                                        url.clone(),
-                                                    ));
-                                                    this.set_status_toast(
-                                                        "Copied local handoff server URL",
-                                                        false,
-                                                        cx,
-                                                    );
-                                                }
-                                            })),
-                                    ),
-                            ),
-                    )
-                    // Manual Cookie Paste (JSON or Netscape cookies.txt)
-                    .child(
-                        div()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Or paste Cookie JSON / Netscape cookies.txt"),
-                            )
-                            .child(Textarea::new(&self.cookie_paste_input).small().h(px(56.0)))
-                            .child(
-                                Button::new("btn-paste-cookies")
-                                    .xsmall()
-                                    .outline()
-                                    .label("Inject Pasted Cookies")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.import_pasted_cookies(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            // Section 0: General & Smart Omnibox
-            .child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme.background)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child("GENERAL & OMNIBOX"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Default Search Engine"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .children(SearchEngine::ALL.into_iter().map(|eng| {
-                                let is_sel = self.settings.search_engine == eng;
-                                Button::new(SharedString::from(format!("set-eng-{}", eng.label())))
-                                    .xsmall()
-                                    .when(is_sel, |b| b.primary())
-                                    .when(!is_sel, |b| b.outline())
-                                    .label(eng.label())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_search_engine(eng, cx);
-                                    }))
-                            })),
-                    )
-                    .child(
-                        Switch::new("set-restore-session")
-                            .small()
-                            .checked(self.settings.restore_session)
-                            .label("Restore previous tabs on startup")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.settings.restore_session = *checked;
-                                this.save_settings();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Switch::new("set-show-bookmarks-bar")
-                            .small()
-                            .checked(self.settings.show_bookmarks_bar)
-                            .label("Show Favorites Bar (Ctrl+Shift+B)")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.settings.show_bookmarks_bar = *checked;
-                                this.save_settings();
-                                cx.notify();
-                            })),
-                    ),
-            )
-            // Section 0b: Agent Attention Alerts (Sound + Taskbar Icon Feedback)
-            .child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme.background)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child("AGENT NOTIFICATIONS"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                Switch::new("set-agent-attention-sound")
-                                    .small()
-                                    .checked(self.settings.agent_attention_sound)
-                                    .label("Play sound when agent needs attention")
-                                    .on_click(cx.listener(|this, checked, _, cx| {
-                                        this.settings.agent_attention_sound = *checked;
-                                        this.save_settings();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("btn-test-attention-sound")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Volume2)
-                                    .label("Test")
-                                    .tooltip("Play notification chime")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        if let Some(host) = &this.webview_host {
-                                            host.play_attention_sound();
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        Switch::new("set-agent-attention-taskbar")
-                            .small()
-                            .checked(self.settings.agent_attention_taskbar)
-                            .label("Show badge & highlight on taskbar icon")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.settings.agent_attention_taskbar = *checked;
-                                this.save_settings();
-                                this.sync_taskbar_attention(false);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Alerts you with an amber count badge and chime on approvals/HITL prompts, plus a blue dot when a background agent finishes."),
-                    ),
-            )
-            // Section 1: Appearance & WebMCP Engine
-            .child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme.background)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child("APPEARANCE & WEBMCP ENGINE"),
-                    )
-                    .child(
-                        Switch::new("set-dark-mode")
-                            .small()
-                            .checked(self.settings.dark_mode)
-                            .label("Dark theme")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_theme(window, cx);
-                            })),
-                    )
-                    .child(
-                        Switch::new("set-legacy-compat")
-                            .small()
-                            .checked(cfg.enable_legacy_navigator_compat)
-                            .label("Legacy navigator.modelContext compat")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.toggle_legacy_compat(*checked, cx);
-                            })),
-                    )
-                    .child(
-                        Switch::new("set-decl-forms")
-                            .small()
-                            .checked(cfg.enable_declarative_forms)
-                            .label("Declarative <form toolname> scanner")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.toggle_declarative_forms(*checked, cx);
-                            })),
-                    )
-                    .child(
-                        Switch::new("set-native-flag")
-                            .small()
-                            .checked(cfg.enable_native_webmcp_flag)
-                            .label("Chromium --enable-features=WebMCPTesting")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.toggle_native_webmcp_flag(*checked, cx);
-                            })),
-                    )
-                    .when(restart_needed, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.warning)
-                                .child("Restart mcpbrowser to apply WebView2 engine flag."),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(
-                                Button::new("btn-cdp-probe")
-                                    .xsmall()
-                                    .outline()
-                                    .icon(IconName::Activity)
-                                    .label("Probe Native WebMCP")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_cdp_webmcp_probe(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("btn-open-test-fixture")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Compass)
-                                    .label("Open WebMCP Test Fixture")
-                                    .on_click(cx.listener({
-                                        let url = self.playground_url.clone();
-                                        move |this, _, window, cx| {
-                                            this.navigate_active_to(&url, window, cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .when_some(cdp_output, |d, out| {
-                        d.child(
-                            div()
-                                .p_2()
-                                .rounded_md()
-                                .bg(theme.secondary.opacity(0.6))
-                                .text_xs()
-                                .text_color(theme.foreground)
-                                .child(out),
-                        )
-                    }),
-            )
-            // Section 2: Multi-Tab Context Policy
-            .child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme.background)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child("MULTI-TAB CONTEXT POLICY"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child(
-                                Button::new("policy-active-only")
-                                    .xsmall()
-                                    .when(
-                                        self.settings.tab_exposure_policy
-                                            == TabExposurePolicy::ActiveTabOnly,
-                                        |b| b.primary(),
-                                    )
-                                    .when(
-                                        self.settings.tab_exposure_policy
-                                            != TabExposurePolicy::ActiveTabOnly,
-                                        |b| b.outline(),
-                                    )
-                                    .label("Active Tab Only")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_exposure_policy(
-                                            TabExposurePolicy::ActiveTabOnly,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("policy-all-tabs")
-                                    .xsmall()
-                                    .when(
-                                        self.settings.tab_exposure_policy
-                                            == TabExposurePolicy::AllTabsNamespaced,
-                                        |b| b.primary(),
-                                    )
-                                    .when(
-                                        self.settings.tab_exposure_policy
-                                            != TabExposurePolicy::AllTabsNamespaced,
-                                        |b| b.outline(),
-                                    )
-                                    .label("All Tabs (Namespaced)")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_exposure_policy(
-                                            TabExposurePolicy::AllTabsNamespaced,
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    ),
-            )
-            // Section 3: Origin Permission Memory
-            .child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme.background)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme.muted_foreground)
-                                    .child("ORIGIN PERMISSION MEMORY"),
-                            )
-                            .when(!approved.is_empty() || !denied.is_empty(), |d| {
-                                d.child(
-                                    Button::new("btn-clear-origins")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Clear All")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.settings.approved_origins.clear();
-                                            this.settings.denied_origins.clear();
-                                            this.save_settings();
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    )
-                    .when(approved.is_empty() && denied.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("No saved origin rules yet."),
-                        )
-                    })
-                    .children(approved.into_iter().map(|origin| {
-                        let orig_for_rm = origin.clone();
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(theme.success.opacity(0.12))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.success)
-                                    .child(format!("ALLOW · {origin}")),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("rm-allow-{origin}")))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Revoke")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.settings.approved_origins.remove(&orig_for_rm);
-                                        this.save_settings();
-                                        cx.notify();
-                                    })),
-                            )
-                    }))
-                    .children(denied.into_iter().map(|origin| {
-                        let orig_for_rm = origin.clone();
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(theme.danger.opacity(0.12))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.danger)
-                                    .child(format!("BLOCK · {origin}")),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("rm-deny-{origin}")))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Revoke")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.settings.denied_origins.remove(&orig_for_rm);
-                                        this.save_settings();
-                                        cx.notify();
-                                    })),
-                            )
-                    })),
-            )
-            // Section 4: Direct OpenAI-Compatible API & Custom ACP
-            .child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme.background)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme.muted_foreground)
-                                    .child("DIRECT LLM API & CUSTOM AGENT"),
-                            )
-                            .child(
-                                Button::new("btn-save-profile")
-                                    .xsmall()
-                                    .primary()
-                                    .label("Save")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_custom_profile_from_inputs(cx);
-                                    })),
-                            ),
-                    )
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API Base URL"))
-                    .child(Input::new(&self.direct_url_input).small())
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API Model"))
-                    .child(Input::new(&self.direct_model_input).small())
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API Key (optional)"))
-                    .child(Input::new(&self.direct_key_input).small())
-                    .child(div().text_xs().text_color(theme.muted_foreground).pt_2().child("Custom ACP Command"))
-                    .child(Input::new(&self.custom_cmd_input).small())
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("Custom ACP Arguments"))
-                    .child(Input::new(&self.custom_args_input).small())
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("Custom ACP Env (KEY=VALUE)"))
-                    .child(Textarea::new(&self.custom_env_input).small().h(px(54.0)))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("Extra System Context"))
-                    .child(Textarea::new(&self.system_ctx_input).small().h(px(58.0)))
-                    .when_some(saved_notice, |d, note| {
-                        d.child(div().text_xs().text_color(theme.success).child(note))
-                    }),
-            )
-            // Section 5: Advanced — External MCP Bridge (tucked out of the chat UI!)
-            .child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme.background)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child("ADVANCED · EXTERNAL AGENT BRIDGE"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Internal WebMCP→MCP adapter lets CLI/ACP agents call webpage tools. You can also attach external IDEs via this local endpoint:"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .truncate()
-                                    .child(mcp_url.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("btn-copy-mcp-url")
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::Copy)
-                                            .label("URL")
-                                            .on_click(cx.listener({
-                                                let url = mcp_url.clone();
-                                                move |this, _, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(url.clone()),
-                                                    );
-                                                    this.copied_notice =
-                                                        Some("Copied endpoint URL".into());
-                                                    this.set_status_toast(
-                                                        "Copied MCP endpoint URL",
-                                                        false,
-                                                        cx,
-                                                    );
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("btn-copy-mcp-json")
-                                            .xsmall()
-                                            .outline()
-                                            .label("JSON")
-                                            .on_click(cx.listener({
-                                                let snippet = mcp_json.clone();
-                                                move |this, _, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(snippet.clone()),
-                                                    );
-                                                    this.copied_notice =
-                                                        Some("Copied MCP JSON".into());
-                                                    this.set_status_toast(
-                                                        "Copied MCP JSON snippet",
-                                                        false,
-                                                        cx,
-                                                    );
-                                                }
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .when_some(copied_notice, |d, note| {
-                        d.child(div().text_xs().text_color(theme.primary).child(note))
-                    }),
-            )
-            // Two-Layer Custom Tools Skills (Global + Per-Site) & Cached Sites Manager
-            .child({
-                let skill_bytes = self.custom_skill_text.len();
-                let cached_packs = self.custom_tools.packs.clone();
-                let site_skills = SiteSkillStore::list_for_profile(&self.profile_name);
-                let editing_origin = self.editing_site_skill_origin.clone();
-                let active_tab_origin = self
-                    .active_tab()
-                    .filter(|t| !t.is_inprivate && !t.is_new_tab())
-                    .map(|t| self.tab_site_scope(t))
-                    .filter(|o| o.starts_with("http://") || o.starts_with("https://"));
-
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme.foreground)
-                                    .child("GLOBAL AUTHORING SKILL (ALL SITES)"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if skill_bytes > 6144 {
-                                        theme.warning
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .child(format!("{:.1} KB", skill_bytes as f64 / 1024.0)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Shared Markdown playbook (`custom-webmcp-authoring.md`) for cross-site patterns (batch tools, selectors, Canvas/WebGL, React inputs). Site-specific notes live in Per-Site Skills below."),
-                    )
-                    .child(Textarea::new(&self.skill_editor_input).small().h(px(140.0)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(
-                                Button::new("btn-save-custom-skill")
-                                    .xsmall()
-                                    .primary()
-                                    .label("Save Global Skill")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let next = this.skill_editor_input.read(cx).value().to_string();
-                                        CustomToolSkillStore::save(&this.skill_path, &next);
-                                        this.custom_skill_text = next;
-                                        this.set_status_toast(
-                                            "Saved Global Authoring Skill",
-                                            false,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("btn-reset-custom-skill")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Reset to Default")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let reset =
-                                            CustomToolSkillStore::reset_to_default(&this.skill_path);
-                                        this.custom_skill_text = reset.clone();
-                                        this.skill_editor_input.update(cx, |s, cx| {
-                                            s.set_value(reset, window, cx);
-                                        });
-                                        this.set_status_toast(
-                                            "Reset Global Authoring Skill to default",
-                                            false,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .when_some(active_tab_origin, |row, origin| {
-                                let o = origin.clone();
-                                row.child(
-                                    Button::new("btn-edit-current-site-skill-settings")
-                                        .xsmall()
-                                        .outline()
-                                        .label("Edit Active Site Skill")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_site_skill_editor(o.clone(), window, cx);
-                                        })),
-                                )
-                            }),
-                    )
-                    // Inline Per-Site Skill Editor (when an origin is opened for editing)
-                    .when_some(editing_origin, |col, origin| {
-                        let origin_del = origin.clone();
-                        col.child(
-                            div()
-                                .pt_2()
-                                .border_t_1()
-                                .border_color(theme.info.opacity(0.45))
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(theme.info)
-                                                .truncate()
-                                                .child(format!("SITE SKILL · {origin}")),
-                                        )
-                                        .child(
-                                            Button::new("btn-close-site-skill-editor")
-                                                .xsmall()
-                                                .ghost()
-                                                .icon(IconName::X)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.editing_site_skill_origin = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    Textarea::new(&self.site_skill_editor_input)
-                                        .small()
-                                        .h(px(130.0)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            Button::new("btn-save-site-skill")
-                                                .xsmall()
-                                                .primary()
-                                                .label("Save Site Skill")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.save_editing_site_skill(cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("btn-delete-editing-site-skill")
-                                                .xsmall()
-                                                .danger()
-                                                .label("Delete Site Skill")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.delete_site_skill(
-                                                            &origin_del,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                        ),
-                                ),
-                        )
-                    })
-                    .when(!site_skills.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .pt_2()
-                                .border_t_1()
-                                .border_color(theme.border)
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(theme.foreground)
-                                        .child(format!("Per-Site Skills ({})", site_skills.len())),
-                                )
-                                .children(site_skills.into_iter().enumerate().map(|(ix, sk)| {
-                                    let origin_edit = sk.origin.clone();
-                                    let origin_del = sk.origin.clone();
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .p_2()
-                                        .rounded_md()
-                                        .bg(theme.info.opacity(0.08))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_medium()
-                                                        .text_color(theme.foreground)
-                                                        .truncate()
-                                                        .child(sk.origin.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(format!(
-                                                            "{:.1} KB",
-                                                            sk.bytes as f64 / 1024.0
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "edit-site-skill-{ix}"
-                                                    )))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label("Edit")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.open_site_skill_editor(
-                                                                origin_edit.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                                )
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "del-site-skill-{ix}"
-                                                    )))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::Trash)
-                                                    .tooltip("Delete site skill")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.delete_site_skill(
-                                                                &origin_del,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                                ),
-                                        )
-                                })),
-                        )
-                    })
-                    .when(!cached_packs.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .pt_2()
-                                .border_t_1()
-                                .border_color(theme.border)
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(theme.foreground)
-                                        .child(format!(
-                                            "Cached Custom Tool Sites ({})",
-                                            cached_packs.len()
-                                        )),
-                                )
-                                .children(cached_packs.into_iter().enumerate().map(|(ix, pack)| {
-                                    let scope_key = pack.scope_key();
-                                    let origin_toggle = scope_key.clone();
-                                    let origin_skill = scope_key.clone();
-                                    let origin_del = scope_key.clone();
-                                    let has_sk = SiteSkillStore::exists_non_empty(
-                                        &storage::site_skill_path_for_origin(
-                                            &self.profile_name,
-                                            &scope_key,
-                                        ),
-                                    );
-                                    let next_mode = if pack.mode == SiteToolMode::UseCustom {
-                                        SiteToolMode::PreferNative
-                                    } else {
-                                        SiteToolMode::UseCustom
-                                    };
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .p_2()
-                                        .rounded_md()
-                                        .bg(theme.secondary.opacity(0.45))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_medium()
-                                                        .text_color(theme.foreground)
-                                                        .truncate()
-                                                        .child(scope_key),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(format!(
-                                                            "{} tool(s) · {}{}",
-                                                            pack.tools.len(),
-                                                            if pack.mode == SiteToolMode::UseCustom
-                                                            {
-                                                                "Custom active"
-                                                            } else {
-                                                                "Native preferred"
-                                                            },
-                                                            if has_sk { " · Site skill" } else { "" }
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "pack-skill-{ix}"
-                                                    )))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label("Skill")
-                                                    .tooltip("Edit Per-Site Skill for this origin")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.open_site_skill_editor(
-                                                                origin_skill.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                                )
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "toggle-pack-mode-{ix}"
-                                                    )))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label(if pack.mode == SiteToolMode::UseCustom {
-                                                        "Prefer Native"
-                                                    } else {
-                                                        "Use Custom"
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.set_origin_tool_mode(
-                                                                &origin_toggle,
-                                                                next_mode,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                                )
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "del-pack-{ix}"
-                                                    )))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::Trash)
-                                                    .tooltip("Delete cached custom tools")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.delete_custom_tools_for_origin(
-                                                                &origin_del,
-                                                                None,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                                ),
-                                        )
-                                })),
-                        )
-                    })
-            })
-            // Software Updates (GitHub Releases)
-            .child({
-                let upd = self.settings.auto_update.clone();
-                let checking = self.update_checking;
-                let downloading = self.update_downloading;
-                let status_line = self.update_status_text.clone().unwrap_or_else(|| {
-                    format!("Running v{} · GitHub Releases", updater::current_version())
-                });
-                let last_checked_str = upd
-                    .last_checked_utc
-                    .map(|ts| ts.format("%Y-%m-%d %H:%M UTC").to_string())
-                    .unwrap_or_else(|| "Never".to_string());
-                let avail_rel = self.available_update.clone();
-                let ready_dl = self.downloaded_update.clone();
-                let skipped = upd.skipped_version.clone();
-
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme.foreground)
-                                    .child("SOFTWARE UPDATES (GITHUB RELEASES)"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("v{}", updater::current_version())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{status_line} · Last checked: {last_checked_str}")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .child("Check GitHub Releases automatically"),
-                            )
-                            .child(
-                                Switch::new("sw-auto-update-check")
-                                    .small()
-                                    .checked(upd.auto_check)
-                                    .on_click(cx.listener(|this, checked, _, cx| {
-                                        this.settings.auto_update.auto_check = *checked;
-                                        this.save_settings();
-                                        this.schedule_auto_update_loop();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .when(upd.auto_check, |col| {
-                        let cur_hours = upd.check_interval_hours;
-                        col.child(
                             div()
                                 .flex()
                                 .items_center()
@@ -10965,26 +9902,1456 @@ impl BrowserApp {
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child("Check interval"),
+                                        .child("Mode"),
                                 )
+                                .child(
+                                    TabBar::new("set-mode-tabs")
+                                        .segmented()
+                                        .selected_index(if is_dark { 1 } else { 0 })
+                                        .on_click(cx.listener(|this, idx: &usize, window, cx| {
+                                            this.set_dark_mode(*idx == 1, window, cx);
+                                        }))
+                                        .child(Tab::new().label("Light"))
+                                        .child(Tab::new().label("Dark")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Color theme"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .grid()
+                                        .grid_cols(3)
+                                        .gap_1p5()
+                                        .children(ThemePreset::ALL.into_iter().map(|preset| {
+                                            let selected = preset == active_preset;
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "set-theme-{}",
+                                                    preset.label()
+                                                )))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .border_1()
+                                                .border_color(if selected {
+                                                    theme.primary.opacity(0.65)
+                                                } else {
+                                                    theme.border
+                                                })
+                                                .bg(if selected {
+                                                    theme.primary.opacity(0.13)
+                                                } else {
+                                                    theme.sidebar.opacity(0.65)
+                                                })
+                                                .hover(|s| {
+                                                    if selected {
+                                                        s
+                                                    } else {
+                                                        s.bg(theme.accent)
+                                                    }
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_theme_preset(preset, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .size(px(10.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(preset.swatch_hex())),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .when(selected, |d| d.font_medium())
+                                                        .text_color(if selected {
+                                                            theme.foreground
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
+                                                        .child(preset.label()),
+                                                )
+                                        })),
+                                ),
+                        )
+                        .into_any_element()
+                },
+                cx,
+            ))
+            // 2. General & Omnibox
+            .child(self.render_settings_section(
+                "sec-settings-general",
+                SettingsSection::General,
+                "General & Omnibox",
+                general_summary,
+                || {
+                    let cur_engine = self.settings.search_engine;
+                    let engine_idx = SearchEngine::ALL
+                        .iter()
+                        .position(|e| *e == cur_engine)
+                        .unwrap_or(0);
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Default Search Engine"),
+                                )
+                                .child(
+                                    TabBar::new("set-search-engine-tabs")
+                                        .segmented()
+                                        .selected_index(engine_idx)
+                                        .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                                            if let Some(&eng) = SearchEngine::ALL.get(*idx) {
+                                                this.set_search_engine(eng, cx);
+                                            }
+                                        }))
+                                        .children(
+                                            SearchEngine::ALL
+                                                .into_iter()
+                                                .map(|eng| Tab::new().label(eng.label())),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            Switch::new("set-restore-session")
+                                .small()
+                                .checked(self.settings.restore_session)
+                                .label("Restore previous tabs on startup")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.settings.restore_session = *checked;
+                                    this.save_settings();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Switch::new("set-show-bookmarks-bar")
+                                .small()
+                                .checked(self.settings.show_bookmarks_bar)
+                                .label("Show Favorites Bar (Ctrl+Shift+B)")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.settings.show_bookmarks_bar = *checked;
+                                    this.save_settings();
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                },
+                cx,
+            ))
+            // 3. Agent Notifications (Sound + Taskbar Feedback)
+            .child(self.render_settings_section(
+                "sec-settings-notifications",
+                SettingsSection::Notifications,
+                "Agent Notifications",
+                notifications_summary,
+                || {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    Switch::new("set-agent-attention-sound")
+                                        .small()
+                                        .checked(self.settings.agent_attention_sound)
+                                        .label("Play sound when agent needs attention")
+                                        .on_click(cx.listener(|this, checked, _, cx| {
+                                            this.settings.agent_attention_sound = *checked;
+                                            this.save_settings();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-test-attention-sound")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::Volume2)
+                                        .label("Test")
+                                        .tooltip("Play notification chime")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            if let Some(host) = &this.webview_host {
+                                                host.play_attention_sound();
+                                            }
+                                        })),
+                                ),
+                        )
+                        .child(
+                            Switch::new("set-agent-attention-taskbar")
+                                .small()
+                                .checked(self.settings.agent_attention_taskbar)
+                                .label("Show badge & highlight on taskbar icon")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.settings.agent_attention_taskbar = *checked;
+                                    this.save_settings();
+                                    this.sync_taskbar_attention(false);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Shows an amber count badge and plays a chime on approvals or in-page prompts, plus a blue dot when a background agent finishes."),
+                        )
+                        .into_any_element()
+                },
+                cx,
+            ))
+            // 4. Microsoft Edge Import & Logins
+            .child(self.render_settings_section(
+                "sec-settings-edge",
+                SettingsSection::EdgeImport,
+                "Microsoft Edge Import & Logins",
+                edge_summary,
+                || {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Step 1 imports Bookmarks & History from Edge. Step 2 uses the Edge Companion Extension to sync live logins (including Windows v20 App-Bound cookies) in one click."),
+                                )
+                                .child(
+                                    Button::new("btn-refresh-edge")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::RefreshCw)
+                                        .tooltip("Re-scan Edge profiles")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.edge_profiles =
+                                                edge_import::discover_edge_profiles();
+                                            this.selected_edge_profile_idx = 0;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(!edge_profiles.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(edge_profiles.iter().enumerate().map(|(ix, prof)| {
+                                        let selected = ix == selected_edge_idx;
+                                        let label = if let Some(user) = &prof.user_name {
+                                            format!(
+                                                "{} ({})",
+                                                prof.display_name,
+                                                truncate_str(user, 18)
+                                            )
+                                        } else {
+                                            prof.display_name.clone()
+                                        };
+                                        div()
+                                            .id(SharedString::from(format!("edge-prof-{ix}")))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .border_color(if selected {
+                                                theme.primary.opacity(0.65)
+                                            } else {
+                                                theme.border
+                                            })
+                                            .bg(if selected {
+                                                theme.primary.opacity(0.12)
+                                            } else {
+                                                theme.sidebar.opacity(0.6)
+                                            })
+                                            .text_xs()
+                                            .when(selected, |el| el.font_medium())
+                                            .text_color(if selected {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.selected_edge_profile_idx = ix;
+                                                cx.notify();
+                                            }))
+                                            .child(label)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("btn-run-edge-import")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(IconName::Download)
+                                            .label("1. Import Bookmarks & History")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.run_edge_profile_import(cx);
+                                            })),
+                                    )
+                                    .when(!self.settings.bookmarks.is_empty(), |row| {
+                                        row.child(
+                                            Button::new("btn-clear-all-bookmarks")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Clear Bookmarks")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.settings.bookmarks.clear();
+                                                    this.save_settings();
+                                                    this.set_status_toast(
+                                                        "Cleared all saved bookmarks",
+                                                        false,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    }),
+                            )
+                        })
+                        .when(edge_profiles.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("No Microsoft Edge profile directory detected in %LOCALAPPDATA%."),
+                            )
+                        })
+                        .when_some(edge_import_status, |d, note| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(theme.secondary.opacity(0.6))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(note),
+                            )
+                        })
+                        // Step 2: Live Edge Companion Extension
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.foreground)
+                                        .child("2. Sync ALL Edge Logins (1-Time Extension Setup)"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!(
+                                            "Load the extension folder in edge://extensions (Developer Mode), paste the persistent token once (server {}), and click 'Sync ALL Edge Logins'.",
+                                            handoff_url
+                                        )),
+                                )
+                                .when(handoff_port_conflict, |col| {
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .p_2()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(theme.warning.opacity(0.6))
+                                            .bg(theme.warning.opacity(0.12))
+                                            .text_xs()
+                                            .text_color(theme.warning)
+                                            .child(format!(
+                                                "Port 47891 is already in use. This instance is listening on {} — copy this Server URL into the Edge extension popup.",
+                                                handoff_url
+                                            )),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("btn-copy-handoff-token")
+                                                .xsmall()
+                                                .outline()
+                                                .icon(IconName::Copy)
+                                                .label("Copy Pairing Token")
+                                                .on_click(cx.listener({
+                                                    let tok = handoff_token.clone();
+                                                    move |this, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(tok.clone()),
+                                                        );
+                                                        this.set_status_toast(
+                                                            "Copied persistent Pairing Token",
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("btn-open-ext-folder")
+                                                .xsmall()
+                                                .outline()
+                                                .icon(IconName::FolderOpen)
+                                                .label("Extension Folder")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_extension_folder(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("btn-copy-handoff-url")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Copy)
+                                                .label("Copy Server URL")
+                                                .on_click(cx.listener({
+                                                    let url = handoff_url.clone();
+                                                    move |this, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(url.clone()),
+                                                        );
+                                                        this.set_status_toast(
+                                                            "Copied local handoff server URL",
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }
+                                                })),
+                                        ),
+                                ),
+                        )
+                        // Manual Cookie Paste
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Or paste Cookie JSON / Netscape cookies.txt"),
+                                )
+                                .child(Textarea::new(&self.cookie_paste_input).small().h(px(56.0)))
+                                .child(
+                                    div().flex().justify_start().child(
+                                        Button::new("btn-paste-cookies")
+                                            .xsmall()
+                                            .outline()
+                                            .label("Inject Pasted Cookies")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.import_pasted_cookies(window, cx);
+                                            })),
+                                    ),
+                                ),
+                        )
+                        .into_any_element()
+                },
+                cx,
+            ))
+            // 5. WebMCP Engine, Multi-Tab Policy & Permissions
+            .child(self.render_settings_section(
+                "sec-settings-webmcp",
+                SettingsSection::WebMcp,
+                "WebMCP Engine & Permissions",
+                webmcp_summary,
+                || {
+                    let policy_idx = if self.settings.tab_exposure_policy
+                        == TabExposurePolicy::ActiveTabOnly
+                    {
+                        0
+                    } else {
+                        1
+                    };
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(
+                            Switch::new("set-legacy-compat")
+                                .small()
+                                .checked(cfg.enable_legacy_navigator_compat)
+                                .label("Legacy navigator.modelContext compat")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.toggle_legacy_compat(*checked, cx);
+                                })),
+                        )
+                        .child(
+                            Switch::new("set-decl-forms")
+                                .small()
+                                .checked(cfg.enable_declarative_forms)
+                                .label("Declarative <form toolname> scanner")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.toggle_declarative_forms(*checked, cx);
+                                })),
+                        )
+                        .child(
+                            Switch::new("set-native-flag")
+                                .small()
+                                .checked(cfg.enable_native_webmcp_flag)
+                                .label("Chromium --enable-features=WebMCPTesting")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.toggle_native_webmcp_flag(*checked, cx);
+                                })),
+                        )
+                        .when(restart_needed, |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(theme.warning)
+                                    .child("Restart mcpbrowser to apply WebView2 engine flag."),
+                            )
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    Button::new("btn-cdp-probe")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::Activity)
+                                        .label("Probe Native WebMCP")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_cdp_webmcp_probe(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-open-test-fixture")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Compass)
+                                        .label("Open Test Fixture")
+                                        .on_click(cx.listener({
+                                            let url = self.playground_url.clone();
+                                            move |this, _, window, cx| {
+                                                this.navigate_active_to(&url, window, cx);
+                                            }
+                                        })),
+                                ),
+                        )
+                        .when_some(cdp_output, |d, out| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(theme.secondary.opacity(0.6))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(out),
+                            )
+                        })
+                        // Multi-Tab Context Policy
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.foreground)
+                                        .child("Multi-Tab Context Policy"),
+                                )
+                                .child(
+                                    TabBar::new("set-tab-policy-tabs")
+                                        .segmented()
+                                        .selected_index(policy_idx)
+                                        .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                                            let next = if *idx == 0 {
+                                                TabExposurePolicy::ActiveTabOnly
+                                            } else {
+                                                TabExposurePolicy::AllTabsNamespaced
+                                            };
+                                            this.set_exposure_policy(next, cx);
+                                        }))
+                                        .child(Tab::new().label("Active Tab Only"))
+                                        .child(Tab::new().label("All Tabs (Namespaced)")),
+                                ),
+                        )
+                        // Origin Permission Memory
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_1()
-                                        .children([(1u64, "1h"), (6, "6h"), (24, "24h"), (168, "7d")].into_iter().map(
-                                            |(hrs, lbl)| {
-                                                let active = cur_hours == hrs;
-                                                Button::new(SharedString::from(format!(
-                                                    "upd-interval-{hrs}"
-                                                )))
-                                                .xsmall()
-                                                .when(active, |b| b.primary())
-                                                .when(!active, |b| b.outline())
-                                                .label(lbl)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.settings.auto_update.check_interval_hours =
-                                                        hrs;
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(theme.foreground)
+                                                .child("Origin Permission Memory"),
+                                        )
+                                        .when(!approved.is_empty() || !denied.is_empty(), |d| {
+                                            d.child(
+                                                Button::new("btn-clear-origins")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Clear All")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.settings.approved_origins.clear();
+                                                        this.settings.denied_origins.clear();
+                                                        this.save_settings();
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                )
+                                .when(approved.is_empty() && denied.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("No saved origin rules yet."),
+                                    )
+                                })
+                                .children(approved.into_iter().map(|origin| {
+                                    let orig_for_rm = origin.clone();
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(theme.success.opacity(0.12))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(theme.success)
+                                                .child(format!("ALLOW · {origin}")),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "rm-allow-{origin}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Revoke")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings
+                                                    .approved_origins
+                                                    .remove(&orig_for_rm);
+                                                this.save_settings();
+                                                cx.notify();
+                                            })),
+                                        )
+                                }))
+                                .children(denied.into_iter().map(|origin| {
+                                    let orig_for_rm = origin.clone();
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(theme.danger.opacity(0.12))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(theme.danger)
+                                                .child(format!("BLOCK · {origin}")),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "rm-deny-{origin}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Revoke")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings.denied_origins.remove(&orig_for_rm);
+                                                this.save_settings();
+                                                cx.notify();
+                                            })),
+                                        )
+                                })),
+                        )
+                        .into_any_element()
+                },
+                cx,
+            ))
+            // 6. Two-Layer Custom Tools Skills & Cached Sites Manager
+            .child(self.render_settings_section(
+                "sec-settings-skills",
+                SettingsSection::SkillsAndTools,
+                "Skills & Cached Custom Tools",
+                skills_summary,
+                || {
+                    let skill_bytes = self.custom_skill_text.len();
+                    let editing_origin = self.editing_site_skill_origin.clone();
+                    let active_tab_origin = self
+                        .active_tab()
+                        .filter(|t| !t.is_inprivate && !t.is_new_tab())
+                        .map(|t| self.tab_site_scope(t))
+                        .filter(|o| o.starts_with("http://") || o.starts_with("https://"));
+
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.foreground)
+                                        .child("Global Authoring Skill (All Sites)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if skill_bytes > 6144 {
+                                            theme.warning
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(format!("{:.1} KB", skill_bytes as f64 / 1024.0)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Shared Markdown playbook (`custom-webmcp-authoring.md`) for cross-site patterns. Site-specific notes live in Per-Site Skills below."),
+                        )
+                        .child(Textarea::new(&self.skill_editor_input).small().h(px(130.0)))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    Button::new("btn-save-custom-skill")
+                                        .xsmall()
+                                        .outline()
+                                        .label("Save Global Skill")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let next =
+                                                this.skill_editor_input.read(cx).value().to_string();
+                                            CustomToolSkillStore::save(&this.skill_path, &next);
+                                            this.custom_skill_text = next;
+                                            this.set_status_toast(
+                                                "Saved Global Authoring Skill",
+                                                false,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("btn-reset-custom-skill")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Reset to Default")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let reset = CustomToolSkillStore::reset_to_default(
+                                                &this.skill_path,
+                                            );
+                                            this.custom_skill_text = reset.clone();
+                                            this.skill_editor_input.update(cx, |s, cx| {
+                                                s.set_value(reset, window, cx);
+                                            });
+                                            this.set_status_toast(
+                                                "Reset Global Authoring Skill to default",
+                                                false,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .when_some(active_tab_origin, |row, origin| {
+                                    let o = origin.clone();
+                                    row.child(
+                                        Button::new("btn-edit-current-site-skill-settings")
+                                            .xsmall()
+                                            .outline()
+                                            .label("Edit Active Site Skill")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_site_skill_editor(o.clone(), window, cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                        .when_some(editing_origin, |col, origin| {
+                            let origin_del = origin.clone();
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(theme.info.opacity(0.45))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(theme.info)
+                                                    .truncate()
+                                                    .child(format!("SITE SKILL · {origin}")),
+                                            )
+                                            .child(
+                                                Button::new("btn-close-site-skill-editor")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::X)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.editing_site_skill_origin = None;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        Textarea::new(&self.site_skill_editor_input)
+                                            .small()
+                                            .h(px(125.0)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("btn-save-site-skill")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label("Save Site Skill")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.save_editing_site_skill(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("btn-delete-editing-site-skill")
+                                                    .xsmall()
+                                                    .danger()
+                                                    .label("Delete Site Skill")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.delete_site_skill(
+                                                                &origin_del,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                        })
+                        .when(!site_skills.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(theme.foreground)
+                                            .child(format!("Per-Site Skills ({})", site_skills.len())),
+                                    )
+                                    .children(site_skills.into_iter().enumerate().map(|(ix, sk)| {
+                                        let origin_edit = sk.origin.clone();
+                                        let origin_del = sk.origin.clone();
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .p_2()
+                                            .rounded_md()
+                                            .bg(theme.info.opacity(0.08))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(theme.foreground)
+                                                            .truncate()
+                                                            .child(sk.origin.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(format!(
+                                                                "{:.1} KB",
+                                                                sk.bytes as f64 / 1024.0
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_none()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "edit-site-skill-{ix}"
+                                                        )))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("Edit")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.open_site_skill_editor(
+                                                                    origin_edit.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "del-site-skill-{ix}"
+                                                        )))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(IconName::Trash)
+                                                        .tooltip("Delete site skill")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.delete_site_skill(
+                                                                    &origin_del,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    ),
+                                            )
+                                    })),
+                            )
+                        })
+                        .when(!cached_packs.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(theme.foreground)
+                                            .child(format!(
+                                                "Cached Custom Tool Sites ({})",
+                                                cached_packs.len()
+                                            )),
+                                    )
+                                    .children(cached_packs.into_iter().enumerate().map(|(ix, pack)| {
+                                        let scope_key = pack.scope_key();
+                                        let origin_toggle = scope_key.clone();
+                                        let origin_skill = scope_key.clone();
+                                        let origin_del = scope_key.clone();
+                                        let has_sk = SiteSkillStore::exists_non_empty(
+                                            &storage::site_skill_path_for_origin(
+                                                &self.profile_name,
+                                                &scope_key,
+                                            ),
+                                        );
+                                        let next_mode = if pack.mode == SiteToolMode::UseCustom {
+                                            SiteToolMode::PreferNative
+                                        } else {
+                                            SiteToolMode::UseCustom
+                                        };
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .p_2()
+                                            .rounded_md()
+                                            .bg(theme.secondary.opacity(0.45))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(theme.foreground)
+                                                            .truncate()
+                                                            .child(scope_key),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(format!(
+                                                                "{} tool(s) · {}{}",
+                                                                pack.tools.len(),
+                                                                if pack.mode
+                                                                    == SiteToolMode::UseCustom
+                                                                {
+                                                                    "Custom active"
+                                                                } else {
+                                                                    "Native preferred"
+                                                                },
+                                                                if has_sk {
+                                                                    " · Site skill"
+                                                                } else {
+                                                                    ""
+                                                                }
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_none()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "pack-skill-{ix}"
+                                                        )))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("Skill")
+                                                        .tooltip("Edit Per-Site Skill")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.open_site_skill_editor(
+                                                                    origin_skill.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "toggle-pack-mode-{ix}"
+                                                        )))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label(
+                                                            if pack.mode == SiteToolMode::UseCustom
+                                                            {
+                                                                "Prefer Native"
+                                                            } else {
+                                                                "Use Custom"
+                                                            },
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.set_origin_tool_mode(
+                                                                    &origin_toggle,
+                                                                    next_mode,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "del-pack-{ix}"
+                                                        )))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(IconName::Trash)
+                                                        .tooltip("Delete cached custom tools")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.delete_custom_tools_for_origin(
+                                                                    &origin_del,
+                                                                    None,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    ),
+                                            )
+                                    })),
+                            )
+                        })
+                        .into_any_element()
+                },
+                cx,
+            ))
+            // 7. Agent Profiles (Direct API / Custom ACP) & External MCP Bridge
+            .child(self.render_settings_section(
+                "sec-settings-agents",
+                SettingsSection::AgentsAndBridge,
+                "Agent Profiles & External MCP Bridge",
+                agents_summary,
+                || {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.foreground)
+                                        .child("Direct OpenAI-Compatible API & Custom ACP"),
+                                )
+                                .child(
+                                    Button::new("btn-save-profile")
+                                        .xsmall()
+                                        .outline()
+                                        .label("Save")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_custom_profile_from_inputs(cx);
+                                        })),
+                                ),
+                        )
+                        .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API Base URL"))
+                        .child(Input::new(&self.direct_url_input).small())
+                        .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API Model"))
+                        .child(Input::new(&self.direct_model_input).small())
+                        .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API Key (optional)"))
+                        .child(Input::new(&self.direct_key_input).small())
+                        .child(div().text_xs().text_color(theme.muted_foreground).pt_1().child("Custom ACP Command"))
+                        .child(Input::new(&self.custom_cmd_input).small())
+                        .child(div().text_xs().text_color(theme.muted_foreground).child("Custom ACP Arguments"))
+                        .child(Input::new(&self.custom_args_input).small())
+                        .child(div().text_xs().text_color(theme.muted_foreground).child("Custom ACP Env (KEY=VALUE)"))
+                        .child(Textarea::new(&self.custom_env_input).small().h(px(54.0)))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child("Extra System Context"))
+                        .child(Textarea::new(&self.system_ctx_input).small().h(px(58.0)))
+                        .when_some(saved_notice, |d, note| {
+                            d.child(div().text_xs().text_color(theme.success).child(note))
+                        })
+                        // External Agent Bridge
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.foreground)
+                                        .child("External Agent Bridge (Local MCP)"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Attach external IDEs or CLI agents to this browser's WebMCP tools:"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .truncate()
+                                                .child(mcp_url.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_none()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new("btn-copy-mcp-url")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(IconName::Copy)
+                                                        .label("URL")
+                                                        .on_click(cx.listener({
+                                                            let url = mcp_url.clone();
+                                                            move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        url.clone(),
+                                                                    ),
+                                                                );
+                                                                this.copied_notice = Some(
+                                                                    "Copied endpoint URL".into(),
+                                                                );
+                                                                this.set_status_toast(
+                                                                    "Copied MCP endpoint URL",
+                                                                    false,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("btn-copy-mcp-json")
+                                                        .xsmall()
+                                                        .outline()
+                                                        .label("JSON")
+                                                        .on_click(cx.listener({
+                                                            let snippet = mcp_json.clone();
+                                                            move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        snippet.clone(),
+                                                                    ),
+                                                                );
+                                                                this.copied_notice = Some(
+                                                                    "Copied MCP JSON".into(),
+                                                                );
+                                                                this.set_status_toast(
+                                                                    "Copied MCP JSON snippet",
+                                                                    false,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                                .when_some(copied_notice, |d, note| {
+                                    d.child(div().text_xs().text_color(theme.primary).child(note))
+                                }),
+                        )
+                        .into_any_element()
+                },
+                cx,
+            ))
+            // 8. Software Updates (GitHub Releases)
+            .child(self.render_settings_section(
+                "sec-settings-updates",
+                SettingsSection::Updates,
+                "Software Updates",
+                updates_summary,
+                || {
+                    let upd = self.settings.auto_update.clone();
+                    let checking = self.update_checking;
+                    let downloading = self.update_downloading;
+                    let status_line = self.update_status_text.clone().unwrap_or_else(|| {
+                        format!("Running v{} · GitHub Releases", updater::current_version())
+                    });
+                    let last_checked_str = upd
+                        .last_checked_utc
+                        .map(|ts| ts.format("%Y-%m-%d %H:%M UTC").to_string())
+                        .unwrap_or_else(|| "Never".to_string());
+                    let avail_rel = self.available_update.clone();
+                    let ready_dl = self.downloaded_update.clone();
+                    let skipped = upd.skipped_version.clone();
+                    let intervals = [(1u64, "1h"), (6, "6h"), (24, "24h"), (168, "7d")];
+                    let interval_idx = intervals
+                        .iter()
+                        .position(|(h, _)| *h == upd.check_interval_hours)
+                        .unwrap_or(1);
+
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{status_line} · Last checked: {last_checked_str}")),
+                        )
+                        .child(
+                            Switch::new("sw-auto-update-check")
+                                .small()
+                                .checked(upd.auto_check)
+                                .label("Check GitHub Releases automatically")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.settings.auto_update.auto_check = *checked;
+                                    this.save_settings();
+                                    this.schedule_auto_update_loop();
+                                    cx.notify();
+                                })),
+                        )
+                        .when(upd.auto_check, |col| {
+                            col.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Check interval"),
+                                    )
+                                    .child(
+                                        TabBar::new("set-update-interval-tabs")
+                                            .segmented()
+                                            .selected_index(interval_idx)
+                                            .on_click(cx.listener(move |this, idx: &usize, _, cx| {
+                                                if let Some(&(hrs, lbl)) = intervals.get(*idx) {
+                                                    this.settings
+                                                        .auto_update
+                                                        .check_interval_hours = hrs;
                                                     this.save_settings();
                                                     this.schedule_auto_update_loop();
                                                     this.set_status_toast(
@@ -10995,143 +11362,129 @@ impl BrowserApp {
                                                         cx,
                                                     );
                                                     cx.notify();
-                                                }))
-                                            },
-                                        )),
-                                ),
+                                                }
+                                            }))
+                                            .children(
+                                                intervals
+                                                    .into_iter()
+                                                    .map(|(_, lbl)| Tab::new().label(lbl)),
+                                            ),
+                                    ),
+                            )
+                        })
+                        .child(
+                            Switch::new("sw-auto-update-download")
+                                .small()
+                                .checked(upd.auto_download)
+                                .label("Auto-download & SHA-256 verify installer")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.settings.auto_update.auto_download = *checked;
+                                    this.save_settings();
+                                    cx.notify();
+                                })),
                         )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .child("Auto-download & SHA-256 verify installer"),
-                            )
-                            .child(
-                                Switch::new("sw-auto-update-download")
-                                    .small()
-                                    .checked(upd.auto_download)
-                                    .on_click(cx.listener(|this, checked, _, cx| {
-                                        this.settings.auto_update.auto_download = *checked;
-                                        this.save_settings();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.foreground)
-                                    .child("Include pre-releases"),
-                            )
-                            .child(
-                                Switch::new("sw-auto-update-prerelease")
-                                    .small()
-                                    .checked(upd.include_prereleases)
-                                    .on_click(cx.listener(|this, checked, _, cx| {
-                                        this.settings.auto_update.include_prereleases = *checked;
-                                        this.save_settings();
-                                        this.schedule_auto_update_loop();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new("btn-check-updates-now")
-                                    .xsmall()
-                                    .primary()
-                                    .icon(IconName::RefreshCw)
-                                    .disabled(checking)
-                                    .label(if checking {
-                                        "Checking..."
-                                    } else {
-                                        "Check Now"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_update_check(true, cx);
-                                    })),
-                            )
-                            .when_some(ready_dl, |row, (rel, _, _)| {
-                                row.child(
-                                    Button::new("btn-settings-install-update")
+                        .child(
+                            Switch::new("sw-auto-update-prerelease")
+                                .small()
+                                .checked(upd.include_prereleases)
+                                .label("Include pre-releases")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.settings.auto_update.include_prereleases = *checked;
+                                    this.save_settings();
+                                    this.schedule_auto_update_loop();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("btn-check-updates-now")
                                         .xsmall()
-                                        .primary()
-                                        .icon(IconName::Download)
-                                        .label(format!("Install {} & Restart", rel.tag_name))
+                                        .outline()
+                                        .icon(IconName::RefreshCw)
+                                        .disabled(checking)
+                                        .label(if checking {
+                                            "Checking..."
+                                        } else {
+                                            "Check Now"
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.install_downloaded_update(cx);
+                                            this.trigger_update_check(true, cx);
                                         })),
                                 )
-                            })
-                            .when(
-                                self.downloaded_update.is_none()
-                                    && avail_rel
-                                        .as_ref()
-                                        .is_some_and(|r| r.installer_url.is_some()),
-                                |row| {
-                                    let rel = avail_rel.clone().unwrap();
+                                .when_some(ready_dl, |row, (rel, _, _)| {
                                     row.child(
-                                        Button::new("btn-settings-download-update")
+                                        Button::new("btn-settings-install-update")
                                             .xsmall()
-                                            .outline()
+                                            .primary()
                                             .icon(IconName::Download)
-                                            .disabled(downloading)
-                                            .label(if downloading {
-                                                "Downloading..."
-                                            } else {
-                                                "Download Update"
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.start_update_download(rel.clone(), cx);
+                                            .label(format!("Install {} & Restart", rel.tag_name))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.install_downloaded_update(cx);
                                             })),
                                     )
-                                },
-                            )
-                            .child(
-                                Button::new("btn-open-github-releases")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("GitHub Releases")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_tab(
-                                            updater::GITHUB_RELEASES_PAGE.to_string(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .when_some(skipped, |row, tag| {
-                                row.child(
-                                    Button::new("btn-clear-skipped-update")
+                                })
+                                .when(
+                                    self.downloaded_update.is_none()
+                                        && avail_rel
+                                            .as_ref()
+                                            .is_some_and(|r| r.installer_url.is_some()),
+                                    |row| {
+                                        let rel = avail_rel.clone().unwrap();
+                                        row.child(
+                                            Button::new("btn-settings-download-update")
+                                                .xsmall()
+                                                .primary()
+                                                .icon(IconName::Download)
+                                                .disabled(downloading)
+                                                .label(if downloading {
+                                                    "Downloading..."
+                                                } else {
+                                                    "Download Update"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.start_update_download(rel.clone(), cx);
+                                                })),
+                                        )
+                                    },
+                                )
+                                .child(
+                                    Button::new("btn-open-github-releases")
                                         .xsmall()
                                         .ghost()
-                                        .label(format!("Unskip {tag}"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.settings.auto_update.skipped_version = None;
-                                            this.save_settings();
-                                            this.update_banner_dismissed = false;
-                                            cx.notify();
+                                        .label("GitHub Releases")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_new_tab(
+                                                updater::GITHUB_RELEASES_PAGE.to_string(),
+                                                window,
+                                                cx,
+                                            );
                                         })),
                                 )
-                            }),
-                    )
-            })
+                                .when_some(skipped, |row, tag| {
+                                    row.child(
+                                        Button::new("btn-clear-skipped-update")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(format!("Unskip {tag}"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.auto_update.skipped_version = None;
+                                                this.save_settings();
+                                                this.update_banner_dismissed = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
+                        .into_any_element()
+                },
+                cx,
+            ))
     }
 
     fn render_bookmarks_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {

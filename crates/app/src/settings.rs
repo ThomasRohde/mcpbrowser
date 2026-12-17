@@ -10,6 +10,60 @@ use webmcp_protocol::BridgeConfig;
 use crate::omnibox::SearchEngine;
 use crate::storage;
 
+/// Curated color theme palettes for `mcpbrowser` (each tuned for both Light and Dark mode,
+/// avoiding harsh jet-black buttons on white backgrounds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemePreset {
+    /// Soft Nordic slate-blue (default — calm, low-glare contrast).
+    #[default]
+    Nordic,
+    /// Clean sky/ocean blue.
+    Ocean,
+    /// Calm botanical sage/emerald.
+    Sage,
+    /// Soft muted indigo/lavender.
+    Lavender,
+    /// Warm paper & muted amber/terracotta.
+    Warm,
+    /// Soft neutral graphite gray (toned-down monochrome).
+    Graphite,
+}
+
+impl ThemePreset {
+    pub const ALL: [Self; 6] = [
+        Self::Nordic,
+        Self::Ocean,
+        Self::Sage,
+        Self::Lavender,
+        Self::Warm,
+        Self::Graphite,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nordic => "Nordic",
+            Self::Ocean => "Ocean",
+            Self::Sage => "Sage",
+            Self::Lavender => "Lavender",
+            Self::Warm => "Warm",
+            Self::Graphite => "Graphite",
+        }
+    }
+
+    /// Representative RGB hex swatch shown in the Settings theme selector.
+    pub fn swatch_hex(self) -> u32 {
+        match self {
+            Self::Nordic => 0x3B6B9B,
+            Self::Ocean => 0x2563EB,
+            Self::Sage => 0x2D7A5F,
+            Self::Lavender => 0x5B5FC7,
+            Self::Warm => 0xB45309,
+            Self::Graphite => 0x525B66,
+        }
+    }
+}
+
 /// A saved site bookmark (created in mcpbrowser or imported from Microsoft Edge).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +126,8 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub dark_mode: bool,
     #[serde(default)]
+    pub theme_preset: ThemePreset,
+    #[serde(default)]
     pub search_engine: SearchEngine,
     #[serde(default = "default_true")]
     pub restore_session: bool,
@@ -133,6 +189,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             dark_mode: true,
+            theme_preset: ThemePreset::default(),
             search_engine: SearchEngine::default(),
             restore_session: true,
             show_bookmarks_bar: true,
@@ -185,6 +242,8 @@ mod tests {
         let mut s = AppSettings::default();
         assert!(s.agent_attention_sound);
         assert!(s.agent_attention_taskbar);
+        assert_eq!(s.theme_preset, ThemePreset::Nordic);
+        s.theme_preset = ThemePreset::Sage;
         s.agent_attention_sound = false;
         s.agent_attention_taskbar = false;
         s.bridge_config.enable_native_webmcp_flag = true;
@@ -220,10 +279,12 @@ mod tests {
         assert_eq!(loaded.bookmarks[0].title, "WebMCP Demo");
         assert!(!loaded.agent_attention_sound);
         assert!(!loaded.agent_attention_taskbar);
+        assert_eq!(loaded.theme_preset, ThemePreset::Sage);
 
-        // Legacy settings JSON without notification fields defaults both to true
+        // Legacy settings JSON without notification/theme fields defaults cleanly
         let legacy: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(legacy.agent_attention_sound);
         assert!(legacy.agent_attention_taskbar);
+        assert_eq!(legacy.theme_preset, ThemePreset::Nordic);
     }
 }

@@ -6,12 +6,13 @@ mod playground_server;
 mod report;
 mod settings;
 mod storage;
+mod theme;
 mod updater;
 mod webview_element;
 
 use std::sync::Arc;
 
-use gpui_kit::component::{Theme, ThemeMode, TitleBar};
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 use crate::browser::BrowserApp;
@@ -69,12 +70,11 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             browser::bind_browser_keys(cx);
-            let mode = if initial_settings.dark_mode {
-                ThemeMode::Dark
-            } else {
-                ThemeMode::Light
-            };
-            Theme::change(mode, None, cx);
+            theme::apply_app_theme(
+                initial_settings.theme_preset,
+                initial_settings.dark_mode,
+                cx,
+            );
 
             let bounds = Bounds::centered(None, size(px(1480.0), px(920.0)), cx);
             let options = WindowOptions {
