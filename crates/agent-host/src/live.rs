@@ -31,7 +31,7 @@ async fn exercise(acp: bool) {
     std::fs::create_dir(&cwd).unwrap();
     let (handle, mut events) = if acp {
         assert!(resolve_cli_command("codex-acp").is_some());
-        spawn_agent_session(AgentKind::OpenAiCodex, hub.clone(), cwd.clone(), None, None)
+        spawn_agent_session(AgentKind::OpenAiCodex, hub.clone(), cwd.clone(), None, None, None)
     } else {
         spawn_codex_cli_session(hub.endpoint_url().into(), cwd.clone())
     }

@@ -1,6 +1,6 @@
 #define MyAppName "mcpbrowser"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.2"
+  #define MyAppVersion "1.5.3"
 #endif
 #define MyAppPublisher "mcpbrowser"
 #define MyAppExeName "mcpbrowser.exe"

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use agent_host::{AgentKind, CustomAgentProfile, DirectApiConfig};
+use agent_host::{AgentKind, ClaudeCliOptions, CustomAgentProfile, DirectApiConfig};
 use chrono::{DateTime, Utc};
 use mcp_hub::TabExposurePolicy;
 use serde::{Deserialize, Serialize};
@@ -160,6 +160,9 @@ pub struct AppSettings {
     pub custom_agent: CustomAgentProfile,
     #[serde(default)]
     pub direct_api: DirectApiConfig,
+    /// Model and Effort picker values for the Claude Code CLI agent.
+    #[serde(default)]
+    pub claude_cli: ClaudeCliOptions,
     #[serde(default)]
     pub auto_update: AutoUpdateConfig,
     #[serde(default)]
@@ -239,6 +242,7 @@ impl Default for AppSettings {
             selected_agent: default_agent_kind(),
             custom_agent: CustomAgentProfile::default(),
             direct_api: DirectApiConfig::default(),
+            claude_cli: ClaudeCliOptions::default(),
             auto_update: AutoUpdateConfig::default(),
             bookmarks: Vec::new(),
         }

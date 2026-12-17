@@ -770,20 +770,20 @@ impl BrowserApp {
 
         let direct_url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://generativelanguage.googleapis.com/v1beta/openai or http://localhost:11434/v1")
+                .placeholder("https://api.anthropic.com/v1 (Claude) or an OpenAI-compatible URL such as http://localhost:11434/v1")
                 .default_value(settings.direct_api.base_url.clone())
         });
 
         let direct_model_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("e.g. gemini-2.5-flash, gpt-4.1-mini, qwen3:8b")
+                .placeholder("e.g. claude-opus-5-5, claude-sonnet-5-5, gemini-2.5-flash, qwen3:8b")
                 .default_value(settings.direct_api.model.clone())
         });
 
         let direct_key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("Optional (falls back to GEMINI_API_KEY / OPENAI_API_KEY)")
+                .placeholder("Optional (falls back to ANTHROPIC_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY)")
                 .default_value(settings.direct_api.api_key.clone())
         });
 
@@ -1850,6 +1850,13 @@ impl BrowserApp {
             return;
         }
         if let Some(handle) = &self.agent_session {
+            // Remember Claude Code CLI picks for the next session.
+            if !is_mode
+                && self.settings.selected_agent == AgentKind::ClaudeCode
+                && self.settings.claude_cli.apply(&config_id, &choice_id)
+            {
+                self.save_settings();
+            }
             if is_mode {
                 handle.set_mode(choice_id);
             } else {
@@ -3088,6 +3095,17 @@ impl BrowserApp {
                 self.set_status_toast(msg, true, cx);
             }
         }
+    }
+
+    /// Fill the Direct API fields with the native Claude API preset and save them.
+    /// The API key field is left as is (empty falls back to `ANTHROPIC_API_KEY`).
+    fn apply_claude_direct_api_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let preset = agent_host::DirectApiConfig::claude();
+        self.direct_url_input
+            .update(cx, |s, cx| s.set_value(preset.base_url.clone(), window, cx));
+        self.direct_model_input
+            .update(cx, |s, cx| s.set_value(preset.model.clone(), window, cx));
+        self.save_custom_profile_from_inputs(cx);
     }
 
     fn save_custom_profile_from_inputs(&mut self, cx: &mut Context<Self>) {
@@ -4879,6 +4897,7 @@ impl BrowserApp {
             cwd,
             custom_prof,
             direct_api,
+            Some(self.settings.claude_cli.clone()),
         ) {
             Ok((handle, mut ev_rx)) => {
                 self.agent_session = Some(handle);
@@ -11766,16 +11785,31 @@ impl BrowserApp {
                                         .text_xs()
                                         .font_medium()
                                         .text_color(theme.foreground)
-                                        .child("Direct OpenAI-Compatible API & Custom ACP"),
+                                        .child("Direct API (Claude or OpenAI-Compatible) & Custom ACP"),
                                 )
                                 .child(
-                                    Button::new("btn-save-profile")
-                                        .xsmall()
-                                        .outline()
-                                        .label("Save")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.save_custom_profile_from_inputs(cx);
-                                        })),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("btn-direct-claude-preset")
+                                                .xsmall()
+                                                .outline()
+                                                .label("Use Claude")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.apply_claude_direct_api_preset(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("btn-save-profile")
+                                                .xsmall()
+                                                .outline()
+                                                .label("Save")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_custom_profile_from_inputs(cx);
+                                                })),
+                                        ),
                                 ),
                         )
                         .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API Base URL"))
@@ -12967,7 +13001,7 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 /// so tool cards inside the Agent Chat stay crisp and human-readable.
 fn clean_tool_display_name(name: Option<&str>, title: &str) -> String {
     let raw = name.unwrap_or(title);
-    for prefix in ["mcp_mcpbrowser_", "mcpbrowser__", "mcpbrowser_"] {
+    for prefix in ["mcp__mcpbrowser__", "mcp_mcpbrowser_", "mcpbrowser__", "mcpbrowser_"] {
         if let Some(stripped) = raw.strip_prefix(prefix) {
             return stripped.to_string();
         }
