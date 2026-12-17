@@ -7,6 +7,7 @@ use webmcp_protocol::{ToolContentBlock, ToolInvocationResult};
 pub(super) struct ToolOutput {
     pub text: String,
     structured: Option<Value>,
+    png: Option<String>,
 }
 
 impl ToolOutput {
@@ -14,11 +15,23 @@ impl ToolOutput {
         Self {
             text,
             structured: None,
+            png: None,
+        }
+    }
+
+    pub fn screenshot(text: String, png: Option<String>) -> Self {
+        Self {
+            png,
+            ..Self::plain(text)
         }
     }
 
     pub fn into_mcp(self) -> CallToolResult {
-        let mut result = CallToolResult::success(vec![ContentBlock::text(self.text)]);
+        let mut content = vec![ContentBlock::text(self.text)];
+        if let Some(data) = self.png {
+            content.push(ContentBlock::image(data, "image/png"));
+        }
+        let mut result = CallToolResult::success(content);
         result.structured_content = self.structured;
         result
     }
@@ -78,7 +91,11 @@ impl ToolOutput {
                 result.tool_name
             ));
         }
-        Ok(Self { text, structured })
+        Ok(Self {
+            text,
+            structured,
+            png: None,
+        })
     }
 }
 
@@ -90,6 +107,27 @@ fn pretty(value: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn inline_png_keeps_text_metadata_and_supports_file_only_clients() {
+        let metadata = json!({"tabId":1,"path":"test.png","bytes":68});
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        for include in [false, true] {
+            let out = ToolOutput::screenshot(metadata.to_string(), include.then(|| data.into()));
+            let wire = serde_json::to_value(out.into_mcp()).unwrap();
+            assert_eq!(wire["content"][0]["text"], metadata.to_string());
+            assert!(wire.get("structuredContent").is_none());
+            assert_eq!(
+                wire["content"].as_array().unwrap().len(),
+                if include { 2 } else { 1 }
+            );
+            if include {
+                assert_eq!(wire["content"][1]["type"], "image");
+                assert_eq!(wire["content"][1]["mimeType"], "image/png");
+                assert_eq!(wire["content"][1]["data"], data);
+            }
+        }
+    }
 
     fn page(raw: Option<Value>, text: &str) -> ToolInvocationResult {
         ToolInvocationResult {

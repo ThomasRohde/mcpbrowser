@@ -25,6 +25,8 @@
     inFlightCalls: new Map(), // callId -> AbortController
     pendingWaitPromises: new Set(),
     scanScheduled: false,
+    snapshotScheduled: false,
+    hasSiteToolsControl: false,
   };
 
   function postToHost(payload) {
@@ -103,12 +105,34 @@
   }
 
   function emitToolsSnapshot() {
-    postToHost({
-      type: "toolsSnapshot",
-      url: currentUrl(),
-      origin: currentOrigin(),
-      tools: collectAllTools(),
+    // A grant can register dozens of tools synchronously. Advertise the final
+    // set once, not every partial list. The live registry changes immediately.
+    if (state.snapshotScheduled) return;
+    state.snapshotScheduled = true;
+    queueMicrotask(() => {
+      state.snapshotScheduled = false;
+      postToHost({
+        type: "toolsSnapshot",
+        url: currentUrl(),
+        origin: currentOrigin(),
+        tools: collectAllTools(),
+        hasSiteToolsControl: state.hasSiteToolsControl,
+      });
     });
+  }
+
+  // This is a discovery hint only. Never copy page text into agent instructions,
+  // activate a control, or treat a matching button as evidence of permission.
+  function scanSiteToolsControl() {
+    const button = document.querySelector(
+      'button[aria-label="Manage site tools" i], button[aria-label="Enable site tools" i], ' +
+      'button[aria-label="Site tools" i], button[aria-label="Enable WebMCP" i]'
+    );
+    const present = !!button && !button.closest('[hidden], [aria-hidden="true"]');
+    if (state.hasSiteToolsControl !== present) {
+      state.hasSiteToolsControl = present;
+      emitToolsSnapshot();
+    }
   }
 
   function registerImperativeTool(rawDescriptor, options, source) {
@@ -349,6 +373,7 @@
     state.scanScheduled = true;
     queueMicrotask(() => {
       state.scanScheduled = false;
+      scanSiteToolsControl();
       scanDeclarativeForms();
     });
   }
@@ -710,6 +735,7 @@
           break;
         }
         case "refreshTools":
+          scanSiteToolsControl();
           scanDeclarativeForms();
           emitToolsSnapshot();
           break;
@@ -751,6 +777,7 @@
   // --- DOM Observers & Lifecycle ---
 
   function startDomObserver() {
+    scanSiteToolsControl();
     scanDeclarativeForms();
     if (!document.documentElement) return;
     const observer = new MutationObserver(() => {
@@ -760,7 +787,7 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["toolname", "tooldescription", "toolautosubmit", "toolparamdescription", "name", "required"],
+      attributeFilter: ["aria-label", "aria-hidden", "hidden", "toolname", "tooldescription", "toolautosubmit", "toolparamdescription", "name", "required"],
     });
   }
 

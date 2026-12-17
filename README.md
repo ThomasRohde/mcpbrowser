@@ -99,6 +99,16 @@ The runner fills in required samples and schema defaults. Leave other optional f
 - **`@tab` Multi-Tab Context & Persistent Chat History:** Attach multiple open tabs from the composer `+` menu for cross-tab comparisons, and resume saved per-profile chats from the Agent header or `Ctrl+K`.
 - **Human-in-the-Loop (HITL) Safety & Origin Memory:** Mutating WebMCP tools show inline approval cards (**Allow Once**, **Always Allow Origin**, **Deny**, **Block Origin**) persisted per profile, with optional auto-approval for `readOnlyHint: true` tools.
 
+### When a site has tools but the agent cannot see them
+
+1. Open the site in the tab you want the agent to use. Some sites register tools only after you grant access in that tab. On RG Machines, open **Site tools** and choose the level you need. Reloading or switching projects ends that grant.
+2. Check the browser's **Tools** panel. If saved custom tools hide native tools, choose **Use native tools**. This changes the preference for the displayed site scope and keeps your saved tools. **Use custom** restores them.
+3. Ask the agent to call `browser_get_page_info`. Check `toolMode`, `nativeToolCount`, `toolHint` and `webmcpTools`. Detecting a Site tools button does not grant access.
+4. After a reload, pass `{"waitForReady":true}`. To wait for a particular registration, use `{"waitForTool":"rg_get_context","timeoutMs":5000}`. The wait lasts up to 15 seconds and returns the current inventory with `waitTimedOut`. Refresh the client's tool list when access changes.
+5. Send arrays and objects as JSON values. An array argument such as `{"parts":[{"id":"ball"}]}` must retain its JSON type.
+
+`browser_capture_screenshot` returns the local PNG path and byte count. MCP clients also receive the PNG as an inline image unless they pass `{"includeImage":false}`. The text-only Direct LLM API loop receives file information only.
+
 ### Using Codex
 
 MCPBrowser prefers `codex-acp` and points it at your installed Codex CLI. Set `CODEX_PATH` to an absolute path to the native executable to override discovery. With only the adapter installed, its bundled runtime is used. With only Codex installed, `codex exec` runs in a read-only sandbox and cannot request elevated local access. Browser tools have their own approval policy.

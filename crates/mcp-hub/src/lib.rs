@@ -1,7 +1,10 @@
 //! Local Streamable HTTP & stdio-bridge MCP server exposing WebView2 WebMCP tools
 //! to both embedded agents and external MCP clients (e.g., Antigravity, Claude Desktop).
 
+mod discovery;
 mod output;
+
+pub use discovery::ToolDiscovery;
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -94,6 +97,7 @@ pub struct BrowserSnapshot {
     pub active_origin: String,
     pub active_site_scope: String,
     pub active_has_site_skill: bool,
+    pub discovery: ToolDiscovery,
     pub active_tools: Vec<ToolDescriptor>,
     pub tabs: Vec<TabSummary>,
     pub all_tab_tools: Vec<TabToolsSnapshot>,
@@ -109,6 +113,7 @@ impl Default for BrowserSnapshot {
             active_origin: String::new(),
             active_site_scope: String::new(),
             active_has_site_skill: false,
+            discovery: ToolDiscovery::default(),
             active_tools: Vec::new(),
             tabs: Vec::new(),
             all_tab_tools: Vec::new(),
@@ -190,6 +195,7 @@ struct SharedHubState {
     snapshot: RwLock<BrowserSnapshot>,
     cmd_tx: mpsc::UnboundedSender<McpCommand>,
     tools_changed_tx: broadcast::Sender<()>,
+    snapshot_changed: tokio::sync::Notify,
     handoff_token: String,
     /// How long tool calls wait for a user approval, in seconds. `0` means wait forever.
     approval_timeout_secs: AtomicU64,
@@ -303,6 +309,7 @@ impl McpHubHandle {
             *guard = next;
             changed
         };
+        self.shared.snapshot_changed.notify_waiters();
         if tools_changed {
             let _ = self.shared.tools_changed_tx.send(());
         }
@@ -318,10 +325,19 @@ impl McpHubHandle {
             .clone();
         collect_exposed_rmcp_tools(&snap)
             .into_iter()
-            .map(|t| EffectiveToolSpec {
-                name: t.name.into_owned(),
-                description: t.description.map(|d| d.into_owned()).unwrap_or_default(),
-                parameters: Value::Object((*t.input_schema).clone()),
+            .map(|t| {
+                let mut spec = EffectiveToolSpec {
+                    name: t.name.into_owned(),
+                    description: t.description.map(|d| d.into_owned()).unwrap_or_default(),
+                    parameters: Value::Object((*t.input_schema).clone()),
+                };
+                if spec.name == "browser_capture_screenshot" {
+                    spec.description = "Save a PNG screenshot of the tab viewport and return the local file path and byte count.".into();
+                    if let Some(fields) = spec.parameters["properties"].as_object_mut() {
+                        fields.remove("includeImage");
+                    }
+                }
+                spec
             })
             .collect()
     }
@@ -369,6 +385,7 @@ pub async fn start_mcp_hub() -> Result<(McpHubHandle, mpsc::UnboundedReceiver<Mc
         snapshot: RwLock::new(BrowserSnapshot::default()),
         cmd_tx,
         tools_changed_tx,
+        snapshot_changed: tokio::sync::Notify::new(),
         handoff_token: handoff_token.clone(),
         approval_timeout_secs: AtomicU64::new(DEFAULT_APPROVAL_TIMEOUT_SECS),
     });
@@ -841,7 +858,7 @@ impl ServerHandler for McpHubHandler {
         cfg.server_info = info;
         cfg.instructions = Some(
             "Connected to mcpbrowser (Microsoft Edge WebView2). \
-             Use `browser_get_page_info` to see the active webpage, its WebMCP tools (native or custom cached), and whether a per-site skill exists (`hasSiteSkill`), \
+             Use `browser_get_page_info` to see the active webpage, toolHint, active native or custom WebMCP tools and hasSiteSkill. Check site permissions before proposing custom tools. Use \
              `browser_get_site_skill` to read site-specific workflows/tips for the active site, \
              `browser_read_page` / `browser_inspect_dom` / `browser_get_selection` / `browser_extract_links` / `browser_capture_screenshot` to read and inspect ANY webpage, \
              `browser_list_tabs` / `browser_switch_tab` / `browser_navigate` to manage tabs, \
@@ -984,39 +1001,7 @@ async fn execute_tool_shared(
     args: Value,
 ) -> Result<ToolOutput, String> {
     let builtin = match name {
-        "browser_get_page_info" => {
-            let snap = shared.snapshot.read().expect("snapshot lock poisoned").clone();
-            let active_exposed = snap.tabs.iter().any(|t| t.id == snap.active_tab);
-            let has_custom = active_exposed && snap.active_tools.iter().any(|t| t.source.is_custom());
-            let active_scope = if !snap.active_site_scope.is_empty() {
-                snap.active_site_scope.as_str()
-            } else {
-                snap.active_origin.as_str()
-            };
-            let payload = serde_json::json!({
-                "activeTab": if active_exposed { serde_json::json!(snap.active_tab) } else { Value::Null },
-                "title": if active_exposed { snap.active_title.as_str() } else { "" },
-                "url": if active_exposed { snap.active_url.as_str() } else { "" },
-                "origin": if active_exposed { snap.active_origin.as_str() } else { "" },
-                "siteScope": if active_exposed { active_scope } else { "" },
-                "inPrivateActive": !active_exposed && !snap.tabs.is_empty(),
-                "exposurePolicy": snap.exposure_policy,
-                "toolMode": if has_custom { "custom" } else { "native" },
-                "hasSiteSkill": active_exposed && snap.active_has_site_skill,
-                "webmcpTools": if active_exposed {
-                    snap.active_tools.iter().map(|t| serde_json::json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "source": t.source,
-                        "isCustom": t.source.is_custom(),
-                        "readOnly": t.is_read_only(),
-                    })).collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                }
-            });
-            Ok(serde_json::to_string_pretty(&payload).unwrap_or_default())
-        }
+        "browser_get_page_info" => discovery::page_info(shared, args).await,
         "browser_list_tabs" => {
             let tabs = shared
                 .snapshot
@@ -1163,6 +1148,11 @@ async fn execute_tool_shared(
         }
         "browser_capture_screenshot" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
+            let include_image = match args.get("includeImage") {
+                None => true,
+                Some(Value::Bool(flag)) => *flag,
+                _ => return Err("includeImage must be true or false.".into()),
+            };
             let params = serde_json::json!({ "format": "png" }).to_string();
             let raw = run_cdp_method(
                 shared,
@@ -1172,8 +1162,8 @@ async fn execute_tool_shared(
                 params,
             )
             .await?;
-            let val: Value = serde_json::from_str(&raw).map_err(|e| format!("Invalid CDP screenshot JSON: {e}"))?;
-            let Some(b64) = val.get("data").and_then(|v| v.as_str()) else {
+            let mut val: Value = serde_json::from_str(&raw).map_err(|e| format!("Invalid CDP screenshot JSON: {e}"))?;
+            let Some(Value::String(b64)) = val.get_mut("data").map(Value::take) else {
                 return Err("CDP Page.captureScreenshot returned no image data".to_string());
             };
             let shot_dir = std::env::var("LOCALAPPDATA")
@@ -1183,17 +1173,23 @@ async fn execute_tool_shared(
             let file_path = shot_dir.join(format!(
                 "tab{}-{}.png",
                 tab_id.0,
-                chrono::Utc::now().format("%Y%m%d-%H%M%S")
+                chrono::Utc::now().format("%Y%m%d-%H%M%S-%f")
             ));
-            let decoded = base64_decode_simple(b64).map_err(|e| format!("PNG decode failed: {e}"))?;
+            let decoded = base64_decode_simple(&b64).map_err(|e| format!("PNG decode failed: {e}"))?;
+            if !decoded.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err("The browser did not return a PNG screenshot.".into());
+            }
             std::fs::write(&file_path, &decoded)
                 .map_err(|e| format!("Failed to save screenshot: {e}"))?;
-            Ok(serde_json::to_string_pretty(&serde_json::json!({
+            let metadata = serde_json::json!({
                 "tabId": tab_id.0,
                 "path": file_path.display().to_string(),
                 "bytes": decoded.len(),
-            }))
-            .unwrap_or_default())
+            });
+            return Ok(ToolOutput::screenshot(
+                serde_json::to_string_pretty(&metadata).unwrap_or_default(),
+                include_image.then_some(b64),
+            ));
         }
         "browser_inspect_dom" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
@@ -1467,6 +1463,7 @@ async fn execute_page_tool(
     let (tab_id, actual_tool_name, origin, read_only_hint, has_schema) = {
         let guard = shared.snapshot.read().expect("snapshot lock poisoned");
         if let Some(found) = guard.active_tools.iter().find(|t| t.name == name) {
+            discovery::check_container_args(found, &args)?;
             (
                 guard.active_tab,
                 found.name.clone(),
@@ -1477,7 +1474,7 @@ async fn execute_page_tool(
         } else if guard.exposure_policy == TabExposurePolicy::AllTabsNamespaced {
             let Some((target_tab_id, raw_tool_name)) = parse_namespaced_tool(name) else {
                 return Err(format!(
-                    "WebMCP tool '{name}' is not registered on the active page ({}).",
+                    "WebMCP tool '{name}' is not registered on the active page ({}). Check browser_get_page_info for toolHint and current registrations.",
                     guard.active_url
                 ));
             };
@@ -1490,6 +1487,7 @@ async fn execute_page_tool(
                     target_tab_id.0
                 ));
             };
+            discovery::check_container_args(found, &args)?;
             (
                 target_tab_id,
                 found.name.clone(),
@@ -1499,7 +1497,7 @@ async fn execute_page_tool(
             )
         } else {
             return Err(format!(
-                "WebMCP tool '{name}' is not registered on the active page ({}).",
+                "WebMCP tool '{name}' is not registered on the active page ({}). Check browser_get_page_info for toolHint and current registrations.",
                 guard.active_url
             ));
         }
@@ -1563,9 +1561,16 @@ fn builtin_browser_tools() -> Vec<Tool> {
     let mut page_info = Tool::default();
     page_info.name = Cow::Borrowed("browser_get_page_info");
     page_info.description = Some(Cow::Borrowed(
-        "Inspect the active browser tab's URL, title, origin, and currently discovered WebMCP tools.",
+        "Inspect the active tab and current WebMCP registrations. Check toolHint for site permissions or saved custom tools hiding native tools. Optionally wait for page load or a named tool. Recheck after a grant, navigation or tool save.",
     ));
-    page_info.input_schema = empty_schema.clone();
+    page_info.input_schema = Arc::new(value_to_json_object(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "waitForReady": { "type": "boolean", "description": "Wait for an in-progress navigation to finish." },
+            "waitForTool": { "type": "string", "minLength": 1, "description": "Wait for this exact tool name to be available on the current tab." },
+            "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 15000, "default": 5000, "description": "On expiry return the current inventory with waitTimedOut true." }
+        }
+    })));
     page_info.annotations = Some(read_only.clone());
 
     let mut list_tabs = Tool::default();
@@ -1658,9 +1663,13 @@ fn builtin_browser_tools() -> Vec<Tool> {
     let mut capture_screenshot = Tool::default();
     capture_screenshot.name = Cow::Borrowed("browser_capture_screenshot");
     capture_screenshot.description = Some(Cow::Borrowed(
-        "Capture a PNG screenshot of the active or specified tab viewport and return the saved file path.",
+        "Save a PNG of the tab viewport. MCP clients receive an inline image plus the saved path and byte count. Set includeImage to false for file metadata only.",
     ));
-    capture_screenshot.input_schema = tab_opt_schema.clone();
+    let mut screenshot_schema = (*tab_opt_schema).clone();
+    screenshot_schema["properties"]["includeImage"] = serde_json::json!({
+        "type": "boolean", "default": true, "description": "Include the captured PNG as an MCP image block."
+    });
+    capture_screenshot.input_schema = Arc::new(screenshot_schema);
     capture_screenshot.annotations = Some(read_only_ann.clone());
 
     let inspect_dom_schema = Arc::new(value_to_json_object(serde_json::json!({
@@ -2108,6 +2117,7 @@ mod tests {
             active_origin: "http://127.0.0.1:9999".into(),
             active_site_scope: "http://127.0.0.1:9999".into(),
             active_has_site_skill: false,
+            discovery: ToolDiscovery::default(),
             active_tools: vec![t1.clone()],
             tabs: Vec::new(),
             all_tab_tools: vec![
@@ -2204,6 +2214,7 @@ mod tests {
             active_origin: "https://example.com".into(),
             active_site_scope: "https://example.com".into(),
             active_has_site_skill: false,
+            discovery: ToolDiscovery::default(),
             active_tools: Vec::new(),
             tabs: vec![
                 TabSummary {

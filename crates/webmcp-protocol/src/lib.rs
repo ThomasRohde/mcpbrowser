@@ -230,6 +230,9 @@ pub enum BridgeToHostMessage {
     ToolsSnapshot {
         url: String,
         origin: String,
+        /// Advisory only. A matching control grants no authority.
+        #[serde(default)]
+        has_site_tools_control: bool,
         tools: Vec<ToolDescriptor>,
     },
     /// Tool execution finished (success or error).
@@ -427,6 +430,7 @@ mod tests {
     #[test]
     fn roundtrip_bridge_to_host_snapshot() {
         let msg = BridgeToHostMessage::ToolsSnapshot {
+            has_site_tools_control: true,
             url: "http://127.0.0.1:4567/".into(),
             origin: "http://127.0.0.1:4567".into(),
             tools: vec![ToolDescriptor {
