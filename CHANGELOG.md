@@ -4,6 +4,12 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Address Bar Predictions from History:** As you type in the address bar, mcpbrowser completes the address inline from sites you visited (typing `git` completes to `github.com`; type past the host to complete the full URL) and shows a dropdown of up to 8 matches. Sites rank by how often and how recently you visited them, and by how well the address or page title matches. Use **↑ / ↓** to pick a row, **Enter** to open it, **Escape** to close the list, and **Backspace** to remove the completed part. Click **×** on a row to remove that site from history. The page is hidden while the list is open, because WebView2 draws above the browser UI.
+- **Clear Browsing History:** **Settings → General & Omnibox** shows how many pages are in history (max 5,000 per profile, InPrivate tabs are never saved), has a **Clear history** button, and a switch to turn address bar predictions off.
+
 ## [1.5.3] - 2026-12-17
 
 ### Added

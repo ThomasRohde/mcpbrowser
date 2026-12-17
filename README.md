@@ -74,7 +74,7 @@ Inspect imperative and declarative WebMCP tools on any site (or open the bundled
 
 ### Everyday Browser Capabilities
 - **Per-Profile Persistent Storage:** Stored cleanly under `%LOCALAPPDATA%\mcpbrowser\Profiles\<name>\` (`settings.json`, `history.json`, `session.json`, `chats.json`, and `webview-userdata/`).
-- **Native New Tab / Start Page & Smart Omnibox:** Fast GPU-rendered Start Page with time-of-day greeting, Smart Omnibox distinguishing URLs / `localhost` / IPv4 vs. web search (**Google, DuckDuckGo, Bing, Perplexity, Kagi**), Bookmarks & Top Sites speed dial, and Recently Closed Tabs quick restore.
+- **Native New Tab / Start Page & Smart Omnibox:** Fast GPU-rendered Start Page with time-of-day greeting, Smart Omnibox distinguishing URLs / `localhost` / IPv4 vs. web search (**Google, DuckDuckGo, Bing, Perplexity, Kagi**), inline URL completion and a suggestion dropdown ranked by visit frequency and recency from local history (clear it in Settings), Bookmarks & Top Sites speed dial, and Recently Closed Tabs quick restore.
 - **Tabs & Browsing Controls:** Real tab Favicons (`ICoreWebView2_15::GetFavicon`), live Audio indicator & click-to-mute (`ICoreWebView2_8`), Pinned Tabs, middle-click close, Duplicate / Close Other Tabs, Session Restore, `Ctrl+Shift+T` reopen closed tabs, Per-Tab Zoom (`Ctrl+`/`Ctrl-`/`Ctrl+0` + zoom reset pill), Find in Page (`Ctrl+F`), Download Manager (`Ctrl+J`) with Open & Show in Folder, Multi-Profile switcher, and ephemeral **InPrivate Tabs** (`Ctrl+Shift+N`).
 
 ### Universal AI Browsing & Embedded Multi-Agent Workspace (`agent-host` + `mcp-hub`)
