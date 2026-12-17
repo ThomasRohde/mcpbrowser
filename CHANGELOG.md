@@ -4,6 +4,15 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.2] - 2026-12-17
+
+### Added
+- **Path-Aware Multi-App Site Scoping (Fixes `docs.new` vs `sheets.new` Collisions):**
+  - Custom tool packs (`SiteCustomToolPack`) and Per-Site Skills now support optional `pathPrefix` scoping with longest segment-boundary matching (`CustomToolStore::match_url`).
+  - Built-in automatic app scoping separates distinct web apps sharing one origin: `docs.google.com` (`/document`, `/spreadsheets`, `/presentation`, `/forms`, `/drawings`, `/videos`, including `/u/<n>/` multi-account paths), `outlook.office.com` / `outlook.live.com` (`/mail`, `/calendar`, `/people`, `/files`, `/to-do`, `/tasks`, `/bookings`), `*.atlassian.net` (`/wiki`, `/jira`, `/servicedesk`, `/projects`), and `google.com` (`/maps`, `/flights`, `/finance`, `/travel`).
+  - Exposed `siteScope` in `browser_get_page_info` and added optional `pathPrefix` overrides to `browser_save_custom_tools`, `browser_delete_custom_tools`, and `browser_propose_skill_update` for any custom/enterprise multi-app host.
+  - Added one-time startup migration for legacy unscoped `https://docs.google.com` tool packs and companion site skill files, plus live scope reconciliation on `HostEvent::SourceChanged` for redirects and SPA route transitions.
+
 ## [1.4.1] - 2026-12-17
 
 ### Fixed
