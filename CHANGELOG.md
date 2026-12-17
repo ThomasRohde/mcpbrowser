@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Configurable Approval Wait Time:** Added **Settings → WebMCP Engine & Permissions → Approval Wait Time** (*2 min*, *5 min* default, *15 min*, *1 hour*, or *Never*). It controls how long WebMCP page tools, CDP tools, `browser_save_custom_tools`, `browser_delete_custom_tools`, and `browser_propose_skill_update` wait for you to approve them. Before, these calls gave up after a fixed 120–180 s. *Never* waits until you answer; the agent **Stop** button still cancels the call. A change applies to the next tool call without a restart.
 
 ### Fixed
+- **Stale Approvals No Longer Run:** Approving a card whose tool call already timed out or was stopped no longer runs the page/CDP tool or saves the custom tools or skill. The card closes and a toast says nothing ran. Stopping a turn also clears its open approval cards.
+- **Stop Cancels Direct API Tool Calls:** The Direct API agent now ends the turn at once when you press **Stop** or **Esc**, also while a tool call waits for approval.
 - **Agent Switch Handoff:** Clean session handoff, auto-archive of the previous chat, and correct speaker attribution when you switch to a different agent.
 
 ## [1.5.0] - 2026-12-17
