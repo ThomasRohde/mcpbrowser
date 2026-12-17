@@ -576,6 +576,11 @@ pub struct BrowserApp {
     available_update: Option<ReleaseInfo>,
     downloaded_update: Option<(ReleaseInfo, PathBuf, bool)>,
     update_banner_dismissed: bool,
+
+    // Window maximize / resize settle tracking for WebView2 & canvas SPAs
+    last_window_maximized: bool,
+    last_window_viewport_size: Size<Pixels>,
+    resize_settle_gen: u64,
 }
 
 impl BrowserApp {
@@ -855,6 +860,12 @@ impl BrowserApp {
             .detach();
         }
 
+        let window_bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            this.on_window_bounds_changed(window, cx);
+        });
+        let initial_window_maximized = window.is_maximized();
+        let initial_window_viewport_size = window.viewport_size();
+
         let (update_tx, mut update_rx) = mpsc::unbounded_channel::<UpdateEvent>();
         cx.spawn_in(window, async move |this, cx| {
             while let Some(ev) = update_rx.recv().await {
@@ -923,7 +934,13 @@ impl BrowserApp {
             chat_scroller,
             command_state,
             command_palette_open: false,
-            _subscriptions: vec![url_sub, start_search_sub, find_sub, prompt_sub],
+            _subscriptions: vec![
+                url_sub,
+                start_search_sub,
+                find_sub,
+                prompt_sub,
+                window_bounds_sub,
+            ],
             inspector_open: true,
             inspector_tab: InspectorTab::Agent,
             traces: Vec::new(),
@@ -966,6 +983,9 @@ impl BrowserApp {
             available_update: None,
             downloaded_update: None,
             update_banner_dismissed: false,
+            last_window_maximized: initial_window_maximized,
+            last_window_viewport_size: initial_window_viewport_size,
+            resize_settle_gen: 0,
         };
 
         app.sync_mcp_hub();
@@ -986,6 +1006,47 @@ impl BrowserApp {
 
     fn save_settings(&self) {
         self.settings.save_to(&self.settings_path);
+    }
+
+    fn on_window_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(host) = &self.webview_host {
+            host.notify_parent_window_position_changed();
+        }
+        let is_maximized = window.is_maximized();
+        let viewport_size = window.viewport_size();
+        let state_changed = is_maximized != self.last_window_maximized
+            || viewport_size != self.last_window_viewport_size;
+        self.last_window_maximized = is_maximized;
+        self.last_window_viewport_size = viewport_size;
+
+        if !state_changed {
+            return;
+        }
+
+        cx.notify();
+        self.resize_settle_gen = self.resize_settle_gen.wrapping_add(1);
+        let settle_gen = self.resize_settle_gen;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.resize_settle_gen != settle_gen {
+                    return;
+                }
+                if let Some(host) = &app.webview_host {
+                    host.sync_active_bounds();
+                    if !app.active_tab_is_new_tab() {
+                        host.execute_script(
+                            app.active_tab_id,
+                            "try { window.dispatchEvent(new Event('resize')); } catch (_) {}",
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // --- GitHub Releases Auto-Updater ---
@@ -6319,6 +6380,8 @@ impl BrowserApp {
             .flex()
             .flex_col()
             .size_full()
+            .min_w_0()
+            .overflow_hidden()
             .bg(theme.sidebar)
             .border_l_1()
             .border_color(theme.border)
@@ -11600,19 +11663,27 @@ impl Render for BrowserApp {
                 d.child(self.render_downloads_bar(cx))
             })
             .child(
-                div().flex_1().w_full().overflow_hidden().child(if self.inspector_open {
-                    h_resizable("main-browser-split")
-                        .child(resizable_panel().child(viewport_panel))
-                        .child(
-                            resizable_panel()
-                                .size(px(460.0))
-                                .size_range(px(320.0)..px(820.0))
-                                .child(self.render_inspector_panel(cx)),
-                        )
-                        .into_any_element()
-                } else {
-                    viewport_panel.into_any_element()
-                }),
+                div()
+                    .flex()
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(if self.inspector_open {
+                        h_resizable("main-browser-split")
+                            .child(resizable_panel().child(viewport_panel))
+                            .child(
+                                resizable_panel()
+                                    .size(px(460.0))
+                                    .size_range(px(320.0)..px(820.0))
+                                    .fixed()
+                                    .child(self.render_inspector_panel(cx)),
+                            )
+                            .into_any_element()
+                    } else {
+                        viewport_panel.into_any_element()
+                    }),
             )
             .child(self.render_status_bar(cx))
             .when(self.command_palette_open, |d| {

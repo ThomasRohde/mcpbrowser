@@ -377,6 +377,7 @@ mod win {
                     let _ = tab.controller.SetIsVisible(show);
                     if show && bounds.width > 0 && bounds.height > 0 {
                         let _ = tab.controller.SetBounds(to_rect(bounds));
+                        let _ = tab.controller.NotifyParentWindowPositionChanged();
                     }
                 }
             }
@@ -408,6 +409,41 @@ mod win {
                     if bounds.width > 0 && bounds.height > 0 {
                         unsafe {
                             let _ = tab.controller.SetBounds(to_rect(bounds));
+                            let _ = tab.controller.NotifyParentWindowPositionChanged();
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Notify every live WebView2 controller that the parent window moved, maximized,
+        /// restored, or changed monitor/DPI.
+        pub fn notify_parent_window_position_changed(&self) {
+            let guard = self.inner.borrow();
+            for tab in guard.tabs.values() {
+                unsafe {
+                    let _ = tab.controller.NotifyParentWindowPositionChanged();
+                }
+            }
+        }
+
+        /// Force-reapply the last known viewport bounds and parent-window position notification
+        /// to the active WebView2 controller (bypassing deduplication), useful right after
+        /// maximize/restore transitions settle.
+        pub fn sync_active_bounds(&self) {
+            let guard = self.inner.borrow();
+            let bounds = guard.last_bounds;
+            for tab in guard.tabs.values() {
+                unsafe {
+                    let _ = tab.controller.NotifyParentWindowPositionChanged();
+                }
+            }
+            if guard.viewport_visible && bounds.width > 0 && bounds.height > 0 {
+                if let Some(active) = guard.active_tab {
+                    if let Some(tab) = guard.tabs.get(&active) {
+                        unsafe {
+                            let _ = tab.controller.SetBounds(to_rect(bounds));
+                            let _ = tab.controller.NotifyParentWindowPositionChanged();
                         }
                     }
                 }
@@ -422,9 +458,15 @@ mod win {
             }
             guard.viewport_visible = visible;
             let active = guard.active_tab;
+            let bounds = guard.last_bounds;
             for (&id, tab) in &guard.tabs {
+                let show = visible && Some(id) == active;
                 unsafe {
-                    let _ = tab.controller.SetIsVisible(visible && Some(id) == active);
+                    let _ = tab.controller.SetIsVisible(show);
+                    if show && bounds.width > 0 && bounds.height > 0 {
+                        let _ = tab.controller.SetBounds(to_rect(bounds));
+                        let _ = tab.controller.NotifyParentWindowPositionChanged();
+                    }
                 }
             }
         }
@@ -814,6 +856,7 @@ mod win {
                         let _ = controller.SetBounds(to_rect(bounds));
                     }
                     let _ = controller.SetIsVisible(is_active);
+                    let _ = controller.NotifyParentWindowPositionChanged();
                 }
 
                 // Inject the WebMCP JS bridge BEFORE navigating to the initial URL.
