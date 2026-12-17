@@ -68,6 +68,10 @@ impl ThemePreset {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bookmark {
+    /// Stable id used by the Favorites page and its agent tools. Filled in on load
+    /// for bookmarks saved before ids existed.
+    #[serde(default)]
+    pub id: String,
     pub title: String,
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,6 +80,33 @@ pub struct Bookmark {
     /// Defaults to `true` when absent so bookmarks migrated from v0.1.0 stay visible on the bar.
     #[serde(default = "default_true")]
     pub on_bar: bool,
+    /// When the bookmark was added in mcpbrowser (absent for older and imported entries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_at: Option<DateTime<Utc>>,
+}
+
+impl Bookmark {
+    /// New bookmark with a fresh id, added now.
+    pub fn new(
+        title: impl Into<String>,
+        url: impl Into<String>,
+        folder: Option<String>,
+        on_bar: bool,
+    ) -> Self {
+        Self {
+            id: new_bookmark_id(),
+            title: title.into(),
+            url: url.into(),
+            folder,
+            on_bar,
+            added_at: Some(Utc::now()),
+        }
+    }
+}
+
+/// Short random id for a bookmark (8 hex chars; easy for an agent to quote back).
+pub fn new_bookmark_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
 }
 
 /// Persistent auto-update preferences for checking GitHub Releases.
@@ -256,9 +287,32 @@ impl AppSettings {
 
     pub fn load_from(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Ok(raw) => {
+                let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
+                s.ensure_bookmark_ids();
+                s
+            }
             Err(_) => Self::default(),
         }
+    }
+
+    /// Give every bookmark a unique id (idempotent; fixes missing and duplicate ids).
+    pub fn ensure_bookmark_ids(&mut self) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut changed = false;
+        for bm in &mut self.bookmarks {
+            if bm.id.is_empty() || !seen.insert(bm.id.clone()) {
+                loop {
+                    let id = new_bookmark_id();
+                    if seen.insert(id.clone()) {
+                        bm.id = id;
+                        break;
+                    }
+                }
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn save_to(&self, path: &Path) {
@@ -295,12 +349,12 @@ mod tests {
         s.auto_update.check_interval_hours = 24;
         s.auto_update.auto_download = true;
         s.auto_update.skipped_version = Some("v1.3.0".into());
-        s.bookmarks.push(Bookmark {
-            title: "WebMCP Demo".into(),
-            url: "https://demo.webmcp.dev".into(),
-            folder: Some("Favorites".into()),
-            on_bar: true,
-        });
+        s.bookmarks.push(Bookmark::new(
+            "WebMCP Demo",
+            "https://demo.webmcp.dev",
+            Some("Favorites".into()),
+            true,
+        ));
 
         let json = serde_json::to_string(&s).unwrap();
         let loaded: AppSettings = serde_json::from_str(&json).unwrap();
@@ -346,5 +400,24 @@ mod tests {
 
         s.approval_timeout_secs = 45;
         assert_eq!(s.approval_timeout_label(), "45s");
+    }
+
+    #[test]
+    fn old_bookmarks_without_ids_get_unique_ids_on_load() {
+        let dir = std::env::temp_dir().join(format!("mcpb-ids-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"bookmarks":[{"title":"A","url":"https://a.test"},{"title":"B","url":"https://b.test","id":"dup"},{"title":"C","url":"https://c.test","id":"dup"}]}"#,
+        )
+        .unwrap();
+        let mut s = AppSettings::load_from(&path);
+        let ids: BTreeSet<String> = s.bookmarks.iter().map(|b| b.id.clone()).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(s.bookmarks.iter().all(|b| !b.id.is_empty()));
+        assert_eq!(s.bookmarks[1].id, "dup");
+        assert!(!s.ensure_bookmark_ids(), "second pass changes nothing");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Favorites</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --panel: #ffffff; --fg: #1d2330; --muted: #677086; --border: #dde1e8;
+    --accent: #3b6fd4; --accent-soft: rgba(59,111,212,.12); --danger: #c2413b; --ok: #2f8a4e; --warn: #b7791f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16191f; --panel: #1e222a; --fg: #e5e8ee; --muted: #98a1b3; --border: #2e3440;
+      --accent: #7aa2f7; --accent-soft: rgba(122,162,247,.14); --danger: #f07178; --ok: #7fd18b; --warn: #e5c07b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+  header { position: sticky; top: 0; z-index: 2; display: flex; gap: 12px; align-items: center; padding: 14px 20px;
+    background: var(--panel); border-bottom: 1px solid var(--border); }
+  header h1 { font-size: 18px; margin: 0 8px 0 0; font-weight: 600; }
+  #search { flex: 1; max-width: 520px; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg); font: inherit; }
+  button { font: inherit; border-radius: 7px; border: 1px solid var(--border); background: var(--panel); color: var(--fg);
+    padding: 6px 11px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { color: var(--danger); }
+  button:disabled { opacity: .45; cursor: default; }
+  .layout { display: grid; grid-template-columns: 230px 1fr; min-height: calc(100vh - 62px); }
+  nav { border-right: 1px solid var(--border); padding: 12px 8px; background: var(--panel); }
+  nav .item { display: flex; justify-content: space-between; padding: 6px 10px; border-radius: 6px; cursor: pointer; color: var(--fg); }
+  nav .item:hover { background: var(--accent-soft); }
+  nav .item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  nav .count { color: var(--muted); font-size: 12px; }
+  nav h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 14px 10px 6px; }
+  main { padding: 14px 20px 40px; min-width: 0; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+  .toolbar .spacer { flex: 1; }
+  .stats { color: var(--muted); font-size: 13px; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: var(--accent-soft); }
+  td.title a { color: var(--fg); text-decoration: none; font-weight: 500; }
+  td.title a:hover { color: var(--accent); text-decoration: underline; }
+  .url { color: var(--muted); font-size: 12px; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .avatar { width: 26px; height: 26px; border-radius: 6px; display: inline-grid; place-items: center; font-weight: 700;
+    font-size: 12px; color: #fff; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: var(--accent-soft); color: var(--accent); }
+  .badge { font-size: 11px; padding: 1px 6px; border-radius: 4px; margin-left: 6px; }
+  .badge.dead { background: rgba(194,65,59,.15); color: var(--danger); }
+  .badge.ok { background: rgba(47,138,78,.15); color: var(--ok); }
+  .badge.dup { background: rgba(183,121,31,.15); color: var(--warn); }
+  .row-actions { white-space: nowrap; text-align: right; }
+  .row-actions button { padding: 3px 8px; font-size: 12px; }
+  .empty { padding: 40px; text-align: center; color: var(--muted); }
+  #toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg);
+    padding: 8px 14px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+  #toast.show { opacity: .95; }
+  dialog { border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--fg); min-width: 420px; }
+  dialog::backdrop { background: rgba(0,0,0,.35); }
+  dialog label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  dialog input[type=text], dialog input[type=url] { width: 100%; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg); font: inherit; }
+  dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  .agent-note { margin-top: 18px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>★ Favorites</h1>
+  <input id="search" type="search" placeholder="Search favorites by title, site or folder" autocomplete="off">
+  <button class="primary" id="btn-add">Add favorite</button>
+</header>
+<div class="layout">
+  <nav id="folders"></nav>
+  <main>
+    <div class="toolbar">
+      <span class="stats" id="stats"></span>
+      <span class="spacer"></span>
+      <button id="btn-move" disabled>Move selected</button>
+      <button id="btn-delete" class="danger" disabled>Delete selected</button>
+      <button id="btn-dups">Find duplicates</button>
+      <button id="btn-links">Check links</button>
+      <button id="btn-undo">Undo</button>
+    </div>
+    <table>
+      <thead><tr><th style="width:28px"><input type="checkbox" id="check-all"></th><th style="width:36px"></th><th>Title</th><th>Folder</th><th>Visits</th><th></th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div class="agent-note">An agent can use the tools on this page to list, search, add, edit, organize, clean up and suggest favorites. Changes from an agent need your approval first, unless you allowed this page.</div>
+  </main>
+</div>
+<dialog id="edit-dialog">
+  <form method="dialog" id="edit-form">
+    <strong id="edit-heading">Edit favorite</strong>
+    <label for="f-title">Title</label><input type="text" id="f-title">
+    <label for="f-url">URL</label><input type="url" id="f-url" required>
+    <label for="f-folder">Folder (empty for none)</label><input type="text" id="f-folder" list="folder-list">
+    <datalist id="folder-list"></datalist>
+    <label><input type="checkbox" id="f-bar"> Show on the Favorites bar</label>
+    <div class="buttons"><button value="cancel" formnovalidate>Cancel</button><button class="primary" value="save">Save</button></div>
+  </form>
+</dialog>
+<dialog id="confirm-dialog">
+  <form method="dialog">
+    <div id="confirm-text"></div>
+    <div class="buttons"><button value="cancel">Cancel</button><button class="primary" value="ok" id="confirm-ok">OK</button></div>
+  </form>
+</dialog>
+<dialog id="move-dialog">
+  <form method="dialog">
+    <strong>Move selected favorites</strong>
+    <label for="m-folder">Folder (empty for none)</label><input type="text" id="m-folder" list="folder-list">
+    <div class="buttons"><button value="cancel" formnovalidate>Cancel</button><button class="primary" value="move">Move</button></div>
+  </form>
+</dialog>
+<div id="toast"></div>
+<script>
+(() => {
+  "use strict";
+  const webview = window.chrome && window.chrome.webview;
+  const pending = new Map();
+  let seq = 0;
+
+  // --- Host channel (only works inside mcpbrowser; the host checks this page's URL) ---
+  function host(op, args) {
+    return new Promise((resolve, reject) => {
+      if (!webview) { reject(new Error("Open this page in mcpbrowser.")); return; }
+      const requestId = "fav-" + (++seq);
+      pending.set(requestId, { resolve, reject });
+      webview.postMessage({ type: "internalRequest", requestId, op: "favorites." + op, args: args || {} });
+      setTimeout(() => {
+        if (pending.has(requestId)) { pending.delete(requestId); reject(new Error("The browser did not answer in time.")); }
+      }, 120000);
+    });
+  }
+  if (webview) {
+    webview.addEventListener("message", (event) => {
+      const msg = event && event.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "internalResponse" && pending.has(msg.requestId)) {
+        const p = pending.get(msg.requestId);
+        pending.delete(msg.requestId);
+        if (msg.ok) p.resolve(msg.result); else p.reject(new Error(msg.error || "Failed"));
+      } else if (msg.type === "internalEvent" && msg.name === "favoritesChanged") {
+        refresh();
+      }
+    });
+  }
+
+  // --- State & rendering ---
+  const state = { all: [], folders: [], filter: { kind: "all" }, query: "", selected: new Set(), linkStatus: new Map(), dupIds: new Set() };
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return u; } };
+  const colorFor = (s) => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360; return `hsl(${h} 45% 48%)`; };
+
+  function toast(text) {
+    const t = $("toast"); t.textContent = text; t.classList.add("show");
+    clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 2600);
+  }
+
+  async function refresh() {
+    try {
+      const [list, folders] = await Promise.all([host("list", { limit: 1000 }), host("folders")]);
+      let items = list.items;
+      if (list.total > items.length) {
+        for (let off = items.length; off < list.total; off += 1000) {
+          items = items.concat((await host("list", { limit: 1000, offset: off })).items);
+        }
+      }
+      state.all = items;
+      state.folders = folders.folders;
+      const ids = new Set(items.map((b) => b.id));
+      for (const id of [...state.selected]) if (!ids.has(id)) state.selected.delete(id);
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  function visible() {
+    const f = state.filter;
+    const q = state.query.trim().toLowerCase();
+    return state.all.filter((b) => {
+      if (f.kind === "bar" && !b.onBar) return false;
+      if (f.kind === "none" && b.folder) return false;
+      if (f.kind === "folder" && (b.folder || "").toLowerCase() !== f.name.toLowerCase()) return false;
+      if (f.kind === "dups" && !state.dupIds.has(b.id)) return false;
+      if (f.kind === "dead" && !(state.linkStatus.get(b.id) || {}).dead) return false;
+      if (!q) return true;
+      const hay = `${b.title} ${b.url} ${b.folder || ""}`.toLowerCase();
+      return q.split(/\s+/).every((t) => hay.includes(t));
+    });
+  }
+
+  function navItem(label, count, filter) {
+    const f = state.filter;
+    const active = f.kind === filter.kind && (filter.kind !== "folder" || f.name === filter.name);
+    const el = document.createElement("div");
+    el.className = "item" + (active ? " active" : "");
+    el.innerHTML = `<span>${esc(label)}</span><span class="count">${count}</span>`;
+    el.onclick = () => { state.filter = filter; render(); };
+    return el;
+  }
+
+  function render() {
+    const nav = $("folders");
+    nav.innerHTML = "";
+    nav.append(navItem("All favorites", state.all.length, { kind: "all" }));
+    nav.append(navItem("Favorites bar", state.all.filter((b) => b.onBar).length, { kind: "bar" }));
+    nav.append(navItem("No folder", state.all.filter((b) => !b.folder).length, { kind: "none" }));
+    if (state.dupIds.size) nav.append(navItem("Duplicates", state.dupIds.size, { kind: "dups" }));
+    const dead = [...state.linkStatus.values()].filter((s) => s.dead).length;
+    if (dead) nav.append(navItem("Dead links", dead, { kind: "dead" }));
+    const named = state.folders.filter((f) => f.name);
+    if (named.length) {
+      const h = document.createElement("h2"); h.textContent = "Folders"; nav.append(h);
+      for (const f of named) nav.append(navItem(f.name, f.count, { kind: "folder", name: f.name }));
+    }
+    $("folder-list").innerHTML = named.map((f) => `<option value="${esc(f.name)}">`).join("");
+
+    const rows = visible();
+    $("stats").textContent = `${rows.length} of ${state.all.length} favorites` + (state.selected.size ? ` · ${state.selected.size} selected` : "");
+    $("btn-move").disabled = $("btn-delete").disabled = state.selected.size === 0;
+    $("check-all").checked = rows.length > 0 && rows.every((b) => state.selected.has(b.id));
+    const tbody = $("rows");
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty">${state.all.length ? "No favorites match." : "No favorites yet. Press the star in the address bar, or add one here."}</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows.map((b) => {
+      const host = hostOf(b.url);
+      const st = state.linkStatus.get(b.id);
+      const badge = st ? (st.dead ? `<span class="badge dead" title="${esc(st.detail)}">dead</span>` : `<span class="badge ok">ok</span>`) : "";
+      const dup = state.dupIds.has(b.id) ? `<span class="badge dup">duplicate</span>` : "";
+      return `<tr data-id="${esc(b.id)}">
+        <td><input type="checkbox" class="sel" ${state.selected.has(b.id) ? "checked" : ""}></td>
+        <td><span class="avatar" style="background:${colorFor(host)}">${esc((host[0] || "?").toUpperCase())}</span></td>
+        <td class="title"><a href="${esc(b.url)}" class="open">${esc(b.title)}</a>${badge}${dup}<div class="url" title="${esc(b.url)}">${esc(b.url)}</div></td>
+        <td>${b.folder ? `<span class="pill">${esc(b.folder)}</span>` : ""}${b.onBar ? ' <span class="count" title="Shown on the Favorites bar">★ bar</span>' : ""}</td>
+        <td>${b.visits || 0}</td>
+        <td class="row-actions"><button class="edit">Edit</button> <button class="danger del">Delete</button></td>
+      </tr>`;
+    }).join("");
+  }
+
+  $("rows").addEventListener("click", async (e) => {
+    const tr = e.target.closest("tr[data-id]");
+    if (!tr) return;
+    const id = tr.dataset.id;
+    const b = state.all.find((x) => x.id === id);
+    if (e.target.classList.contains("sel")) {
+      if (e.target.checked) state.selected.add(id); else state.selected.delete(id);
+      render();
+    } else if (e.target.classList.contains("edit")) {
+      openEditor(b);
+    } else if (e.target.classList.contains("del")) {
+      if (await confirmBox(`Delete “${b.title}”?`)) run("delete", { ids: [id] }, "Deleted");
+    }
+  });
+  $("check-all").onchange = (e) => {
+    for (const b of visible()) { if (e.target.checked) state.selected.add(b.id); else state.selected.delete(b.id); }
+    render();
+  };
+  $("search").addEventListener("input", (e) => { state.query = e.target.value; render(); });
+
+  async function run(op, args, okText) {
+    try { await host(op, args); if (okText) toast(okText); await refresh(); }
+    catch (e) { toast(e.message); }
+  }
+
+  function confirmBox(text) {
+    return new Promise((resolve) => {
+      const d = $("confirm-dialog");
+      $("confirm-text").textContent = text;
+      d.returnValue = "";
+      d.onclose = () => resolve(d.returnValue === "ok");
+      d.showModal();
+    });
+  }
+
+  let editing = null;
+  function openEditor(b) {
+    editing = b || null;
+    $("edit-heading").textContent = b ? "Edit favorite" : "Add favorite";
+    $("f-title").value = b ? b.title : "";
+    $("f-url").value = b ? b.url : "";
+    $("f-folder").value = b ? (b.folder || "") : (state.filter.kind === "folder" ? state.filter.name : "");
+    $("f-bar").checked = b ? b.onBar : state.filter.kind !== "folder";
+    $("edit-dialog").returnValue = "";
+    $("edit-dialog").showModal();
+  }
+  $("edit-dialog").addEventListener("close", () => {
+    if ($("edit-dialog").returnValue !== "save") return;
+    const args = { title: $("f-title").value, url: $("f-url").value, folder: $("f-folder").value, onBar: $("f-bar").checked };
+    if (editing) run("update", Object.assign({ id: editing.id }, args), "Saved");
+    else run("add", args, "Added");
+  });
+  $("btn-add").onclick = () => openEditor(null);
+  $("btn-delete").onclick = async () => {
+    const ids = [...state.selected];
+    if (await confirmBox(`Delete ${ids.length} favorite(s)?`)) { state.selected.clear(); run("delete", { ids }, `Deleted ${ids.length}`); }
+  };
+  $("btn-move").onclick = () => { $("m-folder").value = ""; $("move-dialog").returnValue = ""; $("move-dialog").showModal(); };
+  $("move-dialog").addEventListener("close", () => {
+    if ($("move-dialog").returnValue !== "move") return;
+    run("move", { ids: [...state.selected], folder: $("m-folder").value }, "Moved");
+  });
+  $("btn-undo").onclick = () => run("undo", {}, "Undone");
+  $("btn-dups").onclick = async () => {
+    try {
+      const r = await host("find_duplicates");
+      state.dupIds = new Set(r.groups.flatMap((g) => g.favorites.map((f) => f.id)));
+      state.filter = state.dupIds.size ? { kind: "dups" } : state.filter;
+      toast(state.dupIds.size ? `${r.duplicatesToRemove} duplicate(s) found` : "No duplicates");
+      render();
+    } catch (e) { toast(e.message); }
+  };
+  $("btn-links").onclick = async () => {
+    const btn = $("btn-links");
+    btn.disabled = true; btn.textContent = "Checking…";
+    try {
+      const ids = state.selected.size ? [...state.selected] : undefined;
+      const r = await host("check_links", { ids });
+      for (const it of r.results) state.linkStatus.set(it.id, { dead: !it.ok, detail: it.detail });
+      toast(`${r.dead} dead of ${r.checked} checked`);
+      if (r.dead) state.filter = { kind: "dead" };
+      render();
+    } catch (e) { toast(e.message); }
+    finally { btn.disabled = false; btn.textContent = "Check links"; }
+  };
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") { e.preventDefault(); $("search").focus(); }
+  });
+
+  // --- WebMCP tools for agents ---
+  const mc = document.modelContext || navigator.modelContext;
+  const ID_ARRAY = { type: "array", items: { type: "string" }, minItems: 1, description: "Favorite ids from list_favorites or search_favorites." };
+  function tool(name, description, properties, op, annotations, required) {
+    if (!mc || typeof mc.registerTool !== "function") return;
+    mc.registerTool({
+      name,
+      description,
+      inputSchema: { type: "object", properties: properties || {}, required: required || [] },
+      annotations: annotations || {},
+      execute: async (args) => {
+        const result = await host(op, args || {});
+        if (op === "find_duplicates") state.dupIds = new Set(result.groups.flatMap((g) => g.favorites.map((f) => f.id)));
+        if (op === "check_links") { for (const it of result.results) state.linkStatus.set(it.id, { dead: !it.ok, detail: it.detail }); render(); }
+        return result;
+      },
+    });
+  }
+  const RO = { readOnlyHint: true };
+  const FOLDER = { type: "string", description: "Folder name. Use \"\" for favorites that have no folder." };
+
+  tool("list_favorites", "List the user's favorites (bookmarks) with id, title, url, folder, onBar, and visit counts from browsing history. Filter by folder or onBar. Pages with limit/offset.",
+    { folder: FOLDER, onBar: { type: "boolean" }, limit: { type: "integer", default: 200, maximum: 1000 }, offset: { type: "integer", default: 0 } }, "list", RO);
+  tool("search_favorites", "Search favorites by words in the title, site, url or folder. All words must match. Best matches first.",
+    { query: { type: "string" }, limit: { type: "integer", default: 50 } }, "search", RO, ["query"]);
+  tool("list_favorite_folders", "List favorite folders with how many favorites each holds.", {}, "folders", RO);
+  tool("analyze_favorites", "Health report for the favorites: totals, largest folders, top sites, duplicates, never or rarely visited, http-only, missing titles. Start here to optimize favorites.", {}, "analyze", RO);
+  tool("find_duplicate_favorites", "Find groups of favorites that point to the same page (ignores www, trailing slash, fragments and utm_* parameters).", {}, "find_duplicates", RO);
+  tool("get_prune_candidates", "Suggest favorites to remove: duplicates, favorites never visited or not visited for staleDays, and favorites without a real title. Only suggestions; nothing is deleted.",
+    { staleDays: { type: "integer", default: 365 }, limit: { type: "integer", default: 100 } }, "prune_candidates", RO);
+  tool("suggest_new_favorites", "Suggest sites to add as favorites: pages the user visits often (from browsing history) that are not favorites yet, with a suggested folder.",
+    { limit: { type: "integer", default: 15 }, minVisits: { type: "integer", default: 3 } }, "suggest_new", RO);
+  tool("suggest_folders", "Suggest how to organize favorites that have no folder: move them into existing folders for the same site, or new folders per site.",
+    { minGroupSize: { type: "integer", default: 3 } }, "suggest_folders", RO);
+  tool("check_favorite_links", "Check if favorites still load (HTTP request to each URL, about 8 s timeout each). Reports dead links (errors, 404, 410, DNS failures). Without ids it checks up to 200 favorites.",
+    { ids: { type: "array", items: { type: "string" } } }, "check_links", { readOnlyHint: true, openWorldHint: true });
+  tool("open_favorite", "Open a favorite in a new tab.",
+    { id: { type: "string" } }, "open", { readOnlyHint: false, destructiveHint: false }, ["id"]);
+  tool("add_favorite", "Add a new favorite. The title defaults to the page title from history. Refuses an existing URL unless allowDuplicate is true.",
+    { url: { type: "string" }, title: { type: "string" }, folder: FOLDER, onBar: { type: "boolean", description: "Show on the Favorites bar (default: true when there is no folder)." }, allowDuplicate: { type: "boolean", default: false } },
+    "add", { readOnlyHint: false, destructiveHint: false }, ["url"]);
+  tool("update_favorite", "Edit one favorite: title, url, folder or onBar. Leave out fields you do not change.",
+    { id: { type: "string" }, title: { type: "string" }, url: { type: "string" }, folder: FOLDER, onBar: { type: "boolean" } },
+    "update", { readOnlyHint: false, destructiveHint: false }, ["id"]);
+  tool("move_favorites", "Move favorites into a folder (a new name creates the folder). Optionally set onBar for all of them.",
+    { ids: ID_ARRAY, folder: FOLDER, onBar: { type: "boolean" } }, "move", { readOnlyHint: false, destructiveHint: false }, ["ids", "folder"]);
+  tool("rename_favorite_folder", "Rename a folder. If the new name exists, the folders merge.",
+    { from: { type: "string" }, to: { type: "string" } }, "rename_folder", { readOnlyHint: false, destructiveHint: false }, ["from", "to"]);
+  tool("sort_favorites", "Sort favorites, in one folder or all, by title, url, site, visits (most first) or added date.",
+    { folder: FOLDER, by: { type: "string", enum: ["title", "url", "site", "visits", "added"], default: "title" }, descending: { type: "boolean", default: false } },
+    "sort", { readOnlyHint: false, destructiveHint: false });
+  tool("delete_favorites", "Delete favorites by id. The user must approve. undo_favorites_change can restore them.",
+    { ids: ID_ARRAY }, "delete", { readOnlyHint: false, destructiveHint: true }, ["ids"]);
+  tool("remove_duplicate_favorites", "Delete duplicate favorites and keep the first of each group. The user must approve.",
+    {}, "remove_duplicates", { readOnlyHint: false, destructiveHint: true });
+  tool("delete_favorite_folder", "Remove a folder. Its favorites stay (with no folder) unless deleteFavorites is true. The user must approve.",
+    { folder: { type: "string" }, deleteFavorites: { type: "boolean", default: false } }, "delete_folder", { readOnlyHint: false, destructiveHint: true }, ["folder"]);
+  tool("undo_favorites_change", "Undo the last change to the favorites (up to 20 steps back).", {}, "undo", { readOnlyHint: false, destructiveHint: false });
+
+  refresh();
+})();
+</script>
+</body>
+</html>
