@@ -212,7 +212,9 @@ fn dedupe_key(url: &str) -> String {
     // Only the host is case-insensitive; paths and queries keep their case.
     let host = no_scheme[..host_end].to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
-    let rest = no_scheme[host_end..].trim_end_matches('/');
+    // Only a bare root path (`x.com/`) equals `x.com`; other slashes stay.
+    let rest = &no_scheme[host_end..];
+    let rest = if rest == "/" { "" } else { rest };
     format!("{host}{rest}")
 }
 
@@ -369,10 +371,19 @@ mod tests {
         let entries = vec![
             entry("https://example.com/Foo", "A", 1, 1, now),
             entry("https://EXAMPLE.com/foo/", "B", 1, 1, now),
-            entry("http://www.example.com/foo", "C", 1, 1, now),
+            entry("http://www.example.com/foo/", "C", 1, 1, now),
         ];
         let p = predict(&entries, "example.com/", now, 8);
         assert_eq!(p.suggestions.len(), 2);
+
+        let entries = vec![
+            entry("https://example.com/?next=/docs/", "A", 1, 1, now),
+            entry("https://example.com/?next=/docs", "B", 1, 1, now),
+        ];
+        assert_eq!(
+            predict(&entries, "example.com/", now, 8).suggestions.len(),
+            2
+        );
     }
 
     #[test]
