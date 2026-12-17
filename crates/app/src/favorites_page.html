@@ -134,9 +134,12 @@
       const requestId = "fav-" + (++seq);
       pending.set(requestId, { resolve, reject });
       webview.postMessage({ type: "internalRequest", requestId, op: "favorites." + op, args: args || {} });
+      // A link check of 100 favorites takes up to about 4 minutes (8 at a time,
+      // up to 16 s each when HEAD is refused).
+      const waitMs = op === "check_links" ? 300000 : 60000;
       setTimeout(() => {
         if (pending.has(requestId)) { pending.delete(requestId); reject(new Error("The browser did not answer in time.")); }
-      }, 120000);
+      }, waitMs);
     });
   }
   if (webview) {
@@ -371,7 +374,7 @@
     { limit: { type: "integer", default: 15 }, minVisits: { type: "integer", default: 3 } }, "suggest_new", RO);
   tool("suggest_folders", "Suggest how to organize favorites that have no folder: move them into existing folders for the same site, or new folders per site.",
     { minGroupSize: { type: "integer", default: 3 } }, "suggest_folders", RO);
-  tool("check_favorite_links", "Check if favorites still load (HTTP request to each URL, about 8 s timeout each). Reports dead links (errors, 404, 410, DNS failures). Without ids it checks up to 200 favorites.",
+  tool("check_favorite_links", "Check if favorites still load (HTTP request to each URL, about 8 s timeout each). Reports dead links (errors, 404, 410, DNS failures). Without ids it checks up to 100 favorites; pass ids to check others.",
     { ids: { type: "array", items: { type: "string" } } }, "check_links", { readOnlyHint: true, openWorldHint: true });
   tool("open_favorite", "Open a favorite in a new tab.",
     { id: { type: "string" } }, "open", { readOnlyHint: false, destructiveHint: false }, ["id"]);

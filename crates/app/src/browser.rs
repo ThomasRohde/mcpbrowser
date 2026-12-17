@@ -520,6 +520,8 @@ enum ChatEntry {
 
 pub struct BrowserApp {
     playground_url: String,
+    /// Base URL of the separate loopback server for the Favorites page (its own origin).
+    favorites_base_url: String,
     runtime: Arc<tokio::runtime::Runtime>,
     mcp_hub: McpHubHandle,
     root_focus: FocusHandle,
@@ -656,6 +658,7 @@ pub struct BrowserApp {
 impl BrowserApp {
     pub fn new(
         playground_url: String,
+        favorites_base_url: String,
         runtime: Arc<tokio::runtime::Runtime>,
         mcp_hub: McpHubHandle,
         mcp_cmd_rx: Option<mpsc::UnboundedReceiver<McpCommand>>,
@@ -860,7 +863,7 @@ impl BrowserApp {
                 let tid = TabId(next_tab_id);
                 next_tab_id += 1;
                 // The Favorites page is saved by its alias because the local port changes per run.
-                let url = favorites::resolve_alias(&st.url, &playground_url).unwrap_or(st.url);
+                let url = favorites::resolve_alias(&st.url, &favorites_base_url).unwrap_or(st.url);
                 let mut tab = TabState::new(tid, url);
                 if !st.title.trim().is_empty() {
                     tab.title = st.title;
@@ -971,6 +974,7 @@ impl BrowserApp {
 
         let mut app = Self {
             playground_url,
+            favorites_base_url,
             runtime,
             mcp_hub,
             root_focus,
@@ -1966,7 +1970,7 @@ impl BrowserApp {
         if let Some(pos) = self.settings.bookmarks.iter().position(|b| b.url == url) {
             let removed = self.settings.bookmarks.remove(pos);
             self.save_settings();
-            self.notify_favorites_changed(cx);
+            self.favorites_changed_elsewhere(cx);
             self.set_status_toast(format!("Removed bookmark · {}", removed.title), false, cx);
         } else {
             let title = if tab.title.trim().is_empty() || tab.title == "New Tab" {
@@ -1978,7 +1982,7 @@ impl BrowserApp {
                 .bookmarks
                 .push(Bookmark::new(title.clone(), url, None, true));
             self.save_settings();
-            self.notify_favorites_changed(cx);
+            self.favorites_changed_elsewhere(cx);
             self.set_status_toast(format!("Bookmarked · {title}"), false, cx);
         }
     }
@@ -2606,7 +2610,7 @@ impl BrowserApp {
     }
 
     fn resolve_url(&self, raw: &str) -> String {
-        if let Some(url) = favorites::resolve_alias(raw, &self.playground_url) {
+        if let Some(url) = favorites::resolve_alias(raw, &self.favorites_base_url) {
             return url;
         }
         resolve_omnibox_input(raw, self.settings.search_engine)
@@ -3170,7 +3174,7 @@ impl BrowserApp {
                     }
                 }
                 self.save_settings();
-                self.notify_favorites_changed(cx);
+                self.favorites_changed_elsewhere(cx);
                 summary_parts.push(format!("{added} new bookmarks ({bar_count} on bar)"));
             }
             Err(err) => {
@@ -3287,6 +3291,14 @@ impl BrowserApp {
                 if self.active_tab().is_some_and(|t| t.is_inprivate) {
                     let _ = response_tx.send(Err(
                         "MCP tools cannot navigate or control InPrivate tabs.".to_string(),
+                    ));
+                    return;
+                }
+                if url.trim().to_ascii_lowercase().starts_with("javascript:")
+                    && self.active_tab().is_some_and(|t| self.is_favorites_tab(t))
+                {
+                    let _ = response_tx.send(Err(
+                        "javascript: URLs cannot run on the Favorites page.".to_string(),
                     ));
                     return;
                 }
@@ -3489,7 +3501,7 @@ impl BrowserApp {
                 // On the built-in Favorites page, destructive tools always ask, even when
                 // the origin is allowed, and the card says which favorites change.
                 let favorites_page =
-                    favorites::is_favorites_url(&target_tab.url, &self.playground_url);
+                    favorites::is_favorites_url(&target_tab.url, &self.favorites_base_url);
                 let destructive_favorites_tool = favorites_page
                     && target_tab
                         .tools
@@ -5675,7 +5687,7 @@ impl BrowserApp {
     // --- Favorites page (built-in page with WebMCP tools) ---
 
     fn is_favorites_tab(&self, tab: &TabState) -> bool {
-        favorites::is_favorites_url(&tab.url, &self.playground_url)
+        favorites::is_favorites_url(&tab.url, &self.favorites_base_url)
     }
 
     fn reply_internal(
@@ -5701,6 +5713,13 @@ impl BrowserApp {
         if let Some(host) = &self.webview_host {
             let _ = host.send_bridge_message(tab_id, &msg);
         }
+    }
+
+    /// Favorites changed outside the Favorites page (star button, Edge import). Older undo
+    /// snapshots would drop that change, so they are cleared.
+    fn favorites_changed_elsewhere(&mut self, cx: &mut Context<Self>) {
+        self.favorites_undo.clear();
+        self.notify_favorites_changed(cx);
     }
 
     /// Tell every open Favorites page to reload its list, and redraw the Favorites bar.
@@ -5743,7 +5762,7 @@ impl BrowserApp {
     ) {
         // Only the built-in Favorites page may use this channel. The URL comes from
         // WebView2, so a page cannot fake it.
-        if !favorites::is_favorites_url(source_url, &self.playground_url) {
+        if !favorites::is_favorites_url(source_url, &self.favorites_base_url) {
             tracing::warn!("Ignoring internal request '{op}' from {source_url}");
             return;
         }
@@ -13432,7 +13451,7 @@ fn failed_invocation(
 /// Undo steps kept for the Favorites page.
 const FAVORITES_UNDO_LIMIT: usize = 20;
 /// Most favorites one link check requests.
-const FAVORITE_LINK_CHECK_LIMIT: usize = 200;
+const FAVORITE_LINK_CHECK_LIMIT: usize = 100;
 
 struct LinkCheckRow {
     id: String,
@@ -13476,9 +13495,9 @@ async fn favorites_link_check(targets: Vec<(String, String)>) -> Vec<LinkCheckRo
         set.spawn(async move {
             let _permit = limiter.acquire_owned().await.ok();
             let mut resp = client.head(&url).send().await;
-            if matches!(&resp, Ok(r) if matches!(r.status().as_u16(), 403 | 405 | 501))
-                || resp.is_err()
-            {
+            // Some servers refuse HEAD. A HEAD that timed out or failed to connect is
+            // not retried, so a batch stays within the page's wait time.
+            if matches!(&resp, Ok(r) if matches!(r.status().as_u16(), 403 | 405 | 501)) {
                 resp = client.get(&url).send().await;
             }
             let row = match resp {
