@@ -181,6 +181,10 @@
       state.folders = folders.folders;
       const ids = new Set(items.map((b) => b.id));
       for (const id of [...state.selected]) if (!ids.has(id)) state.selected.delete(id);
+      // A link result is only valid for the URL that was checked.
+      const urlById = new Map(items.map((b) => [b.id, b.url]));
+      for (const [id, st] of [...state.linkStatus]) if (urlById.get(id) !== st.url) state.linkStatus.delete(id);
+      for (const id of [...state.dupIds]) if (!ids.has(id)) state.dupIds.delete(id);
       render();
     } catch (e) { toast(e.message); }
   }
@@ -329,7 +333,7 @@
     try {
       const ids = state.selected.size ? [...state.selected] : undefined;
       const r = await host("check_links", { ids });
-      for (const it of r.results) state.linkStatus.set(it.id, { dead: !it.ok, detail: it.detail });
+      for (const it of r.results) state.linkStatus.set(it.id, { dead: !it.ok, detail: it.detail, url: it.url });
       toast(`${r.dead} dead of ${r.checked} checked`);
       if (r.dead) state.filter = { kind: "dead" };
       render();
@@ -353,7 +357,7 @@
       execute: async (args) => {
         const result = await host(op, args || {});
         if (op === "find_duplicates") state.dupIds = new Set(result.groups.flatMap((g) => g.favorites.map((f) => f.id)));
-        if (op === "check_links") { for (const it of result.results) state.linkStatus.set(it.id, { dead: !it.ok, detail: it.detail }); render(); }
+        if (op === "check_links") { for (const it of result.results) state.linkStatus.set(it.id, { dead: !it.ok, detail: it.detail, url: it.url }); render(); }
         return result;
       },
     });
