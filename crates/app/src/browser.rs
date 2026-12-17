@@ -584,6 +584,10 @@ pub struct BrowserApp {
     pending_mcp_calls: HashMap<String, oneshot::Sender<Result<ToolInvocationResult, String>>>,
     pending_cdp_calls: HashMap<String, oneshot::Sender<Result<String, String>>>,
     pending_custom_execs: HashMap<String, PendingCustomExec>,
+    /// Custom tools that hit the timeout but whose `Runtime.evaluate` has not settled yet.
+    /// `Runtime.terminateExecution` cannot cancel pending timers or awaits, so the tab stays
+    /// busy until the late reply arrives or the tab navigates. Maps request id to tab.
+    expired_custom_execs: HashMap<String, TabId>,
     pending_approvals: Vec<PendingApproval>,
     attached_tab_ids: Vec<TabId>,
     copied_notice: Option<String>,
@@ -1017,6 +1021,12 @@ impl BrowserApp {
                 prompt_sub,
                 window_bounds_sub,
                 window_activation_sub,
+                // Chat saves are debounced; write any pending entries before exit.
+                cx.on_app_quit(|this, _cx| {
+                    this.flush_chat_history();
+                    async {}
+                }),
+                cx.on_release(|this, _cx| this.flush_chat_history()),
             ],
             inspector_open: true,
             inspector_tab: InspectorTab::Agent,
@@ -1027,6 +1037,7 @@ impl BrowserApp {
             pending_mcp_calls: HashMap::new(),
             pending_cdp_calls: HashMap::new(),
             pending_custom_execs: HashMap::new(),
+            expired_custom_execs: HashMap::new(),
             pending_approvals: Vec::new(),
             attached_tab_ids: Vec::new(),
             copied_notice: None,
@@ -1511,6 +1522,13 @@ impl BrowserApp {
             });
         })
         .detach();
+    }
+
+    /// Write chat history now if a debounced save is still pending.
+    fn flush_chat_history(&mut self) {
+        if self.chat_save_scheduled {
+            self.save_chat_history();
+        }
     }
 
     fn save_chat_history(&mut self) {
@@ -4024,6 +4042,14 @@ impl BrowserApp {
             }
             return;
         }
+        if self.expired_custom_execs.values().any(|t| *t == tab_id) {
+            if let Some(tx) = response_tx {
+                let _ = tx.send(Err(format!(
+                    "An earlier custom tool on this tab timed out and its async work has not stopped yet, so '{tool_name}' was not run. Reload the tab (browser_navigate to the same URL) to reset the page, then try again."
+                )));
+            }
+            return;
+        }
 
         let args_json = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_string());
         let expr = format!(
@@ -4075,9 +4101,10 @@ impl BrowserApp {
         };
         let secs = CUSTOM_TOOL_TIMEOUT.as_secs();
         if let Some(host) = self.webview_host.clone() {
-            // Drop the late Runtime.evaluate reply and the terminate reply quietly.
-            let (late_tx, _) = oneshot::channel();
-            self.pending_cdp_calls.insert(req_id.to_string(), late_tx);
+            // Keep the tab busy until the late Runtime.evaluate reply arrives: terminate stops
+            // running JS, but not timers or awaits the tool already scheduled.
+            self.expired_custom_execs
+                .insert(req_id.to_string(), pending.tab_id);
             let terminate_id = Uuid::new_v4().to_string();
             let (term_tx, _) = oneshot::channel();
             self.pending_cdp_calls.insert(terminate_id.clone(), term_tx);
@@ -4089,7 +4116,7 @@ impl BrowserApp {
             );
         }
         let err = format!(
-            "Custom tool '{}' did not finish within {secs} s, so mcpbrowser stopped it to keep the page responsive. Make the tool return within about 1 s: do less work per call and wait between steps.",
+            "Custom tool '{}' did not finish within {secs} s, so mcpbrowser stopped its running script to keep the page responsive. Make the tool return within about 1 s: do less work per call and wait between steps. If the tool still has pending async steps, reload the tab before calling another custom tool.",
             pending.tool_name
         );
         let res = failed_invocation(
@@ -4110,6 +4137,7 @@ impl BrowserApp {
         cx: &mut Context<Self>,
     ) -> usize {
         let mut stopped = 0;
+        self.expired_custom_execs.retain(|_, t| *t != tab_id);
         let custom_ids: Vec<String> = self
             .pending_custom_execs
             .iter()
@@ -5212,6 +5240,8 @@ impl BrowserApp {
                     tab_id,
                     "Cancelled because the tab navigated before approval completed",
                 );
+                // A new document has a fresh JS context; timed-out tools there are gone.
+                self.expired_custom_execs.retain(|_, t| *t != tab_id);
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = true;
                     tab.url = url.clone();
@@ -5479,6 +5509,10 @@ impl BrowserApp {
                     }
                     self.finish_tool_invocation(pending.tab_id, inv, pending.response_tx, cx);
                     cx.notify();
+                    return;
+                }
+                if self.expired_custom_execs.remove(&request_id).is_some() {
+                    // A timed-out custom tool finally settled; the tab is free again.
                     return;
                 }
                 if let Some(tx) = self.pending_cdp_calls.remove(&request_id) {
