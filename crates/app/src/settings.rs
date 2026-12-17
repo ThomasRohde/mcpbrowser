@@ -164,6 +164,9 @@ pub struct AppSettings {
     pub restore_session: bool,
     #[serde(default = "default_true")]
     pub show_bookmarks_bar: bool,
+    /// Predict URLs from browsing history while typing in the address bar.
+    #[serde(default = "default_true")]
+    pub address_bar_suggestions: bool,
     #[serde(default = "default_profile_name")]
     pub active_profile: String,
     #[serde(default)]
@@ -260,6 +263,7 @@ impl Default for AppSettings {
             search_engine: SearchEngine::default(),
             restore_session: true,
             show_bookmarks_bar: true,
+            address_bar_suggestions: true,
             active_profile: default_profile_name(),
             edge_import_dismissed: false,
             bridge_config: BridgeConfig::default(),

@@ -13,7 +13,10 @@ use gpui_kit::component::bubble::{Bubble, BubbleVariant};
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Escape as InputEscape, Input, InputEditsEvent, InputEvent, InputState, MoveDown, MoveUp, Textarea,
+    TextareaState,
+};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message::{
@@ -75,6 +78,7 @@ use crate::storage::{
 };
 use crate::theme as app_theme;
 use crate::updater::{self, ReleaseInfo, UpdateEvent};
+use crate::url_suggest::{self, InlineCompletion, UrlSuggestion};
 use crate::webview_element::WebViewViewport;
 
 gpui_kit::actions!(
@@ -420,6 +424,25 @@ fn extract_schema_fields(schema: &serde_json::Value) -> Vec<SchemaField> {
     fields
 }
 
+/// Most rows the address bar dropdown shows.
+const OMNIBOX_SUGGESTION_LIMIT: usize = 8;
+
+/// State of the address bar dropdown with URL predictions from history.
+#[derive(Debug, Default)]
+struct OmniboxDropdown {
+    open: bool,
+    /// The text the user typed, without the inline completion.
+    typed: String,
+    suggestions: Vec<UrlSuggestion>,
+    /// Row picked with the arrow keys.
+    selected: Option<usize>,
+    inline: Option<InlineCompletion>,
+    /// True when the last edit inserted text. Deleting text must not complete again.
+    last_edit_inserted: bool,
+    /// The pointer is over the dropdown, which is outside the address bar's bounds.
+    pointer_inside: bool,
+}
+
 #[derive(Debug, Clone)]
 enum PaletteAction {
     OpenTool(String),
@@ -577,6 +600,7 @@ pub struct BrowserApp {
     chat_scroller: Entity<MessageScrollerState>,
     command_state: Entity<CommandState>,
     command_palette_open: bool,
+    omnibox: OmniboxDropdown,
     _subscriptions: Vec<Subscription>,
 
     inspector_open: bool,
@@ -812,11 +836,27 @@ impl BrowserApp {
         let edge_profiles = edge_import::discover_edge_profiles();
 
         let url_sub = cx.subscribe_in(&url_input, window, |this, state, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                let raw = state.read(cx).value().to_string();
-                this.navigate_active_to(&raw, window, cx);
+            match event {
+                InputEvent::PressEnter { .. } => {
+                    let raw = state.read(cx).value().to_string();
+                    let target = this.omnibox_submit_target(&raw);
+                    this.navigate_active_to(&target, window, cx);
+                }
+                InputEvent::Change => this.on_url_input_changed(window, cx),
+                InputEvent::Blur => this.close_omnibox_dropdown(cx),
+                InputEvent::Focus => {}
             }
         });
+        let url_edits_sub = cx.subscribe_in(
+            &url_input,
+            window,
+            |this, _, event: &InputEditsEvent, _, _| {
+                this.omnibox.last_edit_inserted = event
+                    .edits()
+                    .iter()
+                    .any(|(edit, _)| edit.new_end_byte > edit.start_byte);
+            },
+        );
 
         let start_search_sub = cx.subscribe_in(
             &start_search_input,
@@ -1026,8 +1066,10 @@ impl BrowserApp {
             chat_scroller,
             command_state,
             command_palette_open: false,
+            omnibox: OmniboxDropdown::default(),
             _subscriptions: vec![
                 url_sub,
+                url_edits_sub,
                 start_search_sub,
                 find_sub,
                 prompt_sub,
@@ -1993,7 +2035,11 @@ impl BrowserApp {
 
     fn sync_viewport_visibility(&self) {
         if let Some(host) = &self.webview_host {
-            let visible = !self.command_palette_open && !self.active_tab_is_new_tab();
+            // The address bar dropdown is drawn by GPUI, under the WebView2 HWND, so
+            // hide the page while it is open.
+            let visible = !self.command_palette_open
+                && !self.omnibox.open
+                && !self.active_tab_is_new_tab();
             host.set_viewport_visible(visible);
         }
     }
@@ -2609,6 +2655,151 @@ impl BrowserApp {
         }
     }
 
+    /// Update the address bar predictions after the user edits the address bar.
+    fn on_url_input_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let inserted = std::mem::take(&mut self.omnibox.last_edit_inserted);
+        let (value, caret_at_end) = {
+            let input = self.url_input.read(cx);
+            let value = input.value().to_string();
+            let range = input.selected_range();
+            let at_end = range.is_empty() && range.end == value.len();
+            (value, at_end)
+        };
+        self.omnibox.typed = value.clone();
+        self.omnibox.selected = None;
+        if !self.settings.address_bar_suggestions || value.trim().is_empty() {
+            self.close_omnibox_dropdown(cx);
+            return;
+        }
+
+        let prediction = url_suggest::predict(
+            &self.history.entries,
+            &value,
+            chrono::Utc::now(),
+            OMNIBOX_SUGGESTION_LIMIT,
+        );
+        self.omnibox.suggestions = prediction.suggestions;
+        self.omnibox.inline = None;
+        if inserted && caret_at_end {
+            if let Some(mut inline) = prediction.inline {
+                let typed_len = value.trim_start().len();
+                if let Some(rest) = inline.text.get(typed_len..) {
+                    let full = format!("{value}{rest}");
+                    let start = value.len();
+                    let end = full.len();
+                    self.url_input.update(cx, |s, cx| {
+                        s.set_value(full.clone(), window, cx);
+                        s.set_selected_range(start..end, cx);
+                    });
+                    inline.text = full;
+                    self.omnibox.inline = Some(inline);
+                }
+            }
+        }
+
+        let should_open = !self.omnibox.suggestions.is_empty();
+        if should_open != self.omnibox.open {
+            self.omnibox.open = should_open;
+            self.sync_viewport_visibility();
+        }
+        cx.notify();
+    }
+
+    fn close_omnibox_dropdown(&mut self, cx: &mut Context<Self>) {
+        self.omnibox.pointer_inside = false;
+        self.omnibox.selected = None;
+        // Keep `inline`: Enter on the completed text after a blur must still open
+        // the visited URL. `omnibox_submit_target` only uses it while the text matches.
+        self.omnibox.suggestions.clear();
+        if self.omnibox.open {
+            self.omnibox.open = false;
+            self.sync_viewport_visibility();
+            cx.notify();
+        }
+    }
+
+    /// The URL to open when Enter is pressed in the address bar.
+    fn omnibox_submit_target(&self, raw: &str) -> String {
+        if let Some(row) = self
+            .omnibox
+            .selected
+            .and_then(|i| self.omnibox.suggestions.get(i))
+        {
+            return row.url.clone();
+        }
+        if let Some(inline) = &self.omnibox.inline {
+            if inline.text == raw {
+                return inline.url.clone();
+            }
+        }
+        raw.to_string()
+    }
+
+    /// Move the dropdown selection with the arrow keys and show the row's URL in the address bar.
+    fn move_omnibox_selection(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.omnibox.suggestions.len();
+        if len == 0 {
+            return;
+        }
+        let next = match (self.omnibox.selected, delta >= 0) {
+            (None, true) => Some(0),
+            (None, false) => Some(len - 1),
+            (Some(i), true) if i + 1 < len => Some(i + 1),
+            (Some(i), false) if i > 0 => Some(i - 1),
+            // Past either end: go back to what the user typed.
+            _ => None,
+        };
+        self.omnibox.selected = next;
+        let text = match next {
+            Some(i) => self.omnibox.suggestions[i].url.clone(),
+            None => self.omnibox.typed.clone(),
+        };
+        self.url_input.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Escape in the address bar: close the dropdown and show what the user typed.
+    fn cancel_omnibox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.omnibox.typed.clone();
+        let changed = self.url_input.read(cx).value().as_ref() != typed.as_str();
+        if changed {
+            self.url_input.update(cx, |s, cx| {
+                s.set_value(typed, window, cx);
+            });
+        }
+        self.close_omnibox_dropdown(cx);
+    }
+
+    fn remove_history_entry(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history.remove(url) {
+            self.history.save(&self.history_path);
+        }
+        self.omnibox.suggestions.retain(|s| s.url != url);
+        self.omnibox.selected = None;
+        if self.omnibox.suggestions.is_empty() {
+            self.close_omnibox_dropdown(cx);
+        }
+        self.url_input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn clear_browsing_history(&mut self, cx: &mut Context<Self>) {
+        let removed = self.history.clear();
+        self.history.save(&self.history_path);
+        self.close_omnibox_dropdown(cx);
+        self.set_status_toast(
+            format!(
+                "Cleared browsing history ({removed} {})",
+                if removed == 1 { "page" } else { "pages" }
+            ),
+            false,
+            cx,
+        );
+        cx.notify();
+    }
+
     fn resolve_url(&self, raw: &str) -> String {
         if let Some(url) = favorites::resolve_alias(raw, &self.favorites_base_url) {
             return url;
@@ -2617,6 +2808,8 @@ impl BrowserApp {
     }
 
     fn navigate_active_to(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_omnibox_dropdown(cx);
+        self.omnibox.inline = None;
         let url = self.resolve_url(raw_url);
         let tab_id = self.active_tab_id;
         self.cancel_pending_approvals_for_tab(
@@ -6904,6 +7097,116 @@ impl BrowserApp {
             )
     }
 
+    fn render_omnibox_dropdown(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let rows = self
+            .omnibox
+            .suggestions
+            .iter()
+            .enumerate()
+            .map(|(idx, suggestion)| {
+                let selected = self.omnibox.selected == Some(idx);
+                let open_url = suggestion.url.clone();
+                let remove_url = suggestion.url.clone();
+                let show_title = !suggestion.title.trim().is_empty() && suggestion.title != suggestion.url;
+                div()
+                    .id(("omnibox-row", idx))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(theme.list_active))
+                    .hover(|s| s.bg(theme.list_hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.navigate_active_to(&open_url, window, cx);
+                        }),
+                    )
+                    .child(
+                        Icon::new(IconName::Globe)
+                            .size(px(13.0))
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(relative(0.6))
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(theme.foreground)
+                                    .child(suggestion.url.clone()),
+                            )
+                            .when(show_title, |d| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(suggestion.title.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("omnibox-row-remove", idx))
+                            .flex_shrink_0()
+                            .p_0p5()
+                            .rounded_sm()
+                            .text_color(theme.muted_foreground)
+                            .hover(|s| s.bg(theme.secondary).text_color(theme.foreground))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_history_entry(&remove_url, window, cx);
+                                }),
+                            )
+                            .child(Icon::new(IconName::X).size(px(11.0))),
+                    )
+            })
+            .collect::<Vec<_>>();
+
+        deferred(
+            div()
+                .id("omnibox-dropdown")
+                .absolute()
+                .top(px(30.0))
+                .left_0()
+                .right_0()
+                .p_1()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .bg(theme.popover)
+                .border_1()
+                .border_color(theme.border)
+                .rounded_lg()
+                .shadow_lg()
+                .occlude()
+                .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                    this.omnibox.pointer_inside = *hovered;
+                }))
+                .children(rows),
+        )
+        .with_priority(1)
+    }
+
     fn render_nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let active = self.active_tab();
@@ -6981,9 +7284,37 @@ impl BrowserApp {
             )
             .child(
                 div()
+                    .id("omnibox")
+                    .relative()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&self.url_input).small()),
+                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                        if this.omnibox.open {
+                            this.move_omnibox_selection(1, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                        if this.omnibox.open {
+                            this.move_omnibox_selection(-1, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                        if this.omnibox.open {
+                            this.cancel_omnibox(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        if !this.omnibox.pointer_inside {
+                            this.close_omnibox_dropdown(cx);
+                        }
+                    }))
+                    .child(Input::new(&self.url_input).small())
+                    .when(self.omnibox.open, |d| {
+                        d.child(self.render_omnibox_dropdown(cx))
+                    }),
             )
             .child(
                 div()
@@ -10960,6 +11291,51 @@ impl BrowserApp {
                                     this.save_settings();
                                     cx.notify();
                                 })),
+                        )
+                        .child(
+                            Switch::new("set-address-bar-suggestions")
+                                .small()
+                                .checked(self.settings.address_bar_suggestions)
+                                .label("Suggest sites from history in the address bar")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.settings.address_bar_suggestions = *checked;
+                                    this.save_settings();
+                                    if !*checked {
+                                        this.close_omnibox_dropdown(cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!(
+                                            "Browsing history: {} {} (max 5,000)",
+                                            self.history.entries.len(),
+                                            if self.history.entries.len() == 1 { "page" } else { "pages" }
+                                        )),
+                                )
+                                .child(
+                                    Button::new("btn-clear-history")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(IconName::X)
+                                        .label("Clear history")
+                                        .tooltip("Delete all visited sites from this profile's history")
+                                        .disabled(self.history.entries.is_empty())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_browsing_history(cx);
+                                        })),
+                                ),
                         )
                         .into_any_element()
                 },
