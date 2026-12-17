@@ -4,6 +4,21 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-17
+
+### Added
+- **Agent Attention Sound & Windows Taskbar Feedback:**
+  - Plays a subtle Windows system notification chime (`SystemNotification`, 1.5 s debounced) whenever an agent needs approval or finishes a response while `mcpbrowser` is unfocused.
+  - Updates the pinned Windows taskbar icon via `ITaskbarList3` with a 16×16 antialiased amber count badge (pending approvals) or green completion dot (finished response), paired with an amber `TBPF_PAUSED` taskbar progress highlight and gentle `FlashWindowEx` pulse that clears automatically when you return to the window.
+  - Added **Settings → Agent Notifications** toggles (*Play sound when agent needs attention* and *Show taskbar badge & flash when unfocused*, both ON by default).
+- **Curated Color Themes & Collapsible Settings UI:**
+  - Reorganized Settings into 8 collapsible sections with live right-aligned summaries (`Appearance & Theme`, `General & Omnibox`, `Agent Notifications`, `Microsoft Edge Import & Logins`, `WebMCP Engine & Permissions`, `Skills & Cached Custom Tools`, `Agent Profiles & External MCP Bridge`, and `Software Updates`).
+  - Added 6 curated Light & Dark color themes (**Nordic** default, **Ocean**, **Sage**, **Lavender**, **Warm**, **Graphite**) that replace harsh near-black light-mode buttons with calm, cohesive palettes.
+
+### Fixed
+- **Post-Approval Scope Validation on Multi-App Sites:** Fixed `browser_save_custom_tools`, `browser_delete_custom_tools`, `browser_propose_skill_update`, and custom WebMCP tool approvals falsely cancelling with *"tab closed or navigated away"* on path-scoped multi-app URLs like `https://docs.google.com/spreadsheets/d/...` (including `/u/<n>/<app>` multi-account routes) by comparing apples-to-apples via `url_matches_approval_scope`.
+- **Tab Bar & Settings Clipping at HiDPI:** Fixed bottom descender clipping on the top dock `Agent | Tools | Trace | Settings` tab bar and Settings segmented controls at 150% Windows scaling, and fixed horizontal text overflow and vertical card shrink-clipping inside Settings.
+
 ## [1.4.2] - 2026-12-17
 
 ### Added
