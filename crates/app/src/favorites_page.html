@@ -184,7 +184,12 @@
       // A link result is only valid for the URL that was checked.
       const urlById = new Map(items.map((b) => [b.id, b.url]));
       for (const [id, st] of [...state.linkStatus]) if (urlById.get(id) !== st.url) state.linkStatus.delete(id);
-      for (const id of [...state.dupIds]) if (!ids.has(id)) state.dupIds.delete(id);
+      // Duplicate marks go stale when favorites change, so ask again.
+      if (state.dupIds.size) {
+        const dups = await host("find_duplicates");
+        state.dupIds = new Set(dups.groups.flatMap((g) => g.favorites.map((f) => f.id)));
+        if (!state.dupIds.size && state.filter.kind === "dups") state.filter = { kind: "all" };
+      }
       render();
     } catch (e) { toast(e.message); }
   }
