@@ -460,6 +460,8 @@ enum ChatEntry {
         text: String,
         prompt_text: Option<String>,
         created_at: String,
+        #[serde(default)]
+        agent_name: Option<String>,
     },
     ToolCall {
         id: usize,
@@ -556,6 +558,7 @@ pub struct BrowserApp {
 
     // Embedded agent state
     agent_session: Option<AgentSessionHandle>,
+    agent_session_gen: u64,
     agent_status: String,
     agent_connected_name: Option<String>,
     agent_selectors: Vec<SessionSelector>,
@@ -991,6 +994,7 @@ impl BrowserApp {
             copied_notice: None,
             copied_message_id: None,
             agent_session: None,
+            agent_session_gen: 0,
             agent_status: "Offline".to_string(),
             agent_connected_name: None,
             agent_selectors: Vec::new(),
@@ -1483,29 +1487,64 @@ impl BrowserApp {
         self.save_chat_history();
     }
 
-    fn start_new_chat(&mut self, cx: &mut Context<Self>) {
+    fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_messages = !self.chat_entries.is_empty();
         self.archive_current_chat();
         self.expanded_tool_calls.clear();
         self.copied_message_id = None;
+        self.last_user_prompt = None;
         self.chat_scroller.update(cx, |scroller, cx| {
             scroller.reset(0, cx);
         });
-        self.set_status_toast("Started new chat (previous saved to History)", false, cx);
+        self.cancel_all_pending_approvals("Cancelled because a new chat was started");
+        if self.agent_session.is_some() {
+            self.queued_prompt = None;
+            self.connect_agent(window, cx);
+        }
+        let toast = if had_messages {
+            "Started new chat (previous saved to History)"
+        } else {
+            "Started new chat"
+        };
+        self.set_status_toast(toast, false, cx);
     }
 
-    fn restore_chat_session(&mut self, session_id: usize, cx: &mut Context<Self>) {
+    fn restore_chat_session(
+        &mut self,
+        session_id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(pos) = self.chat_history.iter().position(|s| s.id == session_id) else {
             return;
         };
-        let restored = self.chat_history.remove(pos);
+        let mut restored = self.chat_history.remove(pos);
+        let fallback_agent = restored.agent.short_label().to_string();
+        for entry in &mut restored.entries {
+            if let ChatEntry::Assistant { agent_name, .. } = entry {
+                if agent_name.is_none() {
+                    *agent_name = Some(fallback_agent.clone());
+                }
+            }
+        }
         self.archive_current_chat();
         self.chat_entries = restored.entries;
         self.expanded_tool_calls.clear();
         self.copied_message_id = None;
+        self.last_user_prompt = None;
         let len = self.chat_entries.len();
         self.chat_scroller.update(cx, |scroller, cx| {
             scroller.reset(len, cx);
         });
+        if restored.agent != self.settings.selected_agent {
+            let was_connected = self.agent_session.is_some();
+            self.teardown_agent_session("Cancelled because you restored a chat from another agent");
+            self.settings.selected_agent = restored.agent;
+            self.save_settings();
+            if was_connected {
+                self.connect_agent(window, cx);
+            }
+        }
         self.save_chat_history();
         self.set_status_toast(format!("Restored chat · {}", restored.title), false, cx);
     }
@@ -1933,10 +1972,10 @@ impl BrowserApp {
                 self.navigate_active_to(&url, window, cx);
             }
             PaletteAction::SelectAgent(kind) => {
-                self.select_agent(kind, cx);
+                self.select_agent(kind, window, cx);
                 self.inspector_open = true;
                 self.inspector_tab = InspectorTab::Agent;
-                self.set_status_toast(format!("Agent -> {}", kind.display_name()), false, cx);
+                cx.notify();
             }
             PaletteAction::SetSearchEngine(engine) => {
                 self.set_search_engine(engine, cx);
@@ -1969,11 +2008,11 @@ impl BrowserApp {
                 self.open_find_bar(window, cx);
             }
             PaletteAction::NewChat => {
-                self.start_new_chat(cx);
+                self.start_new_chat(window, cx);
                 self.focus_agent_chat(window, cx);
             }
             PaletteAction::RestoreChat(sid) => {
-                self.restore_chat_session(sid, cx);
+                self.restore_chat_session(sid, window, cx);
                 self.inspector_open = true;
                 self.inspector_tab = InspectorTab::Agent;
                 cx.notify();
@@ -4119,6 +4158,27 @@ impl BrowserApp {
         self.sync_taskbar_attention(false);
     }
 
+    fn cancel_all_pending_approvals(&mut self, reason: &str) {
+        if self.pending_approvals.is_empty() {
+            return;
+        }
+        for req in self.pending_approvals.drain(..) {
+            let err_msg = format!("{} ('{}')", reason, req.tool_name);
+            match req.action {
+                PendingApprovalAction::WebMcp { response_tx } => {
+                    let _ = response_tx.send(Err(err_msg));
+                }
+                PendingApprovalAction::Cdp { response_tx, .. }
+                | PendingApprovalAction::SaveCustomTools { response_tx, .. }
+                | PendingApprovalAction::DeleteCustomTools { response_tx, .. }
+                | PendingApprovalAction::SkillUpdate { response_tx, .. } => {
+                    let _ = response_tx.send(Err(err_msg));
+                }
+            }
+        }
+        self.sync_taskbar_attention(false);
+    }
+
     fn resolve_approval(
         &mut self,
         call_id: &str,
@@ -4365,16 +4425,71 @@ impl BrowserApp {
 
     // --- Embedded Agent Session Control ---
 
-    fn select_agent(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
+    fn teardown_agent_session(&mut self, cancel_reason: &str) {
+        self.agent_session_gen = self.agent_session_gen.wrapping_add(1);
+        if let Some(handle) = self.agent_session.take() {
+            handle.shutdown();
+        }
+        self.cancel_all_pending_approvals(cancel_reason);
+        self.agent_connected_name = None;
+        self.agent_selectors.clear();
+        self.agent_busy = false;
+        self.queued_prompt = None;
+        self.unseen_agent_completion = false;
+        self.sync_taskbar_attention(false);
+        self.agent_status = "Offline".to_string();
+    }
+
+    fn select_agent(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+        if kind == self.settings.selected_agent {
+            return;
+        }
+
+        let was_connected = self.agent_session.is_some();
+        let had_messages = !self.chat_entries.is_empty();
+
+        // Archive under the previous agent before switching so Chat History
+        // preserves the true agent attribution for the old conversation.
+        if had_messages {
+            self.archive_current_chat();
+            self.expanded_tool_calls.clear();
+            self.copied_message_id = None;
+            self.last_user_prompt = None;
+            self.chat_scroller.update(cx, |scroller, cx| {
+                scroller.reset(0, cx);
+            });
+        }
+
+        self.teardown_agent_session("Cancelled because you switched agents");
         self.settings.selected_agent = kind;
         self.save_settings();
+
+        if was_connected {
+            self.connect_agent(window, cx);
+        }
+
+        let toast = if had_messages {
+            format!(
+                "Switched to {} · previous chat saved to History",
+                kind.short_label()
+            )
+        } else {
+            format!("Switched to {}", kind.short_label())
+        };
+        self.set_status_toast(toast, false, cx);
         cx.notify();
     }
 
     fn connect_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_session_gen = self.agent_session_gen.wrapping_add(1);
+        let session_gen = self.agent_session_gen;
+
         if let Some(existing) = self.agent_session.take() {
             existing.shutdown();
         }
+        self.agent_connected_name = None;
+        self.agent_selectors.clear();
+        self.agent_busy = false;
 
         self.settings.custom_agent.command = self.custom_cmd_input.read(cx).value().to_string();
         self.settings.custom_agent.args = self.custom_args_input.read(cx).value().to_string();
@@ -4402,14 +4517,12 @@ impl BrowserApp {
             Ok((handle, mut ev_rx)) => {
                 self.agent_session = Some(handle);
                 self.agent_status = format!("Connecting {}...", kind.short_label());
-                self.agent_connected_name = None;
-                self.agent_busy = false;
 
                 cx.spawn_in(window, async move |this, cx| {
                     while let Some(ev) = ev_rx.recv().await {
                         let keep_going = this
                             .update_in(cx, |app, _window, cx| {
-                                app.handle_agent_event(ev, cx);
+                                app.handle_agent_event(session_gen, ev, cx);
                             })
                             .is_ok();
                         if !keep_going {
@@ -4436,14 +4549,7 @@ impl BrowserApp {
     }
 
     fn disconnect_agent(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.agent_session.take() {
-            handle.shutdown();
-        }
-        self.agent_connected_name = None;
-        self.agent_selectors.clear();
-        self.agent_busy = false;
-        self.queued_prompt = None;
-        self.agent_status = "Offline".to_string();
+        self.teardown_agent_session("Cancelled because the agent disconnected");
         cx.notify();
     }
 
@@ -4572,7 +4678,15 @@ impl BrowserApp {
         }
     }
 
-    fn handle_agent_event(&mut self, event: AgentEvent, cx: &mut Context<Self>) {
+    fn handle_agent_event(
+        &mut self,
+        session_gen: u64,
+        event: AgentEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if session_gen != self.agent_session_gen {
+            return;
+        }
         match event {
             AgentEvent::Status(msg) => {
                 self.agent_status = msg;
@@ -4612,6 +4726,9 @@ impl BrowserApp {
                             text: delta,
                             prompt_text,
                             created_at,
+                            agent_name: Some(
+                                self.settings.selected_agent.short_label().to_string(),
+                            ),
                         },
                         cx,
                     );
@@ -6693,6 +6810,7 @@ impl BrowserApp {
     fn render_agent_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let is_connected = self.agent_session.is_some();
+        let is_ready = is_connected && self.agent_connected_name.is_some();
         let selected = self.settings.selected_agent;
         let busy = self.agent_busy;
         let auto_ro = self.settings.auto_approve_readonly;
@@ -6802,8 +6920,10 @@ impl BrowserApp {
                                     .size(px(7.0))
                                     .rounded_full()
                                     .flex_shrink_0()
-                                    .bg(if is_connected {
+                                    .bg(if is_ready {
                                         theme.success
+                                    } else if is_connected {
+                                        theme.warning
                                     } else {
                                         theme.muted_foreground.opacity(0.45)
                                     }),
@@ -6823,9 +6943,9 @@ impl BrowserApp {
                                                 m = m.item(
                                                     PopupMenuItem::new(kind.display_name())
                                                         .checked(selected == kind)
-                                                        .on_click(move |_, _, cx| {
+                                                        .on_click(move |_, window, cx| {
                                                             e.update(cx, |this, cx| {
-                                                                this.select_agent(kind, cx);
+                                                                this.select_agent(kind, window, cx);
                                                             });
                                                         }),
                                                 );
@@ -6866,12 +6986,14 @@ impl BrowserApp {
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .truncate()
-                                    .child(if is_connected {
+                                    .child(if is_ready {
                                         if busy {
                                             self.agent_status.clone()
                                         } else {
                                             "Ready".to_string()
                                         }
+                                    } else if is_connected {
+                                        self.agent_status.clone()
                                     } else {
                                         "Offline".to_string()
                                     }),
@@ -6904,9 +7026,11 @@ impl BrowserApp {
                                                         truncate_str(title, 28),
                                                         agent_lbl
                                                     ))
-                                                    .on_click(move |_, _, cx| {
+                                                    .on_click(move |_, window, cx| {
                                                         e.update(cx, |this, cx| {
-                                                            this.restore_chat_session(sid, cx);
+                                                            this.restore_chat_session(
+                                                                sid, window, cx,
+                                                            );
                                                         });
                                                     }),
                                                 );
@@ -6934,8 +7058,8 @@ impl BrowserApp {
                                         .ghost()
                                         .icon(IconName::Plus)
                                         .tooltip("New Chat")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.start_new_chat(cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_new_chat(window, cx);
                                         })),
                                 )
                             })
@@ -7446,7 +7570,10 @@ impl BrowserApp {
                                 text,
                                 prompt_text,
                                 created_at,
+                                agent_name,
                             } => {
+                                let speaker_label =
+                                    agent_name.unwrap_or_else(|| agent_label.to_string());
                                 let text_for_copy = text.clone();
                                 let entity_copy = app_entity.clone();
                                 let entity_retry = app_entity.clone();
@@ -7471,7 +7598,7 @@ impl BrowserApp {
                                                         .child(
                                                             Icon::new(IconName::Bot).size(px(12.0)),
                                                         )
-                                                        .child(agent_label),
+                                                        .child(speaker_label),
                                                 ),
                                             )
                                             .content(
@@ -7935,11 +8062,11 @@ impl BrowserApp {
                                                                         )
                                                                         .icon(IconName::Plus)
                                                                         .on_click(
-                                                                            move |_, _, cx| {
+                                                                            move |_, window, cx| {
                                                                                 e_new.update(
                                                                                     cx,
                                                                                     |this, cx| {
-                                                                                        this.start_new_chat(cx);
+                                                                                        this.start_new_chat(window, cx);
                                                                                     },
                                                                                 );
                                                                             },
@@ -8022,11 +8149,11 @@ impl BrowserApp {
                                                                         )
                                                                         .checked(selected == kind)
                                                                         .on_click(
-                                                                            move |_, _, cx| {
+                                                                            move |_, window, cx| {
                                                                                 e.update(
                                                                                     cx,
                                                                                     |this, cx| {
-                                                                                        this.select_agent(kind, cx);
+                                                                                        this.select_agent(kind, window, cx);
                                                                                     },
                                                                                 );
                                                                             },
@@ -8211,11 +8338,11 @@ impl BrowserApp {
                                                                         )
                                                                         .checked(selected == kind)
                                                                         .on_click(
-                                                                            move |_, _, cx| {
+                                                                            move |_, window, cx| {
                                                                                 e.update(
                                                                                     cx,
                                                                                     |this, cx| {
-                                                                                        this.select_agent(kind, cx);
+                                                                                        this.select_agent(kind, window, cx);
                                                                                     },
                                                                                 );
                                                                             },
@@ -11582,6 +11709,7 @@ impl BrowserApp {
             "JS Shim"
         };
         let is_connected = self.agent_session.is_some();
+        let is_agent_ready = is_connected && self.agent_connected_name.is_some();
         let policy_label = match self.settings.tab_exposure_policy {
             TabExposurePolicy::ActiveTabOnly => "Active Tab",
             TabExposurePolicy::AllTabsNamespaced => "All Tabs",
@@ -11666,8 +11794,10 @@ impl BrowserApp {
                                 div()
                                     .size(px(7.0))
                                     .rounded_full()
-                                    .bg(if is_connected {
+                                    .bg(if is_agent_ready {
                                         theme.success
+                                    } else if is_connected {
+                                        theme.warning
                                     } else {
                                         theme.muted_foreground.opacity(0.5)
                                     }),
@@ -11675,13 +11805,15 @@ impl BrowserApp {
                             .child(format!(
                                 "{} · {}",
                                 self.settings.selected_agent.short_label(),
-                                if is_connected {
+                                if is_agent_ready {
                                     self.agent_selectors
                                         .iter()
                                         .find(|s| s.role == SessionSelectorRole::Model)
                                         .or_else(|| self.agent_selectors.first())
                                         .and_then(|s| s.current_name())
                                         .unwrap_or("Ready")
+                                } else if is_connected {
+                                    "Connecting..."
                                 } else {
                                     "Offline"
                                 }
@@ -12563,6 +12695,7 @@ mod tests {
                     text: "Here is the summary.".into(),
                     prompt_text: Some("Summarize this page".into()),
                     created_at: "12:34".into(),
+                    agent_name: Some("Antigravity".into()),
                 },
             ],
             history: Vec::new(),
@@ -12571,5 +12704,19 @@ mod tests {
         let parsed: PersistedChats = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.active_entries.len(), 2);
         assert!(parsed.history.is_empty());
+        match &parsed.active_entries[1] {
+            ChatEntry::Assistant { agent_name, .. } => {
+                assert_eq!(agent_name.as_deref(), Some("Antigravity"));
+            }
+            _ => panic!("expected Assistant entry"),
+        }
+
+        // Backwards compatibility: legacy chats without agent_name still deserialize cleanly.
+        let legacy_json = r#"{"activeEntries":[{"Assistant":{"id":2,"text":"Hi","prompt_text":null,"created_at":"10:00"}}],"history":[]}"#;
+        let legacy: PersistedChats = serde_json::from_str(legacy_json).unwrap();
+        match &legacy.active_entries[0] {
+            ChatEntry::Assistant { agent_name, .. } => assert_eq!(*agent_name, None),
+            _ => panic!("expected Assistant entry"),
+        }
     }
 }
