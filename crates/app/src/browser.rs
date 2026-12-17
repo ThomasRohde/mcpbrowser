@@ -45,9 +45,25 @@ use webmcp_protocol::{
     ToolContentBlock, ToolDescriptor, ToolInvocationResult, ToolSource, TraceEvent, TraceKind,
 };
 use webview_host::{
-    BrowserShortcut, DownloadState, HostEvent, NativeMenuItem, PageContextAction, TaskbarAttention,
-    WebViewHost,
+    BrowserShortcut, DownloadState, HostEvent, NativeMenuItem, PageContextAction,
+    ProcessFailureKind, TaskbarAttention, WebViewHost,
 };
+
+/// A custom (AI-authored) tool that runs longer than this is stopped with
+/// CDP `Runtime.terminateExecution`, so one runaway script cannot freeze the page for good.
+const CUSTOM_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Custom tools that block the page longer than this get a note in their result that
+/// tells the agent to make smaller, faster calls.
+const SLOW_TOOL_NOTE_MS: u64 = 2_000;
+/// At most one automatic reload per tab in this interval after a renderer crash or hang,
+/// so a page that crashes on load does not reload in a loop.
+const AUTO_RELOAD_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Chat history is written to disk at most this often while entries stream in.
+const CHAT_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Runtime limits appended to the authoring skill that agents read, so existing
+/// profiles get them too (the editable skill file is only seeded once).
+const CUSTOM_TOOL_RUNTIME_LIMITS: &str = "\n\n## Runtime Limits (enforced by mcpbrowser)\n- A custom tool runs on the page's main thread. While it runs, the page cannot draw or take input.\n- Return within about 1 s. mcpbrowser stops a custom tool after 30 s and reports an error.\n- Do not run heavy searches (for example expectimax or minimax over many moves) in one call. Keep look-ahead shallow, or do the planning yourself and send moves in small batches.\n- In loops, `await new Promise(r => setTimeout(r, 100))` or more between steps so the page can render. Never use delays under 50 ms between synthetic input events.\n- Cap batch tools at about 50 steps per call. Do not offer \"play until the end\" options.\n- Do not keep large tables or caches on `window` between calls.\n";
 
 use crate::omnibox::{SearchEngine, resolve_omnibox_input};
 use crate::report::WebMcpReport;
@@ -190,6 +206,8 @@ struct TabState {
     in_flight_call_id: Option<String>,
     pending_hitl: Option<String>,
     last_result: Option<ToolInvocationResult>,
+    /// When mcpbrowser last reloaded this tab after a renderer crash or hang.
+    last_auto_reload_at: Option<std::time::Instant>,
 }
 
 impl TabState {
@@ -219,6 +237,7 @@ impl TabState {
             in_flight_call_id: None,
             pending_hitl: None,
             last_result: None,
+            last_auto_reload_at: None,
         }
     }
 
@@ -565,6 +584,10 @@ pub struct BrowserApp {
     pending_mcp_calls: HashMap<String, oneshot::Sender<Result<ToolInvocationResult, String>>>,
     pending_cdp_calls: HashMap<String, oneshot::Sender<Result<String, String>>>,
     pending_custom_execs: HashMap<String, PendingCustomExec>,
+    /// Custom tools that hit the timeout but whose `Runtime.evaluate` has not settled yet.
+    /// `Runtime.terminateExecution` cannot cancel pending timers or awaits, so the tab stays
+    /// busy until the late reply arrives or the tab navigates. Maps request id to tab.
+    expired_custom_execs: HashMap<String, TabId>,
     pending_approvals: Vec<PendingApproval>,
     attached_tab_ids: Vec<TabId>,
     copied_notice: Option<String>,
@@ -618,6 +641,10 @@ pub struct BrowserApp {
     // Agent attention alerts (sound + Windows taskbar badge/flash)
     unseen_agent_completion: bool,
     last_attention_chime_at: Option<std::time::Instant>,
+    /// A debounced chat-history save is already scheduled.
+    chat_save_scheduled: bool,
+    /// The shared WebView2 browser process exited; pages cannot load until restart.
+    webview_browser_exited: bool,
 }
 
 impl BrowserApp {
@@ -994,6 +1021,12 @@ impl BrowserApp {
                 prompt_sub,
                 window_bounds_sub,
                 window_activation_sub,
+                // Chat saves are debounced; write any pending entries before exit.
+                cx.on_app_quit(|this, _cx| {
+                    this.flush_chat_history();
+                    async {}
+                }),
+                cx.on_release(|this, _cx| this.flush_chat_history()),
             ],
             inspector_open: true,
             inspector_tab: InspectorTab::Agent,
@@ -1004,6 +1037,7 @@ impl BrowserApp {
             pending_mcp_calls: HashMap::new(),
             pending_cdp_calls: HashMap::new(),
             pending_custom_execs: HashMap::new(),
+            expired_custom_execs: HashMap::new(),
             pending_approvals: Vec::new(),
             attached_tab_ids: Vec::new(),
             copied_notice: None,
@@ -1048,6 +1082,8 @@ impl BrowserApp {
             resize_settle_gen: 0,
             unseen_agent_completion: false,
             last_attention_chime_at: None,
+            chat_save_scheduled: false,
+            webview_browser_exited: false,
         };
 
         app.sync_mcp_hub();
@@ -1467,10 +1503,36 @@ impl BrowserApp {
         self.chat_scroller.update(cx, |scroller, cx| {
             scroller.append(1, cx);
         });
-        self.save_chat_history();
+        self.schedule_chat_save(cx);
     }
 
-    fn save_chat_history(&self) {
+    /// Write chat history soon, at most once per `CHAT_SAVE_DEBOUNCE`. Long agent runs add
+    /// entries many times per second; writing the whole file each time blocks the UI thread.
+    fn schedule_chat_save(&mut self, cx: &mut Context<Self>) {
+        if self.chat_save_scheduled {
+            return;
+        }
+        self.chat_save_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CHAT_SAVE_DEBOUNCE).await;
+            let _ = this.update(cx, |app, _cx| {
+                if app.chat_save_scheduled {
+                    app.save_chat_history();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Write chat history now if a debounced save is still pending.
+    fn flush_chat_history(&mut self) {
+        if self.chat_save_scheduled {
+            self.save_chat_history();
+        }
+    }
+
+    fn save_chat_history(&mut self) {
+        self.chat_save_scheduled = false;
         if let Some(parent) = self.chats_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -1478,7 +1540,7 @@ impl BrowserApp {
             active_entries: self.chat_entries.clone(),
             history: self.chat_history.clone(),
         };
-        if let Ok(json) = serde_json::to_string_pretty(&store) {
+        if let Ok(json) = serde_json::to_string(&store) {
             let _ = std::fs::write(&self.chats_path, json);
         }
     }
@@ -3553,6 +3615,7 @@ impl BrowserApp {
                 response_tx,
             } => {
                 let mut combined = self.custom_skill_text.clone();
+                combined.push_str(CUSTOM_TOOL_RUNTIME_LIMITS);
                 if let Some(tid) = tab_id {
                     if let Some(tab) = self.tabs.iter().find(|t| t.id == tid && !t.is_inprivate) {
                         let site_scope = self.tab_site_scope(tab);
@@ -3981,6 +4044,31 @@ impl BrowserApp {
             return;
         };
 
+        // Runtime.evaluate calls queue up on the page's main thread. Stacking them makes a
+        // slow tool freeze the page for the sum of all queued calls, so run one at a time.
+        if let Some(busy) = self
+            .pending_custom_execs
+            .values()
+            .find(|p| p.tab_id == tab_id)
+        {
+            if let Some(tx) = response_tx {
+                let _ = tx.send(Err(format!(
+                    "Custom tool '{}' is still running on this tab ({} s so far). Wait for it to finish before you call '{tool_name}'.",
+                    busy.tool_name,
+                    busy.started_at.elapsed().as_secs()
+                )));
+            }
+            return;
+        }
+        if self.expired_custom_execs.values().any(|t| *t == tab_id) {
+            if let Some(tx) = response_tx {
+                let _ = tx.send(Err(format!(
+                    "An earlier custom tool on this tab timed out and its async work has not stopped yet, so '{tool_name}' was not run. Reload the tab (browser_navigate to the same URL) to reset the page, then try again."
+                )));
+            }
+            return;
+        }
+
         let args_json = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_string());
         let expr = format!(
             "(async (__args) => {{\n  try {{\n    const __fn = async (args) => {{\n{}\n    }};\n    const __res = await __fn(__args);\n    return JSON.stringify({{ ok: true, result: __res === undefined ? null : __res }});\n  }} catch (err) {{\n    return JSON.stringify({{ ok: false, error: err && err.message ? String(err.message) : String(err) }});\n  }}\n}})({})",
@@ -4015,8 +4103,211 @@ impl BrowserApp {
             format!("Custom invoke '{tool_name}'"),
             Some(arguments),
         );
-        host.call_devtools_protocol_method(tab_id, req_id, "Runtime.evaluate", &params);
+        host.call_devtools_protocol_method(tab_id, req_id.clone(), "Runtime.evaluate", &params);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CUSTOM_TOOL_TIMEOUT).await;
+            let _ = this.update(cx, |app, cx| app.expire_custom_exec(&req_id, cx));
+        })
+        .detach();
         cx.notify();
+    }
+
+    /// Send `Runtime.terminateExecution` for a custom tool and keep the tab busy until its
+    /// `Runtime.evaluate` reply arrives: terminate stops running JS, but not timers or awaits
+    /// the tool already scheduled.
+    fn terminate_custom_exec(&mut self, tab_id: TabId, req_id: String) {
+        self.expired_custom_execs.insert(req_id, tab_id);
+        if let Some(host) = self.webview_host.clone() {
+            let terminate_id = Uuid::new_v4().to_string();
+            let (term_tx, _) = oneshot::channel();
+            self.pending_cdp_calls.insert(terminate_id.clone(), term_tx);
+            host.call_devtools_protocol_method(
+                tab_id,
+                terminate_id,
+                "Runtime.terminateExecution",
+                "{}",
+            );
+        }
+    }
+
+    /// Stop a custom tool that is still running after `CUSTOM_TOOL_TIMEOUT`.
+    fn expire_custom_exec(&mut self, req_id: &str, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_custom_execs.remove(req_id) else {
+            return;
+        };
+        let secs = CUSTOM_TOOL_TIMEOUT.as_secs();
+        self.terminate_custom_exec(pending.tab_id, req_id.to_string());
+        let err = format!(
+            "Custom tool '{}' did not finish within {secs} s, so mcpbrowser stopped its running script to keep the page responsive. Make the tool return within about 1 s: do less work per call and wait between steps. If the tool still has pending async steps, reload the tab before calling another custom tool.",
+            pending.tool_name
+        );
+        let res = failed_invocation(
+            pending.call_id,
+            pending.tool_name,
+            pending.started_at.elapsed().as_millis() as u64,
+            err,
+        );
+        self.finish_tool_invocation(pending.tab_id, res, pending.response_tx, cx);
+        cx.notify();
+    }
+
+    /// Fail every tool call that waits on this tab's page. Returns how many were stopped.
+    ///
+    /// `context_destroyed` is true when the page's JS context is gone (renderer exited).
+    /// Otherwise (renderer hung) running custom tools are sent `Runtime.terminateExecution`
+    /// and keep the tab busy until they settle or the tab navigates.
+    fn fail_in_flight_calls_for_tab(
+        &mut self,
+        tab_id: TabId,
+        reason: &str,
+        context_destroyed: bool,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let mut stopped = 0;
+        if context_destroyed {
+            self.expired_custom_execs.retain(|_, t| *t != tab_id);
+        }
+        let custom_ids: Vec<String> = self
+            .pending_custom_execs
+            .iter()
+            .filter(|(_, p)| p.tab_id == tab_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for req_id in custom_ids {
+            if let Some(pending) = self.pending_custom_execs.remove(&req_id) {
+                if context_destroyed {
+                    let (late_tx, _) = oneshot::channel();
+                    self.pending_cdp_calls.insert(req_id, late_tx);
+                } else {
+                    self.terminate_custom_exec(tab_id, req_id);
+                }
+                let res = failed_invocation(
+                    pending.call_id,
+                    pending.tool_name,
+                    pending.started_at.elapsed().as_millis() as u64,
+                    reason.to_string(),
+                );
+                self.finish_tool_invocation(tab_id, res, pending.response_tx, cx);
+                stopped += 1;
+            }
+        }
+        let bridge_call = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.in_flight_call_id.clone())
+            .filter(|id| self.pending_mcp_calls.contains_key(id));
+        if let Some(call_id) = bridge_call {
+            // Use the card's tool name: an empty name would match any unfinished card.
+            let tool_name = self
+                .chat_entries
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    ChatEntry::ToolCall {
+                        bridge_call_id: Some(id),
+                        raw_tool_name,
+                        ..
+                    } if *id == call_id => Some(raw_tool_name.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "(page tool)".to_string());
+            let res = failed_invocation(call_id, tool_name, 0, reason.to_string());
+            self.finish_tool_invocation(tab_id, res, None, cx);
+            stopped += 1;
+        }
+        self.cancel_pending_approvals_for_tab(tab_id, reason);
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.in_flight_call_id = None;
+            tab.pending_hitl = None;
+        }
+        stopped
+    }
+
+    /// React to a crashed, hung, or exited WebView2 process.
+    fn handle_process_failure(
+        &mut self,
+        tab_id: TabId,
+        kind: ProcessFailureKind,
+        exit_code: Option<i32>,
+        cx: &mut Context<Self>,
+    ) {
+        let what = match exit_code {
+            Some(code) => format!("{} (exit code {code})", kind.label()),
+            None => kind.label().to_string(),
+        };
+        self.push_trace(tab_id, TraceKind::Error, format!("WebView2: {what}"), None);
+
+        if kind == ProcessFailureKind::BrowserProcessExited {
+            let reason = format!("The {what}. The tool call was stopped.");
+            let tab_ids: Vec<TabId> = self.tabs.iter().map(|t| t.id).collect();
+            for id in tab_ids {
+                self.fail_in_flight_calls_for_tab(id, &reason, true, cx);
+            }
+            // Every tab reports the same browser exit; tell the user once.
+            if !self.webview_browser_exited {
+                self.webview_browser_exited = true;
+                let text = format!(
+                    "The {what}. Pages cannot load until you restart mcpbrowser."
+                );
+                self.push_chat_entry(
+                    ChatEntry::Notice {
+                        text: text.clone(),
+                        is_error: true,
+                    },
+                    cx,
+                );
+                self.set_status_toast(text, true, cx);
+            }
+            return;
+        }
+        if !kind.needs_page_recovery() {
+            // GPU and helper processes restart by themselves; the trace entry is enough.
+            return;
+        }
+
+        let reason = format!(
+            "The page's {what}, so the tool call was stopped. Heavy or rapid tool calls can cause this: use smaller batches and wait between steps."
+        );
+        // A hung renderer still runs the script; a crashed one has lost it.
+        let context_destroyed = kind == ProcessFailureKind::RenderProcessExited;
+        let stopped = self.fail_in_flight_calls_for_tab(tab_id, &reason, context_destroyed, cx);
+        let now = std::time::Instant::now();
+        let reload = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|t| should_auto_reload(t.last_auto_reload_at, now));
+        if reload {
+            if let Some(tab) = self.tab_mut(tab_id) {
+                tab.last_auto_reload_at = Some(now);
+            }
+            if let Some(host) = &self.webview_host {
+                host.reload(tab_id);
+            }
+        }
+        let title = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| truncate_str(&t.title, 40))
+            .unwrap_or_default();
+        let action = if reload {
+            "mcpbrowser reloaded it."
+        } else {
+            "Reload the tab to recover."
+        };
+        let text = format!("In tab \"{title}\" the {what}. {action}");
+        if stopped > 0 || self.agent_busy {
+            self.push_chat_entry(
+                ChatEntry::Notice {
+                    text: text.clone(),
+                    is_error: true,
+                },
+                cx,
+            );
+        }
+        self.set_status_toast(text, true, cx);
     }
 
     fn finish_tool_invocation(
@@ -4985,6 +5276,8 @@ impl BrowserApp {
                     tab_id,
                     "Cancelled because the tab navigated before approval completed",
                 );
+                // A new document has a fresh JS context; timed-out tools there are gone.
+                self.expired_custom_execs.retain(|_, t| *t != tab_id);
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = true;
                     tab.url = url.clone();
@@ -5241,14 +5534,21 @@ impl BrowserApp {
             } => {
                 if let Some(pending) = self.pending_custom_execs.remove(&request_id) {
                     let duration_ms = pending.started_at.elapsed().as_millis() as u64;
-                    let inv = parse_cdp_custom_tool_result(
+                    let mut inv = parse_cdp_custom_tool_result(
                         pending.call_id,
                         pending.tool_name,
                         duration_ms,
                         result,
                     );
+                    if let Some(note) = slow_tool_note(duration_ms) {
+                        inv.content.push(ToolContentBlock::Text { text: note });
+                    }
                     self.finish_tool_invocation(pending.tab_id, inv, pending.response_tx, cx);
                     cx.notify();
+                    return;
+                }
+                if self.expired_custom_execs.remove(&request_id).is_some() {
+                    // A timed-out custom tool finally settled; the tab is free again.
                     return;
                 }
                 if let Some(tx) = self.pending_cdp_calls.remove(&request_id) {
@@ -5280,6 +5580,13 @@ impl BrowserApp {
             HostEvent::AcceleratorShortcut(shortcut) => {
                 self.handle_shortcut(shortcut, window, cx);
                 return;
+            }
+            HostEvent::ProcessFailed {
+                tab_id,
+                kind,
+                exit_code,
+            } => {
+                self.handle_process_failure(tab_id, kind, exit_code, cx);
             }
             HostEvent::TabError { tab_id, message } => {
                 self.push_trace(tab_id, TraceKind::Error, message, None);
@@ -12806,6 +13113,40 @@ fn parse_cdp_custom_tool_result(
     }
 }
 
+fn failed_invocation(
+    call_id: String,
+    tool_name: String,
+    duration_ms: u64,
+    error: String,
+) -> ToolInvocationResult {
+    ToolInvocationResult {
+        call_id,
+        tool_name,
+        ok: false,
+        content: vec![ToolContentBlock::Text {
+            text: format!("Error: {error}"),
+        }],
+        raw_result: None,
+        error: Some(error),
+        duration_ms,
+    }
+}
+
+/// A note for the agent when a custom tool blocked the page's main thread too long.
+fn slow_tool_note(duration_ms: u64) -> Option<String> {
+    (duration_ms > SLOW_TOOL_NOTE_MS).then(|| {
+        format!(
+            "Note from mcpbrowser: this tool blocked the page for {:.1} s. While a tool runs, the page cannot draw or take input. Make calls return within about 1 s: use smaller batches, shallower searches, and waits of 100 ms or more between steps.",
+            duration_ms as f64 / 1000.0
+        )
+    })
+}
+
+/// True when a tab may be reloaded automatically after a renderer crash or hang.
+fn should_auto_reload(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|prev| now.saturating_duration_since(prev) >= AUTO_RELOAD_MIN_INTERVAL)
+}
+
 fn extract_cdp_eval_pretty(raw_json: &str) -> String {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) {
         if let Some(s) = val
@@ -12941,5 +13282,39 @@ mod tests {
             ChatEntry::Assistant { agent_name, .. } => assert_eq!(*agent_name, None),
             _ => panic!("expected Assistant entry"),
         }
+    }
+    #[::core::prelude::v1::test]
+    fn slow_tool_note_only_for_calls_that_block_the_page() {
+        assert!(slow_tool_note(150).is_none());
+        assert!(slow_tool_note(SLOW_TOOL_NOTE_MS).is_none());
+        let note = slow_tool_note(9_200).expect("note for a 9.2 s call");
+        assert!(note.contains("9.2 s"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn auto_reload_is_rate_limited_per_tab() {
+        let now = std::time::Instant::now();
+        assert!(should_auto_reload(None, now));
+        assert!(!should_auto_reload(Some(now), now));
+        let later = now + AUTO_RELOAD_MIN_INTERVAL;
+        assert!(should_auto_reload(Some(now), later));
+    }
+
+    #[::core::prelude::v1::test]
+    fn failed_invocation_carries_error_for_agent_and_card() {
+        let res = failed_invocation("c1".into(), "auto_play".into(), 30_000, "stopped".into());
+        assert!(!res.ok);
+        assert_eq!(res.error.as_deref(), Some("stopped"));
+        assert_eq!(res.duration_ms, 30_000);
+        assert!(matches!(
+            res.content.first(),
+            Some(ToolContentBlock::Text { text }) if text == "Error: stopped"
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn runtime_limits_name_the_enforced_timeout() {
+        let secs = format!("{} s", CUSTOM_TOOL_TIMEOUT.as_secs());
+        assert!(CUSTOM_TOOL_RUNTIME_LIMITS.contains(&secs));
     }
 }

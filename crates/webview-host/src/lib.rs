@@ -65,6 +65,56 @@ pub enum PageContextAction {
     SummarizePage,
 }
 
+/// Which WebView2 child process failed, from `ICoreWebView2::ProcessFailed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessFailureKind {
+    /// The shared browser process exited. Every WebView2 control is closed and must be recreated.
+    BrowserProcessExited,
+    /// The main-frame renderer exited. WebView2 shows an error page; `Reload` recovers.
+    RenderProcessExited,
+    /// The main-frame renderer stopped responding. Raised again about every 15 s while hung.
+    RenderProcessUnresponsive,
+    /// A subframe renderer exited. The main frame still works.
+    FrameRenderProcessExited,
+    /// The GPU process exited. WebView2 restarts it by itself.
+    GpuProcessExited,
+    /// Any other helper process exited (utility, sandbox, plugin).
+    Other(i32),
+}
+
+impl ProcessFailureKind {
+    /// Map a raw `COREWEBVIEW2_PROCESS_FAILED_KIND` value.
+    pub fn from_raw(raw: i32) -> Self {
+        match raw {
+            0 => Self::BrowserProcessExited,
+            1 => Self::RenderProcessExited,
+            2 => Self::RenderProcessUnresponsive,
+            3 => Self::FrameRenderProcessExited,
+            6 => Self::GpuProcessExited,
+            other => Self::Other(other),
+        }
+    }
+
+    /// True when the tab's page is gone or frozen and needs a reload.
+    pub fn needs_page_recovery(self) -> bool {
+        matches!(
+            self,
+            Self::RenderProcessExited | Self::RenderProcessUnresponsive
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BrowserProcessExited => "WebView2 browser process exited",
+            Self::RenderProcessExited => "page renderer crashed",
+            Self::RenderProcessUnresponsive => "page renderer stopped responding",
+            Self::FrameRenderProcessExited => "a frame renderer crashed",
+            Self::GpuProcessExited => "WebView2 GPU process exited",
+            Self::Other(_) => "a WebView2 helper process exited",
+        }
+    }
+}
+
 /// Native Win32 popup menu entry that floats above WebView2 child HWNDs without airspace clipping.
 #[derive(Debug, Clone)]
 pub enum NativeMenuItem {
@@ -167,6 +217,13 @@ pub enum HostEvent {
         result: std::result::Result<String, String>,
     },
     AcceleratorShortcut(BrowserShortcut),
+    /// A WebView2 process for this tab failed (crash, hang, or GPU reset).
+    ProcessFailed {
+        tab_id: TabId,
+        kind: ProcessFailureKind,
+        /// Process exit code when the args expose it (`ICoreWebView2ProcessFailedEventArgs2`).
+        exit_code: Option<i32>,
+    },
     TabError {
         tab_id: TabId,
         message: String,
@@ -189,6 +246,7 @@ mod win {
         ICoreWebView2, ICoreWebView2_2, ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_11,
         ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2Controller, ICoreWebView2Environment,
         ICoreWebView2Environment9, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
+        ICoreWebView2ProcessFailedEventArgs2,
     };
     use webview2_com::{
         AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
@@ -200,7 +258,8 @@ mod win {
         ExecuteScriptCompletedHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
         HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
         NavigationCompletedEventHandler, NavigationStartingEventHandler,
-        NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
+        NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+        StateChangedEventHandler,
         WebMessageReceivedEventHandler, ZoomFactorChangedEventHandler, take_pwstr,
     };
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream};
@@ -1602,6 +1661,39 @@ mod win {
             }
         }
 
+        // 9b. ProcessFailed -> let the app fail in-flight tool calls and recover the page
+        {
+            let tx = tx.clone();
+            let handler = ProcessFailedEventHandler::create(Box::new(move |_wv, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut raw_kind = Default::default();
+                if unsafe { args.ProcessFailedKind(&mut raw_kind) }.is_err() {
+                    return Ok(());
+                }
+                let kind = ProcessFailureKind::from_raw(raw_kind.0);
+                let exit_code = args
+                    .cast::<ICoreWebView2ProcessFailedEventArgs2>()
+                    .ok()
+                    .and_then(|a2| {
+                        let mut code = 0i32;
+                        unsafe { a2.ExitCode(&mut code) }.ok().map(|_| code)
+                    });
+                tracing::warn!("WebView2 process failure on {tab_id}: {kind:?} exit={exit_code:?}");
+                let _ = tx.send(HostEvent::ProcessFailed {
+                    tab_id,
+                    kind,
+                    exit_code,
+                });
+                Ok(())
+            }));
+            let mut token = 0i64;
+            unsafe {
+                let _ = webview.add_ProcessFailed(&handler, &mut token);
+            }
+        }
+
         // 10. DownloadStarting -> native GPUI Download Manager
         if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
             static DOWNLOAD_SEQ: std::sync::atomic::AtomicU64 =
@@ -2149,5 +2241,35 @@ mod tests {
         assert_eq!(center_alpha, 255);
         assert_ne!(approval_1, approval_many);
         assert_ne!(approval_1, finished);
+    }
+}
+
+#[cfg(test)]
+mod process_failure_tests {
+    use super::ProcessFailureKind;
+
+    #[test]
+    fn process_failure_kind_maps_webview2_values() {
+        assert_eq!(ProcessFailureKind::from_raw(0), ProcessFailureKind::BrowserProcessExited);
+        assert_eq!(ProcessFailureKind::from_raw(1), ProcessFailureKind::RenderProcessExited);
+        assert_eq!(
+            ProcessFailureKind::from_raw(2),
+            ProcessFailureKind::RenderProcessUnresponsive
+        );
+        assert_eq!(
+            ProcessFailureKind::from_raw(3),
+            ProcessFailureKind::FrameRenderProcessExited
+        );
+        assert_eq!(ProcessFailureKind::from_raw(6), ProcessFailureKind::GpuProcessExited);
+        assert_eq!(ProcessFailureKind::from_raw(9), ProcessFailureKind::Other(9));
+    }
+
+    #[test]
+    fn only_main_frame_renderer_failures_need_page_recovery() {
+        assert!(ProcessFailureKind::RenderProcessExited.needs_page_recovery());
+        assert!(ProcessFailureKind::RenderProcessUnresponsive.needs_page_recovery());
+        assert!(!ProcessFailureKind::GpuProcessExited.needs_page_recovery());
+        assert!(!ProcessFailureKind::FrameRenderProcessExited.needs_page_recovery());
+        assert!(!ProcessFailureKind::BrowserProcessExited.needs_page_recovery());
     }
 }

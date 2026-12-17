@@ -4,7 +4,7 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.3] - 2026-12-17
 
 ### Added
 - **Native Claude API Agent:** The **Direct LLM API** agent now talks to the Claude Messages API directly when the base URL is `https://api.anthropic.com/v1`. Click **Use Claude** under **Settings → Agent Profiles** to fill in the URL and the default model `claude-opus-5-5`. The API key comes from Settings or `ANTHROPIC_API_KEY`. Answers and thinking summaries stream into the chat as they arrive. The agent uses adaptive thinking, automatic prompt caching (each tool step reads the earlier conversation from cache), server-side fallbacks when a safety classifier declines a request, and retries on rate limits and overloads. One prompt can run up to 50 tool steps, and **Stop** cancels a stream at once.
@@ -17,6 +17,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Claude Code CLI Streaming & Guidance:** Text and thinking stream token by token (`--include-partial-messages`). Claude Code also gets a short system-prompt addition that explains the browser, the WebMCP tools, and the approval cards.
 - **Clearer Claude Code Errors:** If Claude Code is not signed in, the chat says to run `claude` and sign in with `/login`.
 - **Tool Names:** Claude Code tool chips show `browser_navigate` instead of `mcp__mcpbrowser__browser_navigate`.
+
+### Fixed
+- **Long agent tool sessions no longer freeze the page for good.** A custom (AI-authored) tool that runs longer than 30 s is now stopped with CDP `Runtime.terminateExecution`, and the agent gets a clear error. Only one custom tool call runs per tab at a time; a second call gets a "still running" error instead of queueing on the page's main thread.
+- **Recovery from page crashes and hangs.** mcpbrowser now handles WebView2 `ProcessFailed`. When a page renderer crashes or stops responding, its waiting tool calls fail at once, the tab reloads (at most once a minute), and the chat shows a notice. When the WebView2 browser process exits, all waiting calls fail and a notice asks you to restart. Before, the tab stayed blank and calls waited forever.
+- Custom tools that block the page for more than 2 s now return a note that tells the agent to use smaller batches and wait between steps. The authoring skill that agents read now lists these runtime limits.
+- Chat history is now saved at most every 1.5 s during an agent run, in compact JSON, instead of rewriting the whole file on the UI thread for every chat entry.
 
 ## [1.5.2] - 2026-12-17
 
