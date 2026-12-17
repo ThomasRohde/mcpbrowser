@@ -1527,7 +1527,8 @@ fn spawn_direct_api_session(
                             tokio::pin!(tool_fut);
                             let outcome = loop {
                                 tokio::select! {
-                                    res = &mut tool_fut => break Some(res),
+                                    // Stop wins over a first poll that could already start the call.
+                                    biased;
                                     maybe_cmd = cmd_rx.recv() => match maybe_cmd {
                                         Some(SessionCommand::Cancel) => break None,
                                         Some(SessionCommand::Shutdown) | None => {
@@ -1538,6 +1539,7 @@ fn spawn_direct_api_session(
                                         | Some(SessionCommand::SetMode { .. })
                                         | Some(SessionCommand::SetConfigOption { .. }) => {}
                                     },
+                                    res = &mut tool_fut => break Some(res),
                                 }
                             };
 
