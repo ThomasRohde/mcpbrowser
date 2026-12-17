@@ -8,7 +8,7 @@
 
 Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** (reusing the system Evergreen runtime — no bundled Chromium).
 
-[![Release v1.5.4](https://img.shields.io/badge/Release-v1.5.4-22C55E)](#windows-installer--release)
+[![Release v1.6.0](https://img.shields.io/badge/Release-v1.6.0-22C55E)](#windows-installer--release)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white)](#windows-installer--release)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white)](#building-from-source)
 [![GPUI + gpui-kit](https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit%201.0-3B82F6)](#architecture)
@@ -59,6 +59,10 @@ Fuzzy-search open tabs, bookmarks, browsing history, saved AI chats, WebMCP tool
 
 ### Developer-Grade WebMCP Tools Inspector & Schema Form Runner
 Inspect imperative and declarative WebMCP tools on any site (or open the bundled test fixture via `Ctrl+K → Open Built-in WebMCP Test Fixture`), run tools via an auto-generated **Schema Form** or **Raw JSON**, highlight declarative `<form>` elements in-page, and export Markdown / JSON conformance reports.
+
+In **Tools → Form**, enter a value in each field. For a **JSON array** such as `partIds`, paste `["pump","candle"]`. For a **JSON object**, paste the object itself, for example `{"offset":[1,2],"enabled":false}`. Use **JSON** to inspect or edit the complete argument object. If a property has no matching form field, the editor keeps the original JSON and tells you which property needs attention.
+
+The runner fills in required samples and schema defaults. Leave other optional fields blank or choose **Unset** to omit them. Enter `[]`, `{}`, `0` or `false` when you intend to send that value. Form checks JSON syntax and the declared array or object shape before calling the tool. The page checks nested constraints and tool-specific rules.
 
 ![WebMCP Tools Inspector](docs/screenshots/tools-inspector.png)
 

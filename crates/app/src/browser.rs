@@ -69,6 +69,7 @@ const CHAT_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis
 const CUSTOM_TOOL_RUNTIME_LIMITS: &str = "\n\n## Runtime Limits (enforced by mcpbrowser)\n- A custom tool runs on the page's main thread. While it runs, the page cannot draw or take input.\n- Return within about 1 s. mcpbrowser stops a custom tool after 30 s and reports an error.\n- Do not run heavy searches (for example expectimax or minimax over many moves) in one call. Keep look-ahead shallow, or do the planning yourself and send moves in small batches.\n- In loops, `await new Promise(r => setTimeout(r, 100))` or more between steps so the page can render. Never use delays under 50 ms between synthetic input events.\n- Cap batch tools at about 50 steps per call. Do not offer \"play until the end\" options.\n- Do not keep large tables or caches on `window` between calls.\n";
 
 use crate::favorites;
+use crate::tool_form::{self, Field, FieldKind};
 use crate::omnibox::{SearchEngine, resolve_omnibox_input};
 use crate::report::WebMcpReport;
 use crate::settings::{APPROVAL_TIMEOUT_CHOICES, AppSettings, Bookmark, ThemePreset};
@@ -346,82 +347,95 @@ enum RunnerMode {
     Json,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SchemaFieldKind {
-    Text,
-    Number,
-    Integer,
-    Boolean,
-    Enum(Vec<String>),
+enum FormControl {
+    Input(Entity<InputState>),
+    Multiline(Entity<TextareaState>),
+    Toggle(bool),
+    Choice(Option<usize>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct SchemaField {
-    name: String,
-    kind: SchemaFieldKind,
-    required: bool,
-    description: Option<String>,
-    default_value: Option<serde_json::Value>,
+struct RunnerField {
+    field: Field,
+    control: FormControl,
+    _edit: Option<Subscription>,
 }
 
-fn extract_schema_fields(schema: &serde_json::Value) -> Vec<SchemaField> {
-    let mut fields = Vec::new();
-    let required_set: HashSet<String> = schema
-        .get("required")
-        .and_then(|r| r.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let Some(props) = schema.get("properties").and_then(|p| p.as_object()) else {
-        return fields;
-    };
-
-    for (name, prop) in props {
-        let description = prop
-            .get("description")
-            .and_then(|d| d.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let default_value = prop.get("default").cloned();
-
-        let kind = if let Some(enum_arr) = prop.get("enum").and_then(|e| e.as_array()) {
-            let vals: Vec<String> = enum_arr
-                .iter()
-                .filter_map(|v| match v {
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    other => Some(other.to_string()),
-                })
-                .collect();
-            if vals.is_empty() {
-                SchemaFieldKind::Text
-            } else {
-                SchemaFieldKind::Enum(vals)
+impl RunnerField {
+    fn new(
+        field: Field,
+        args: &serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<BrowserApp>,
+    ) -> Self {
+        let value = args.get(&field.name);
+        let control = match &field.kind {
+            FieldKind::Boolean => {
+                FormControl::Toggle(value.and_then(|v| v.as_bool()).unwrap_or(false))
             }
-        } else {
-            match prop.get("type").and_then(|t| t.as_str()) {
-                Some("boolean") => SchemaFieldKind::Boolean,
-                Some("integer") => SchemaFieldKind::Integer,
-                Some("number") => SchemaFieldKind::Number,
-                _ => SchemaFieldKind::Text,
+            FieldKind::Choice(options) => FormControl::Choice(
+                value.and_then(|v| options.iter().position(|choice| choice == v)),
+            ),
+            FieldKind::Array | FieldKind::Object | FieldKind::Json => {
+                let placeholder = match field.kind {
+                    FieldKind::Array => "[ … ]",
+                    FieldKind::Object => "{ … }",
+                    _ => "JSON value",
+                };
+                FormControl::Multiline(cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .auto_grow(2, 8)
+                        .placeholder(placeholder)
+                        .default_value(field.display_text(value))
+                }))
+            }
+            FieldKind::Text
+                if value
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.contains(['\r', '\n'])) =>
+            {
+                FormControl::Multiline(cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .auto_grow(2, 8)
+                        .default_value(field.display_text(value))
+                }))
+            }
+            FieldKind::Text | FieldKind::Integer | FieldKind::Number => {
+                let placeholder = match field.kind {
+                    FieldKind::Integer => "integer",
+                    FieldKind::Number => "number",
+                    _ => "",
+                };
+                FormControl::Input(cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(placeholder)
+                        .default_value(field.display_text(value))
+                }))
             }
         };
-
-        fields.push(SchemaField {
-            name: name.clone(),
-            kind,
-            required: required_set.contains(name),
-            description,
-            default_value,
-        });
+        let edit = match &control {
+            FormControl::Input(input) => Some(cx.subscribe(input, |app, _, event, cx| {
+                app.on_runner_edit(event, cx);
+            })),
+            FormControl::Multiline(input) => Some(cx.subscribe(input, |app, _, event, cx| {
+                app.on_runner_edit(event, cx);
+            })),
+            _ => None,
+        };
+        Self {
+            field,
+            control,
+            _edit: edit,
+        }
     }
 
-    // Keep required fields first, then alphabetical for deterministic UI layout
-    fields.sort_by(|a, b| b.required.cmp(&a.required).then_with(|| a.name.cmp(&b.name)));
-    fields
+    fn value(&self, cx: &App) -> Result<Option<serde_json::Value>, String> {
+        match &self.control {
+            FormControl::Input(input) => self.field.parse_text(&input.read(cx).value()),
+            FormControl::Multiline(input) => self.field.parse_text(&input.read(cx).value()),
+            FormControl::Toggle(checked) => Ok(Some((*checked).into())),
+            FormControl::Choice(index) => self.field.choice(*index),
+        }
+    }
 }
 
 /// Most rows the address bar dropdown shows.
@@ -643,10 +657,8 @@ pub struct BrowserApp {
 
     // Schema Form Runner state
     runner_mode: RunnerMode,
-    form_fields: Vec<SchemaField>,
-    form_text_inputs: HashMap<String, Entity<InputState>>,
-    form_bool_values: HashMap<String, bool>,
-    form_enum_values: HashMap<String, String>,
+    form_fields: Vec<RunnerField>,
+    runner_error: Option<String>,
 
     // Tools inspector disclosure state
     tool_runner_collapsed: bool,
@@ -876,6 +888,10 @@ impl BrowserApp {
             }
         });
 
+        let args_sub = cx.subscribe(&args_input, |this, _, event, cx| {
+            this.on_runner_edit(event, cx);
+        });
+
         let prompt_sub = cx.subscribe_in(&prompt_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 this.send_agent_prompt(None, window, cx);
@@ -1072,6 +1088,7 @@ impl BrowserApp {
                 url_edits_sub,
                 start_search_sub,
                 find_sub,
+                args_sub,
                 prompt_sub,
                 window_bounds_sub,
                 window_activation_sub,
@@ -1113,9 +1130,7 @@ impl BrowserApp {
             next_chat_id,
             runner_mode: RunnerMode::Form,
             form_fields: Vec::new(),
-            form_text_inputs: HashMap::new(),
-            form_bool_values: HashMap::new(),
-            form_enum_values: HashMap::new(),
+            runner_error: None,
             tool_runner_collapsed: false,
             tool_schema_open: false,
             tool_code_open: false,
@@ -1729,122 +1744,60 @@ impl BrowserApp {
                 .and_then(|t| t.tools.iter().find(|tool| tool.name == tool_name))
                 .cloned()
             {
-                self.sync_form_from_tool(&tool, Some(&val), window, cx);
-            }
-            if let Ok(pretty) = serde_json::to_string_pretty(&val) {
-                self.args_input.update(cx, |s, cx| {
-                    s.set_value(pretty, window, cx);
-                });
+                self.set_tool_arguments(&tool, &val, window, cx);
             }
         }
         cx.notify();
     }
 
-    fn sync_form_from_tool(
+    fn on_runner_edit(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
+        if matches!(event, InputEvent::Change) && self.runner_error.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn set_tool_arguments(
         &mut self,
         tool: &ToolDescriptor,
-        initial_args: Option<&serde_json::Value>,
+        args: &serde_json::Value,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let fields = extract_schema_fields(&tool.input_schema);
-        let sample = initial_args
-            .cloned()
-            .unwrap_or_else(|| tool.sample_arguments());
-
-        self.form_text_inputs.clear();
-        self.form_bool_values.clear();
-        self.form_enum_values.clear();
-
-        for field in &fields {
-            let val = sample
-                .get(&field.name)
-                .or(field.default_value.as_ref());
-            match &field.kind {
-                SchemaFieldKind::Boolean => {
-                    let b = val.and_then(|v| v.as_bool()).unwrap_or(false);
-                    self.form_bool_values.insert(field.name.clone(), b);
-                }
-                SchemaFieldKind::Enum(opts) => {
-                    let chosen = val
-                        .and_then(|v| v.as_str().map(String::from))
-                        .or_else(|| opts.first().cloned())
-                        .unwrap_or_default();
-                    self.form_enum_values.insert(field.name.clone(), chosen);
-                }
-                SchemaFieldKind::Text | SchemaFieldKind::Number | SchemaFieldKind::Integer => {
-                    let initial_str = match val {
-                        Some(serde_json::Value::String(s)) => s.clone(),
-                        Some(serde_json::Value::Number(n)) => n.to_string(),
-                        Some(serde_json::Value::Null) | None => String::new(),
-                        Some(other) => other.to_string(),
-                    };
-                    let placeholder = match &field.kind {
-                        SchemaFieldKind::Integer => "integer",
-                        SchemaFieldKind::Number => "number",
-                        _ => "",
-                    }
-                    .to_string();
-                    let entity = cx.new(|cx| {
-                        InputState::new(window, cx)
-                            .placeholder(placeholder)
-                            .default_value(initial_str)
-                    });
-                    self.form_text_inputs.insert(field.name.clone(), entity);
-                }
-            }
+        self.runner_error = None;
+        self.write_json_arguments(args, window, cx);
+        let fields = tool_form::fields(&tool.input_schema, args);
+        if !fields.is_empty() && tool_form::check_form_source(&fields, args).is_err() {
+            // Trace arguments can contain extra properties. Open them intact in JSON.
+            self.runner_mode = RunnerMode::Json;
         }
-        self.form_fields = fields;
+        self.form_fields = fields
+            .into_iter()
+            .map(|field| RunnerField::new(field, args, window, cx))
+            .collect();
     }
 
-    fn build_args_from_form(&self, cx: &App) -> serde_json::Value {
+    fn write_json_arguments(
+        &mut self,
+        args: &serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.args_input.update(cx, |s, cx| {
+            s.set_value(format!("{args:#}"), window, cx);
+        });
+    }
+
+    fn runner_arguments(&self, cx: &App) -> Result<serde_json::Value, String> {
+        if self.runner_mode == RunnerMode::Json || self.form_fields.is_empty() {
+            return tool_form::parse_json_args(&self.args_input.read(cx).value());
+        }
         let mut map = serde_json::Map::new();
-        for field in &self.form_fields {
-            match &field.kind {
-                SchemaFieldKind::Boolean => {
-                    let b = self.form_bool_values.get(&field.name).copied().unwrap_or(false);
-                    map.insert(field.name.clone(), serde_json::Value::Bool(b));
-                }
-                SchemaFieldKind::Enum(_) => {
-                    if let Some(v) = self.form_enum_values.get(&field.name) {
-                        if !v.is_empty() || field.required {
-                            map.insert(field.name.clone(), serde_json::Value::String(v.clone()));
-                        }
-                    }
-                }
-                SchemaFieldKind::Integer => {
-                    if let Some(inp) = self.form_text_inputs.get(&field.name) {
-                        let raw = inp.read(cx).value().trim().to_string();
-                        if let Ok(n) = raw.parse::<i64>() {
-                            map.insert(field.name.clone(), serde_json::json!(n));
-                        } else if !raw.is_empty() {
-                            map.insert(field.name.clone(), serde_json::Value::String(raw));
-                        }
-                    }
-                }
-                SchemaFieldKind::Number => {
-                    if let Some(inp) = self.form_text_inputs.get(&field.name) {
-                        let raw = inp.read(cx).value().trim().to_string();
-                        if let Ok(n) = raw.parse::<f64>() {
-                            if let Some(num) = serde_json::Number::from_f64(n) {
-                                map.insert(field.name.clone(), serde_json::Value::Number(num));
-                            }
-                        } else if !raw.is_empty() {
-                            map.insert(field.name.clone(), serde_json::Value::String(raw));
-                        }
-                    }
-                }
-                SchemaFieldKind::Text => {
-                    if let Some(inp) = self.form_text_inputs.get(&field.name) {
-                        let raw = inp.read(cx).value().to_string();
-                        if !raw.is_empty() || field.required {
-                            map.insert(field.name.clone(), serde_json::Value::String(raw));
-                        }
-                    }
-                }
+        for entry in &self.form_fields {
+            if let Some(value) = entry.value(cx)? {
+                map.insert(entry.field.name.clone(), value);
             }
         }
-        serde_json::Value::Object(map)
+        Ok(serde_json::Value::Object(map))
     }
 
     fn switch_runner_mode(
@@ -1856,26 +1809,39 @@ impl BrowserApp {
         if self.runner_mode == mode {
             return;
         }
-        if mode == RunnerMode::Json && !self.form_fields.is_empty() {
-            let val = self.build_args_from_form(cx);
-            if let Ok(pretty) = serde_json::to_string_pretty(&val) {
-                self.args_input.update(cx, |s, cx| {
-                    s.set_value(pretty, window, cx);
-                });
+        let args = match self.runner_arguments(cx) {
+            Ok(args) => args,
+            Err(error) => {
+                self.runner_error = Some(error);
+                cx.notify();
+                return;
             }
-        } else if mode == RunnerMode::Form {
-            let raw = self.args_input.read(cx).value().to_string();
-            let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok();
-            if let Some(tool) = self.active_tab().and_then(|t| {
-                t.selected_tool
-                    .as_ref()
-                    .and_then(|n| t.tools.iter().find(|tool| &tool.name == n))
+        };
+        if mode == RunnerMode::Form {
+            let Some(tool) = self.active_tab().and_then(|tab| {
+                let selected = tab.selected_tool.as_ref()?;
+                tab.tools
+                    .iter()
+                    .find(|tool| &tool.name == selected)
                     .cloned()
-            }) {
-                self.sync_form_from_tool(&tool, parsed.as_ref(), window, cx);
+            }) else {
+                return;
+            };
+            let fields = tool_form::fields(&tool.input_schema, &args);
+            if let Err(error) = tool_form::check_form_source(&fields, &args) {
+                self.runner_error = Some(error);
+                cx.notify();
+                return;
             }
+            self.form_fields = fields
+                .into_iter()
+                .map(|field| RunnerField::new(field, &args, window, cx))
+                .collect();
+        } else {
+            self.write_json_arguments(&args, window, cx);
         }
         self.runner_mode = mode;
+        self.runner_error = None;
         cx.notify();
     }
 
@@ -2940,20 +2906,15 @@ impl BrowserApp {
                 }
             }
             self.sync_url_input_for_tab(&tab, window, cx);
-            if let Some(tool_name) = &tab.selected_tool {
-                if let Some(tool) = tab.tools.iter().find(|t| &t.name == tool_name) {
-                    self.sync_form_from_tool(tool, None, window, cx);
-                    let sample = serde_json::to_string_pretty(&tool.sample_arguments())
-                        .unwrap_or_else(|_| "{}".to_string());
-                    self.args_input.update(cx, |s, cx| {
-                        s.set_value(sample, window, cx);
-                    });
-                }
+            if let Some(tool) = tab
+                .selected_tool
+                .as_ref()
+                .and_then(|name| tab.tools.iter().find(|t| &t.name == name))
+            {
+                self.set_tool_arguments(tool, &tool.sample_arguments(), window, cx);
             } else {
                 self.form_fields.clear();
-                self.form_text_inputs.clear();
-                self.form_bool_values.clear();
-                self.form_enum_values.clear();
+                self.runner_error = None;
             }
         }
         self.sync_viewport_visibility();
@@ -3042,12 +3003,7 @@ impl BrowserApp {
             }
         }
         if let Some(tool) = selected_desc {
-            self.sync_form_from_tool(&tool, None, window, cx);
-            if let Ok(sample) = serde_json::to_string_pretty(&tool.sample_arguments()) {
-                self.args_input.update(cx, |s, cx| {
-                    s.set_value(sample, window, cx);
-                });
-            }
+            self.set_tool_arguments(&tool, &tool.sample_arguments(), window, cx);
         }
         cx.notify();
     }
@@ -3060,34 +3016,15 @@ impl BrowserApp {
             return;
         };
 
-        let parsed_args = if self.runner_mode == RunnerMode::Form && !self.form_fields.is_empty() {
-            self.build_args_from_form(cx)
-        } else {
-            let raw_args = self.args_input.read(cx).value().to_string();
-            if raw_args.trim().is_empty() {
-                serde_json::json!({})
-            } else {
-                match serde_json::from_str::<serde_json::Value>(&raw_args) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let tab_id = tab.id;
-                        if let Some(t) = self.tab_mut(tab_id) {
-                            t.last_result = Some(ToolInvocationResult {
-                                call_id: "invalid-json".to_string(),
-                                tool_name: tool_name.clone(),
-                                ok: false,
-                                content: Vec::new(),
-                                raw_result: None,
-                                error: Some(format!("Invalid JSON arguments: {err}")),
-                                duration_ms: 0,
-                            });
-                        }
-                        cx.notify();
-                        return;
-                    }
-                }
+        let parsed_args = match self.runner_arguments(cx) {
+            Ok(args) => args,
+            Err(error) => {
+                self.runner_error = Some(error);
+                cx.notify();
+                return;
             }
         };
+        self.runner_error = None;
 
         let call_id = Uuid::new_v4().to_string();
         let is_custom = tab
@@ -4042,26 +3979,30 @@ impl BrowserApp {
                 _ => tab.native_tools.clone(),
             };
 
-            tab.tools = effective;
-            let still_valid = tab
+            // A page can replace a schema without changing the registered name.
+            let previous = tab
                 .selected_tool
                 .as_ref()
-                .is_some_and(|name| tab.tools.iter().any(|t| &t.name == name));
-            if !still_valid {
-                tab.selected_tool = tab.tools.first().map(|t| t.name.clone());
+                .and_then(|name| tab.tools.iter().find(|t| &t.name == name));
+            let current = tab
+                .selected_tool
+                .as_ref()
+                .and_then(|name| effective.iter().find(|t| &t.name == name));
+            if current.is_none() {
+                tab.selected_tool = effective.first().map(|t| t.name.clone());
                 if is_active_tab {
-                    auto_selected_tool = tab.tools.first().cloned();
+                    auto_selected_tool = effective.first().cloned();
                 }
+            } else if is_active_tab
+                && previous.map(|t| &t.input_schema) != current.map(|t| &t.input_schema)
+            {
+                auto_selected_tool = current.cloned();
             }
+            tab.tools = effective;
         }
 
         if let Some(first) = auto_selected_tool {
-            self.sync_form_from_tool(&first, None, window, cx);
-            if let Ok(sample) = serde_json::to_string_pretty(&first.sample_arguments()) {
-                self.args_input.update(cx, |s, cx| {
-                    s.set_value(sample, window, cx);
-                });
-            }
+            self.set_tool_arguments(&first, &first.sample_arguments(), window, cx);
         }
 
         if let Some((origin, native_count)) = native_available_origin {
@@ -10159,7 +10100,7 @@ impl BrowserApp {
         let is_running = tab.is_some_and(|t| t.in_flight_call_id.is_some());
         let result = tab
             .and_then(|t| t.last_result.clone())
-            .filter(|res| res.tool_name == tool.name);
+            .filter(|res| res.tool_name == tool.name && self.runner_error.is_none());
         let has_form_fields = !self.form_fields.is_empty();
         let show_form = self.runner_mode == RunnerMode::Form && has_form_fields;
         let is_declarative = tool.source == ToolSource::DeclarativeForm;
@@ -10232,17 +10173,18 @@ impl BrowserApp {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .children(
-                        self.form_fields
-                            .iter()
-                            .map(|field| self.render_form_field(field, cx).into_any_element()),
-                    )
+                    .children(self.form_fields.iter().enumerate().map(|(index, field)| {
+                        self.render_form_field(index, field, cx).into_any_element()
+                    }))
                     .into_any_element()
             } else {
                 Textarea::new(&self.args_input)
                     .small()
                     .h_24()
                     .into_any_element()
+            })
+            .when_some(self.runner_error.clone(), |d, error| {
+                d.child(div().text_xs().text_color(theme.danger).child(error))
             })
             // Reference material stays folded until asked for.
             .child(
@@ -10400,15 +10342,12 @@ impl BrowserApp {
                                     .icon(IconName::RotateCw)
                                     .tooltip("Reset arguments to the schema sample")
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        let t = tool_for_reset.clone();
-                                        this.sync_form_from_tool(&t, None, window, cx);
-                                        if let Ok(sample) =
-                                            serde_json::to_string_pretty(&t.sample_arguments())
-                                        {
-                                            this.args_input.update(cx, |s, cx| {
-                                                s.set_value(sample, window, cx);
-                                            });
-                                        }
+                                        this.set_tool_arguments(
+                                            &tool_for_reset,
+                                            &tool_for_reset.sample_arguments(),
+                                            window,
+                                            cx,
+                                        );
                                         cx.notify();
                                     })),
                             )
@@ -10449,56 +10388,66 @@ impl BrowserApp {
     }
 
     /// One argument of the open tool: label, control, then the schema's help text.
-    fn render_form_field(&self, field: &SchemaField, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_form_field(
+        &self,
+        index: usize,
+        entry: &RunnerField,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let fname = field.name.clone();
-
-        let control = match &field.kind {
-            SchemaFieldKind::Boolean => {
-                let checked = self.form_bool_values.get(&fname).copied().unwrap_or(false);
-                let key = fname.clone();
+        let field = &entry.field;
+        let fname = &field.name;
+        let control = match &entry.control {
+            FormControl::Toggle(checked) => {
                 Switch::new(SharedString::from(format!("form-bool-{fname}")))
                     .small()
-                    .checked(checked)
-                    .label(if checked { "true" } else { "false" })
+                    .checked(*checked)
+                    .label(if *checked { "true" } else { "false" })
                     .on_click(cx.listener(move |this, val, _, cx| {
-                        this.form_bool_values.insert(key.clone(), *val);
+                        if let Some(RunnerField {
+                            control: FormControl::Toggle(checked),
+                            ..
+                        }) = this.form_fields.get_mut(index)
+                        {
+                            *checked = *val;
+                            this.runner_error = None;
+                        }
                         cx.notify();
                     }))
                     .into_any_element()
             }
-            SchemaFieldKind::Enum(opts) => {
-                let current = self
-                    .form_enum_values
-                    .get(&fname)
-                    .cloned()
-                    .unwrap_or_default();
-                let selected_ix = opts.iter().position(|opt| opt == &current);
-                let key = fname.clone();
-                let options = opts.clone();
-                // A short set of choices sits on one line; a longer one gets a column.
+            FormControl::Choice(selected) => {
+                let labels = field.choice_labels();
+                let offset = usize::from(!field.required);
+                let selected_ix = selected
+                    .map(|i| i + offset)
+                    .or((!field.required).then_some(0));
                 RadioGroup::new(SharedString::from(format!("form-enum-{fname}")))
-                    .layout(if opts.len() <= 4 {
-                        Axis::Horizontal
-                    } else {
-                        Axis::Vertical
-                    })
-                    .children(opts.iter().cloned())
+                    .layout(
+                        if labels.len() <= 4 && labels.iter().map(String::len).sum::<usize>() <= 28
+                        {
+                            Axis::Horizontal
+                        } else {
+                            Axis::Vertical
+                        },
+                    )
+                    .children(labels)
                     .selected_index(selected_ix)
                     .on_click(cx.listener(move |this, ix: &usize, _, cx| {
-                        if let Some(value) = options.get(*ix) {
-                            this.form_enum_values.insert(key.clone(), value.clone());
-                            cx.notify();
+                        if let Some(RunnerField {
+                            control: FormControl::Choice(selected),
+                            ..
+                        }) = this.form_fields.get_mut(index)
+                        {
+                            *selected = ix.checked_sub(offset);
+                            this.runner_error = None;
                         }
+                        cx.notify();
                     }))
                     .into_any_element()
             }
-            SchemaFieldKind::Text | SchemaFieldKind::Number | SchemaFieldKind::Integer => {
-                match self.form_text_inputs.get(&fname) {
-                    Some(input) => Input::new(input).small().into_any_element(),
-                    None => div().into_any_element(),
-                }
-            }
+            FormControl::Input(input) => Input::new(input).small().into_any_element(),
+            FormControl::Multiline(input) => Textarea::new(input).small().into_any_element(),
         };
 
         div()
@@ -10520,6 +10469,14 @@ impl BrowserApp {
                             .text_color(theme.foreground)
                             .child(field.name.clone()),
                     )
+                    .when_some(field.kind.json_label(), |d, label| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.muted_foreground)
+                                .child(label),
+                        )
+                    })
                     .when(field.required, |d| {
                         d.child(
                             div()
@@ -13979,34 +13936,6 @@ fn init_webview_host(
 mod tests {
     use super::*;
 
-    #[::core::prelude::v1::test]
-    fn extract_schema_fields_handles_types_enums_and_required_order() {
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": {
-                "maxPrice": { "type": "number", "description": "Maximum USD price" },
-                "category": { "type": "string", "enum": ["all", "headphones", "speakers"] },
-                "inStockOnly": { "type": "boolean", "default": true },
-                "qty": { "type": "integer", "default": 1 }
-            },
-            "required": ["category", "qty"]
-        });
-
-        let fields = extract_schema_fields(&schema);
-        assert_eq!(fields.len(), 4);
-        assert!(fields[0].required);
-        assert_eq!(fields[0].name, "category");
-        assert!(matches!(fields[0].kind, SchemaFieldKind::Enum(ref v) if v.len() == 3));
-        assert!(fields[1].required);
-        assert_eq!(fields[1].name, "qty");
-        assert_eq!(fields[1].kind, SchemaFieldKind::Integer);
-        assert!(!fields[2].required);
-        assert_eq!(fields[2].name, "inStockOnly");
-        assert_eq!(fields[2].kind, SchemaFieldKind::Boolean);
-        assert!(!fields[3].required);
-        assert_eq!(fields[3].name, "maxPrice");
-        assert_eq!(fields[3].kind, SchemaFieldKind::Number);
-    }
 
     #[::core::prelude::v1::test]
     fn origin_from_url_extracts_scheme_host_and_port() {
