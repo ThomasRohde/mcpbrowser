@@ -167,8 +167,9 @@ fn prefix_completion(
     } else {
         form.len()
     };
-    // Do not show a lone trailing slash as the completion.
-    if end == form.len() && end > needle.len() && form.ends_with('/') {
+    // Drop only the root path's slash (`github.com/`). A trailing slash in a
+    // deeper path or a query value is part of the address and stays.
+    if end == form.len() && end > needle.len() && end == host_end + 1 && form.ends_with('/') {
         end -= 1;
     }
     if end <= needle.len() {
@@ -372,6 +373,19 @@ mod tests {
         ];
         let p = predict(&entries, "example.com/", now, 8);
         assert_eq!(p.suggestions.len(), 2);
+    }
+
+    #[test]
+    fn keeps_trailing_slash_in_paths_and_queries() {
+        let now = Utc::now();
+        let entries = vec![
+            entry("https://example.com/?next=/docs/", "A", 1, 1, now),
+            entry("https://rust.test/book/", "B", 1, 1, now),
+        ];
+        let p = predict(&entries, "example.com/?next=/d", now, 8);
+        assert_eq!(p.inline.unwrap().url, "https://example.com/?next=/docs/");
+        let p = predict(&entries, "rust.test/b", now, 8);
+        assert_eq!(p.inline.unwrap().url, "https://rust.test/book/");
     }
 
     #[test]
