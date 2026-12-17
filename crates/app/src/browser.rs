@@ -4094,27 +4094,31 @@ impl BrowserApp {
         cx.notify();
     }
 
+    /// Send `Runtime.terminateExecution` for a custom tool and keep the tab busy until its
+    /// `Runtime.evaluate` reply arrives: terminate stops running JS, but not timers or awaits
+    /// the tool already scheduled.
+    fn terminate_custom_exec(&mut self, tab_id: TabId, req_id: String) {
+        self.expired_custom_execs.insert(req_id, tab_id);
+        if let Some(host) = self.webview_host.clone() {
+            let terminate_id = Uuid::new_v4().to_string();
+            let (term_tx, _) = oneshot::channel();
+            self.pending_cdp_calls.insert(terminate_id.clone(), term_tx);
+            host.call_devtools_protocol_method(
+                tab_id,
+                terminate_id,
+                "Runtime.terminateExecution",
+                "{}",
+            );
+        }
+    }
+
     /// Stop a custom tool that is still running after `CUSTOM_TOOL_TIMEOUT`.
     fn expire_custom_exec(&mut self, req_id: &str, cx: &mut Context<Self>) {
         let Some(pending) = self.pending_custom_execs.remove(req_id) else {
             return;
         };
         let secs = CUSTOM_TOOL_TIMEOUT.as_secs();
-        if let Some(host) = self.webview_host.clone() {
-            // Keep the tab busy until the late Runtime.evaluate reply arrives: terminate stops
-            // running JS, but not timers or awaits the tool already scheduled.
-            self.expired_custom_execs
-                .insert(req_id.to_string(), pending.tab_id);
-            let terminate_id = Uuid::new_v4().to_string();
-            let (term_tx, _) = oneshot::channel();
-            self.pending_cdp_calls.insert(terminate_id.clone(), term_tx);
-            host.call_devtools_protocol_method(
-                pending.tab_id,
-                terminate_id,
-                "Runtime.terminateExecution",
-                "{}",
-            );
-        }
+        self.terminate_custom_exec(pending.tab_id, req_id.to_string());
         let err = format!(
             "Custom tool '{}' did not finish within {secs} s, so mcpbrowser stopped its running script to keep the page responsive. Make the tool return within about 1 s: do less work per call and wait between steps. If the tool still has pending async steps, reload the tab before calling another custom tool.",
             pending.tool_name
@@ -4130,14 +4134,21 @@ impl BrowserApp {
     }
 
     /// Fail every tool call that waits on this tab's page. Returns how many were stopped.
+    ///
+    /// `context_destroyed` is true when the page's JS context is gone (renderer exited).
+    /// Otherwise (renderer hung) running custom tools are sent `Runtime.terminateExecution`
+    /// and keep the tab busy until they settle or the tab navigates.
     fn fail_in_flight_calls_for_tab(
         &mut self,
         tab_id: TabId,
         reason: &str,
+        context_destroyed: bool,
         cx: &mut Context<Self>,
     ) -> usize {
         let mut stopped = 0;
-        self.expired_custom_execs.retain(|_, t| *t != tab_id);
+        if context_destroyed {
+            self.expired_custom_execs.retain(|_, t| *t != tab_id);
+        }
         let custom_ids: Vec<String> = self
             .pending_custom_execs
             .iter()
@@ -4146,8 +4157,12 @@ impl BrowserApp {
             .collect();
         for req_id in custom_ids {
             if let Some(pending) = self.pending_custom_execs.remove(&req_id) {
-                let (late_tx, _) = oneshot::channel();
-                self.pending_cdp_calls.insert(req_id, late_tx);
+                if context_destroyed {
+                    let (late_tx, _) = oneshot::channel();
+                    self.pending_cdp_calls.insert(req_id, late_tx);
+                } else {
+                    self.terminate_custom_exec(tab_id, req_id);
+                }
                 let res = failed_invocation(
                     pending.call_id,
                     pending.tool_name,
@@ -4209,7 +4224,7 @@ impl BrowserApp {
             let reason = format!("The {what}. The tool call was stopped.");
             let tab_ids: Vec<TabId> = self.tabs.iter().map(|t| t.id).collect();
             for id in tab_ids {
-                self.fail_in_flight_calls_for_tab(id, &reason, cx);
+                self.fail_in_flight_calls_for_tab(id, &reason, true, cx);
             }
             // Every tab reports the same browser exit; tell the user once.
             if !self.webview_browser_exited {
@@ -4236,7 +4251,9 @@ impl BrowserApp {
         let reason = format!(
             "The page's {what}, so the tool call was stopped. Heavy or rapid tool calls can cause this: use smaller batches and wait between steps."
         );
-        let stopped = self.fail_in_flight_calls_for_tab(tab_id, &reason, cx);
+        // A hung renderer still runs the script; a crashed one has lost it.
+        let context_destroyed = kind == ProcessFailureKind::RenderProcessExited;
+        let stopped = self.fail_in_flight_calls_for_tab(tab_id, &reason, context_destroyed, cx);
         let now = std::time::Instant::now();
         let reload = self
             .tabs
