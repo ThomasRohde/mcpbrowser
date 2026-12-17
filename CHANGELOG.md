@@ -4,6 +4,17 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-17
+
+### Added
+- `browser_capture_screenshot` sends MCP clients an inline PNG alongside the saved path and byte count. Set `includeImage` to `false` for file information only. The text-only Direct LLM API loop retains file information.
+- `browser_get_page_info` reports site access hints and the native tool count. It can wait for a page load or a named tool for up to 15 seconds.
+
+### Fixed
+- Saved custom packs no longer hide a site's own WebMCP tools by default. Existing packs stay saved. Choose **Tools → Use custom** to explicitly use a pack, or **Use native tools** to switch back.
+- A batch of registrations now produces one list update. **Rescan page WebMCP tools** refreshes connected clients without reloading the page or ending a site's temporary grant.
+- Obsolete inspector results clear when tools disappear. A queued call is rejected if its tool descriptor changes before approval. An array or object sent as a string now produces a field-specific error.
+
 ## [1.6.1] - 2026-12-17
 
 ### Fixed
