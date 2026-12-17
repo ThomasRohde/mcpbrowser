@@ -51,7 +51,7 @@ use webview_host::{
 
 use crate::omnibox::{SearchEngine, resolve_omnibox_input};
 use crate::report::WebMcpReport;
-use crate::settings::{AppSettings, Bookmark, ThemePreset};
+use crate::settings::{APPROVAL_TIMEOUT_CHOICES, AppSettings, Bookmark, ThemePreset};
 use crate::storage::{
     self, CustomToolSkillStore, CustomToolStore, HistoryEntry, HistoryStore, NEW_TAB_URL,
     SavedSession, SavedTab, SiteSkillStore, SiteToolMode,
@@ -1035,6 +1035,8 @@ impl BrowserApp {
         };
 
         app.sync_mcp_hub();
+        app.mcp_hub
+            .set_approval_timeout(app.settings.approval_timeout());
         app.schedule_auto_update_loop();
         app.push_trace(
             active_tab_id,
@@ -1052,6 +1054,22 @@ impl BrowserApp {
 
     fn save_settings(&self) {
         self.settings.save_to(&self.settings_path);
+    }
+
+    fn set_approval_timeout_secs(&mut self, secs: u64, cx: &mut Context<Self>) {
+        self.settings.approval_timeout_secs = secs;
+        self.mcp_hub
+            .set_approval_timeout(self.settings.approval_timeout());
+        self.save_settings();
+        let msg = if secs == 0 {
+            "Approvals now wait until you answer".to_string()
+        } else {
+            format!(
+                "Approvals now time out after {}",
+                self.settings.approval_timeout_label()
+            )
+        };
+        self.set_status_toast(msg, false, cx);
     }
 
     fn compute_taskbar_attention(&self) -> TaskbarAttention {
@@ -9971,12 +9989,22 @@ impl BrowserApp {
             format!("{} profiles", edge_profiles.len())
         };
         let webmcp_rules_count = approved.len() + denied.len();
+        let approval_wait = if self.settings.approval_timeout_secs == 0 {
+            "no approval timeout".to_string()
+        } else {
+            format!("approvals {}", self.settings.approval_timeout_label())
+        };
         let webmcp_summary = if webmcp_rules_count == 0 {
-            self.settings.tab_exposure_policy.label().to_string()
+            format!(
+                "{} · {}",
+                self.settings.tab_exposure_policy.label(),
+                approval_wait
+            )
         } else {
             format!(
-                "{} · {} rule(s)",
+                "{} · {} · {} rule(s)",
                 self.settings.tab_exposure_policy.label(),
+                approval_wait,
                 webmcp_rules_count
             )
         };
@@ -10555,6 +10583,10 @@ impl BrowserApp {
                 "WebMCP Engine & Permissions",
                 webmcp_summary,
                 || {
+                    let approval_timeout_idx = APPROVAL_TIMEOUT_CHOICES
+                        .iter()
+                        .position(|(secs, _)| *secs == self.settings.approval_timeout_secs)
+                        .unwrap_or(1);
                     let policy_idx = if self.settings.tab_exposure_policy
                         == TabExposurePolicy::ActiveTabOnly
                     {
@@ -10680,6 +10712,48 @@ impl BrowserApp {
                                         }))
                                         .child(Tab::new().label("Active Tab Only"))
                                         .child(Tab::new().label("All Tabs (Namespaced)")),
+                                ),
+                        )
+                        // Approval Wait Time
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(theme.foreground)
+                                        .child("Approval Wait Time"),
+                                )
+                                .child(
+                                    TabBar::new("set-approval-timeout-tabs")
+                                        .segmented()
+                                        .selected_index(approval_timeout_idx)
+                                        .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                                            if let Some((secs, _)) =
+                                                APPROVAL_TIMEOUT_CHOICES.get(*idx)
+                                            {
+                                                this.set_approval_timeout_secs(*secs, cx);
+                                            }
+                                        }))
+                                        .children(APPROVAL_TIMEOUT_CHOICES.iter().map(
+                                            |(_, label)| Tab::new().label(*label),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("How long an agent waits for you to approve a tool call before it gives up. Choose Never to wait until you answer."),
                                 ),
                         )
                         // Origin Permission Memory
