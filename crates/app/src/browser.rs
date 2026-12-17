@@ -3979,7 +3979,10 @@ impl BrowserApp {
                         native_available_origin = Some((scope.clone(), tab.native_tools.len()));
                     }
                     merge_custom_and_native_tools(
-                        pack.tools.iter().map(|spec| spec.to_descriptor(&scope)).collect(),
+                        pack.tools
+                            .iter()
+                            .map(|spec| spec.to_descriptor(&scope))
+                            .collect(),
                         &tab.native_tools,
                     )
                 }
