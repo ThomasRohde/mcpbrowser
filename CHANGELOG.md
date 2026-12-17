@@ -12,8 +12,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - **Direct LLM API Default:** New profiles start with the Claude API preset. Saved Direct API settings do not change.
 - **Embedded Claude Code Uses Browser Tools Only:** Claude Code in the Agent panel can no longer run shell commands, edit or read files, or use MCP servers from your own Claude config. It gets only the mcpbrowser tools. The CLI fallback no longer runs with `bypassPermissions`, and the ACP session starts with no built-in tools.
-- **Claude Code CLI Model & Effort Pickers:** When Claude Code runs through the `claude` CLI (your Claude subscription), the composer now shows **Model** (Default, Opus, Sonnet, Haiku, Fable) and **Effort** (Default, Low to Max) pickers. They pass `--model` and `--effort` on the next prompt; *Default* keeps your Claude Code settings.
-- **Claude Code CLI Streaming:** The `claude -p` fallback now streams text and thinking token by token (`--include-partial-messages`) instead of one block at a time.
+- **Faster Claude Code CLI Agent (your Claude subscription):** When `claude-agent-acp` is not installed, Claude Code now runs as one long-lived `claude -p --input-format stream-json` process for the whole chat instead of a new process per prompt, so follow-up prompts skip the start-up and MCP handshake. **Stop** ends the process, and the next prompt resumes the same conversation with `--resume`.
+- **Claude Code CLI Model & Effort Pickers:** The composer shows **Model** (Default, Opus, Sonnet, Haiku, Fable) and **Effort** (Default, Low to Max) pickers for the CLI agent. Your picks are saved and passed as `--model` / `--effort`; *Default* keeps your Claude Code settings.
+- **Claude Code CLI Streaming & Guidance:** Text and thinking stream token by token (`--include-partial-messages`). Claude Code also gets a short system-prompt addition that explains the browser, the WebMCP tools, and the approval cards.
+- **Clearer Claude Code Errors:** If Claude Code is not signed in, the chat says to run `claude` and sign in with `/login`.
+- **Tool Names:** Claude Code tool chips show `browser_navigate` instead of `mcp__mcpbrowser__browser_navigate`.
 
 ## [1.5.1] - 2026-12-17
 

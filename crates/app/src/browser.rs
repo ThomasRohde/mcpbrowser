@@ -1792,6 +1792,13 @@ impl BrowserApp {
                     sel.current_id = choice_id.clone();
                 }
             }
+            // Remember Claude Code CLI picks for the next session.
+            if !is_mode
+                && self.settings.selected_agent == AgentKind::ClaudeCode
+                && self.settings.claude_cli.apply(&config_id, &choice_id)
+            {
+                self.save_settings();
+            }
             self.set_status_toast(format!("Switched to {choice_name}"), false, cx);
         }
     }
@@ -4580,6 +4587,7 @@ impl BrowserApp {
             cwd,
             custom_prof,
             direct_api,
+            Some(self.settings.claude_cli.clone()),
             true,
         ) {
             Ok((handle, mut ev_rx)) => {
@@ -12612,7 +12620,7 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 /// so tool cards inside the Agent Chat stay crisp and human-readable.
 fn clean_tool_display_name(name: Option<&str>, title: &str) -> String {
     let raw = name.unwrap_or(title);
-    for prefix in ["mcp_mcpbrowser_", "mcpbrowser__", "mcpbrowser_"] {
+    for prefix in ["mcp__mcpbrowser__", "mcp_mcpbrowser_", "mcpbrowser__", "mcpbrowser_"] {
         if let Some(stripped) = raw.strip_prefix(prefix) {
             return stripped.to_string();
         }

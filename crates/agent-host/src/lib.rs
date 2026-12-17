@@ -29,6 +29,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 pub mod anthropic;
+mod claude_cli;
 
 /// Built-in & custom agent backends supported in the embedded Agent Chat panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -135,6 +136,47 @@ impl DirectApiConfig {
         } else {
             std::env::var("OPENAI_API_KEY").ok().filter(|s| !s.trim().is_empty())
         }
+    }
+}
+
+/// Saved Model and Effort picker values for the Claude Code CLI agent.
+/// `"default"` (or empty) leaves the choice to the user's Claude Code settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClaudeCliOptions {
+    pub model: String,
+    pub effort: String,
+}
+
+impl Default for ClaudeCliOptions {
+    fn default() -> Self {
+        Self {
+            model: CLI_DEFAULT.to_string(),
+            effort: CLI_DEFAULT.to_string(),
+        }
+    }
+}
+
+impl ClaudeCliOptions {
+    /// True when `config_id` is one of the Claude Code CLI pickers.
+    pub fn is_cli_config(config_id: &str) -> bool {
+        config_id == CLI_MODEL_CONFIG || config_id == CLI_EFFORT_CONFIG
+    }
+
+    /// Store a picker change. Returns false for an unknown config id or value, so
+    /// selector changes from ACP agents (which use other ids) are ignored.
+    pub fn apply(&mut self, config_id: &str, value: &str) -> bool {
+        let known = |id: &str| {
+            claude_cli_selectors(CLI_DEFAULT, CLI_DEFAULT)
+                .iter()
+                .any(|s| s.config_id == id && s.choices.iter().any(|c| c.id == value))
+        };
+        match config_id {
+            CLI_MODEL_CONFIG if known(CLI_MODEL_CONFIG) => self.model = value.to_string(),
+            CLI_EFFORT_CONFIG if known(CLI_EFFORT_CONFIG) => self.effort = value.to_string(),
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -306,6 +348,7 @@ pub fn spawn_agent_session(
     cwd: PathBuf,
     custom_profile: Option<CustomAgentProfile>,
     direct_api: Option<DirectApiConfig>,
+    claude_cli: Option<ClaudeCliOptions>,
     auto_approve_agent_permissions: bool,
 ) -> Result<(AgentSessionHandle, mpsc::UnboundedReceiver<AgentEvent>)> {
     if kind == AgentKind::DirectApi {
@@ -321,7 +364,11 @@ pub fn spawn_agent_session(
 
     // Claude Code: prefer `claude-agent-acp` if installed, else direct CLI stream-json runner.
     if kind == AgentKind::ClaudeCode && resolve_cli_command("claude-agent-acp").is_none() {
-        return spawn_claude_cli_session(mcp_endpoint_url, cwd);
+        return claude_cli::spawn_claude_cli_session(
+            mcp_endpoint_url,
+            cwd,
+            claude_cli.unwrap_or_default(),
+        );
     }
 
     // OpenAI Codex: prefer `codex-acp` if installed, else direct `codex exec --json` runner.
@@ -597,200 +644,6 @@ pub fn spawn_agent_session(
     Ok((handle, ev_rx))
 }
 
-// --- Direct Claude Code CLI Stream-JSON Runner (when claude-agent-acp is not installed) ---
-
-fn spawn_claude_cli_session(
-    mcp_endpoint_url: String,
-    cwd: PathBuf,
-) -> Result<(AgentSessionHandle, mpsc::UnboundedReceiver<AgentEvent>)> {
-    let bin = resolve_cli_command("claude").context("Could not find 'claude' in PATH")?;
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
-
-    let handle = AgentSessionHandle {
-        kind: AgentKind::ClaudeCode,
-        cmd_tx,
-    };
-
-    tokio::spawn(async move {
-        let _ = ev_tx.send(AgentEvent::SessionReady {
-            agent: AgentKind::ClaudeCode,
-            agent_name: "Claude Code CLI".to_string(),
-            session_id: "claude-stream".to_string(),
-            transport_note: "stream-json + HTTP MCP".to_string(),
-            selectors: claude_cli_selectors(CLI_DEFAULT, CLI_DEFAULT),
-        });
-
-        let mcp_json = serde_json::json!({
-            "mcpServers": {
-                "mcpbrowser": {
-                    "type": "http",
-                    "url": mcp_endpoint_url
-                }
-            }
-        })
-        .to_string();
-
-        let mut claude_session_id: Option<String> = None;
-        // "default" leaves the choice to the user's Claude Code settings and plan.
-        let mut model_choice = CLI_DEFAULT.to_string();
-        let mut effort_choice = CLI_DEFAULT.to_string();
-
-        while let Some(cmd) = cmd_rx.recv().await {
-            match cmd {
-                SessionCommand::Prompt { text } => {
-                    let mut args = vec![
-                        "-p".to_string(),
-                        "--output-format".to_string(),
-                        "stream-json".to_string(),
-                        "--verbose".to_string(),
-                        "--include-partial-messages".to_string(),
-                        "--mcp-config".to_string(),
-                        mcp_json.clone(),
-                    ];
-                    args.extend(claude_cli_browser_only_args());
-                    args.extend(claude_cli_model_args(&model_choice, &effort_choice));
-                    if let Some(sid) = &claude_session_id {
-                        args.push("--resume".to_string());
-                        args.push(sid.clone());
-                    }
-                    args.push(text);
-
-                    let mut command = make_tokio_command(&bin, &args);
-                    command
-                        .current_dir(&cwd)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped());
-
-                    let mut child = match command.spawn() {
-                        Ok(c) => c,
-                        Err(err) => {
-                            let _ = ev_tx.send(AgentEvent::Error(format!(
-                                "Failed to spawn claude: {err}"
-                            )));
-                            continue;
-                        }
-                    };
-
-                    let stdout = child.stdout.take();
-                    let stderr = child.stderr.take();
-                    let stderr_task = tokio::spawn(async move {
-                        let mut buf = String::new();
-                        if let Some(se) = stderr {
-                            let mut reader = BufReader::new(se).lines();
-                            while let Ok(Some(line)) = reader.next_line().await {
-                                if !buf.is_empty() {
-                                    buf.push('\n');
-                                }
-                                buf.push_str(&line);
-                            }
-                        }
-                        buf
-                    });
-
-                    let mut got_text = false;
-                    let mut streamed_partials = false;
-                    let mut cancelled = false;
-
-                    if let Some(so) = stdout {
-                        let mut lines = BufReader::new(so).lines();
-                        loop {
-                            tokio::select! {
-                                line_res = lines.next_line() => {
-                                    match line_res {
-                                        Ok(Some(line)) => {
-                                            if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                                                parse_claude_stream_event(
-                                                    &val,
-                                                    &ev_tx,
-                                                    &mut claude_session_id,
-                                                    &mut got_text,
-                                                    &mut streamed_partials,
-                                                );
-                                            }
-                                        }
-                                        Ok(None) => break,
-                                        Err(err) => {
-                                            let _ = ev_tx.send(AgentEvent::Error(format!(
-                                                "Claude stream read error: {err}"
-                                            )));
-                                            break;
-                                        }
-                                    }
-                                }
-                                maybe_cmd = cmd_rx.recv() => {
-                                    match maybe_cmd {
-                                        Some(SessionCommand::Cancel) => {
-                                            cancelled = true;
-                                            let _ = child.kill().await;
-                                            break;
-                                        }
-                                        Some(SessionCommand::Shutdown) | None => {
-                                            let _ = child.kill().await;
-                                            let _ = ev_tx.send(AgentEvent::Disconnected);
-                                            return;
-                                        }
-                                        Some(SessionCommand::SetConfigOption { config_id, value_id }) => {
-                                            // Takes effect on the next prompt.
-                                            apply_claude_cli_option(
-                                                &config_id,
-                                                value_id,
-                                                &mut model_choice,
-                                                &mut effort_choice,
-                                            );
-                                        }
-                                        Some(SessionCommand::Prompt { .. })
-                                        | Some(SessionCommand::SetMode { .. }) => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    let status = child.wait().await;
-                    let stderr_text = stderr_task.await.unwrap_or_default();
-
-                    if cancelled {
-                        let _ = ev_tx.send(AgentEvent::TurnCompleted {
-                            stop_reason: "Cancelled".to_string(),
-                        });
-                    } else if let Ok(st) = status {
-                        if !st.success() && !got_text && !stderr_text.trim().is_empty() {
-                            let _ = ev_tx.send(AgentEvent::Error(format!(
-                                "Claude exited ({st}): {}",
-                                stderr_text.trim()
-                            )));
-                        } else {
-                            let _ = ev_tx.send(AgentEvent::TurnCompleted {
-                                stop_reason: "EndTurn".to_string(),
-                            });
-                        }
-                    } else {
-                        let _ = ev_tx.send(AgentEvent::TurnCompleted {
-                            stop_reason: "EndTurn".to_string(),
-                        });
-                    }
-                }
-                SessionCommand::SetConfigOption { config_id, value_id } => {
-                    apply_claude_cli_option(
-                        &config_id,
-                        value_id,
-                        &mut model_choice,
-                        &mut effort_choice,
-                    );
-                }
-                SessionCommand::Cancel | SessionCommand::SetMode { .. } => {}
-                SessionCommand::Shutdown => break,
-            }
-        }
-
-        let _ = ev_tx.send(AgentEvent::Disconnected);
-    });
-
-    Ok((handle, ev_rx))
-}
-
 /// Claude Code CLI flags that keep the embedded agent on the mcpbrowser tools only:
 /// no built-in tools (shell, file edits, file reads), no MCP servers from the user's own
 /// config, and the mcpbrowser tools pre-approved so print mode does not deny them.
@@ -847,14 +700,6 @@ fn claude_cli_selectors(model: &str, effort: &str) -> Vec<SessionSelector> {
             ],
         },
     ]
-}
-
-fn apply_claude_cli_option(config_id: &str, value: String, model: &mut String, effort: &mut String) {
-    match config_id {
-        CLI_MODEL_CONFIG => *model = value,
-        CLI_EFFORT_CONFIG => *effort = value,
-        _ => {}
-    }
 }
 
 /// `--model` / `--effort` flags for the chosen picker values ("default" adds nothing).
@@ -1870,9 +1715,11 @@ mod tests {
         let sels = claude_cli_selectors("sonnet", "default");
         assert_eq!(sels[0].current_name(), Some("Sonnet"));
         assert_eq!(sels[1].role, SessionSelectorRole::ThinkingLevel);
-        let (mut m, mut e) = ("default".to_string(), "default".to_string());
-        apply_claude_cli_option("effort", "low".into(), &mut m, &mut e);
-        assert_eq!((m.as_str(), e.as_str()), ("default", "low"));
+        let mut opts = ClaudeCliOptions::default();
+        assert!(opts.apply("effort", "low"));
+        assert!(!opts.apply("other", "x"));
+        assert!(!opts.apply("model", "claude-opus-5-5[1m]"));
+        assert_eq!((opts.model.as_str(), opts.effort.as_str()), ("default", "low"));
         let cli = claude_cli_browser_only_args();
         assert!(!cli.iter().any(|a| a == "bypassPermissions"));
         assert!(cli.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()));
