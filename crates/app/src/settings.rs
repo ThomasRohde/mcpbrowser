@@ -87,6 +87,10 @@ pub struct AppSettings {
     pub tab_exposure_policy: TabExposurePolicy,
     #[serde(default = "default_true")]
     pub auto_approve_readonly: bool,
+    #[serde(default = "default_true")]
+    pub agent_attention_sound: bool,
+    #[serde(default = "default_true")]
+    pub agent_attention_taskbar: bool,
     #[serde(default)]
     pub approved_origins: BTreeSet<String>,
     #[serde(default)]
@@ -137,6 +141,8 @@ impl Default for AppSettings {
             bridge_config: BridgeConfig::default(),
             tab_exposure_policy: TabExposurePolicy::ActiveTabOnly,
             auto_approve_readonly: true,
+            agent_attention_sound: true,
+            agent_attention_taskbar: true,
             approved_origins: BTreeSet::new(),
             denied_origins: BTreeSet::new(),
             selected_agent: default_agent_kind(),
@@ -177,6 +183,10 @@ mod tests {
     #[test]
     fn settings_roundtrip_preserves_origins_policy_and_direct_api() {
         let mut s = AppSettings::default();
+        assert!(s.agent_attention_sound);
+        assert!(s.agent_attention_taskbar);
+        s.agent_attention_sound = false;
+        s.agent_attention_taskbar = false;
         s.bridge_config.enable_native_webmcp_flag = true;
         s.tab_exposure_policy = TabExposurePolicy::AllTabsNamespaced;
         s.approved_origins.insert("https://example.com".into());
@@ -208,5 +218,12 @@ mod tests {
         assert_eq!(loaded.auto_update.skipped_version.as_deref(), Some("v1.3.0"));
         assert_eq!(loaded.bookmarks.len(), 1);
         assert_eq!(loaded.bookmarks[0].title, "WebMCP Demo");
+        assert!(!loaded.agent_attention_sound);
+        assert!(!loaded.agent_attention_taskbar);
+
+        // Legacy settings JSON without notification fields defaults both to true
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.agent_attention_sound);
+        assert!(legacy.agent_attention_taskbar);
     }
 }

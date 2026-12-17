@@ -45,7 +45,8 @@ use webmcp_protocol::{
     ToolContentBlock, ToolDescriptor, ToolInvocationResult, ToolSource, TraceEvent, TraceKind,
 };
 use webview_host::{
-    BrowserShortcut, DownloadState, HostEvent, NativeMenuItem, PageContextAction, WebViewHost,
+    BrowserShortcut, DownloadState, HostEvent, NativeMenuItem, PageContextAction, TaskbarAttention,
+    WebViewHost,
 };
 
 use crate::omnibox::{SearchEngine, resolve_omnibox_input};
@@ -581,6 +582,10 @@ pub struct BrowserApp {
     last_window_maximized: bool,
     last_window_viewport_size: Size<Pixels>,
     resize_settle_gen: u64,
+
+    // Agent attention alerts (sound + Windows taskbar badge/flash)
+    unseen_agent_completion: bool,
+    last_attention_chime_at: Option<std::time::Instant>,
 }
 
 impl BrowserApp {
@@ -868,6 +873,17 @@ impl BrowserApp {
         let window_bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
             this.on_window_bounds_changed(window, cx);
         });
+        let window_activation_sub = cx.observe_window_activation(window, |this, window, _cx| {
+            if window.is_window_active()
+                || this
+                    .webview_host
+                    .as_ref()
+                    .is_some_and(|h| h.is_window_foreground())
+            {
+                this.unseen_agent_completion = false;
+                this.sync_taskbar_attention(false);
+            }
+        });
         let initial_window_maximized = window.is_maximized();
         let initial_window_viewport_size = window.viewport_size();
 
@@ -945,6 +961,7 @@ impl BrowserApp {
                 find_sub,
                 prompt_sub,
                 window_bounds_sub,
+                window_activation_sub,
             ],
             inspector_open: true,
             inspector_tab: InspectorTab::Agent,
@@ -991,6 +1008,8 @@ impl BrowserApp {
             last_window_maximized: initial_window_maximized,
             last_window_viewport_size: initial_window_viewport_size,
             resize_settle_gen: 0,
+            unseen_agent_completion: false,
+            last_attention_chime_at: None,
         };
 
         app.sync_mcp_hub();
@@ -1011,6 +1030,43 @@ impl BrowserApp {
 
     fn save_settings(&self) {
         self.settings.save_to(&self.settings_path);
+    }
+
+    fn compute_taskbar_attention(&self) -> TaskbarAttention {
+        if !self.settings.agent_attention_taskbar {
+            return TaskbarAttention::None;
+        }
+        let pending_count = self.pending_approvals.len()
+            + self.tabs.iter().filter(|t| t.pending_hitl.is_some()).count();
+        if pending_count > 0 {
+            TaskbarAttention::ApprovalNeeded(pending_count)
+        } else if self.unseen_agent_completion {
+            TaskbarAttention::AgentFinished
+        } else {
+            TaskbarAttention::None
+        }
+    }
+
+    fn sync_taskbar_attention(&self, flash_if_background: bool) {
+        if let Some(host) = &self.webview_host {
+            host.set_taskbar_attention(self.compute_taskbar_attention(), flash_if_background);
+        }
+    }
+
+    fn notify_agent_attention(&mut self, play_sound: bool, flash_if_background: bool) {
+        self.sync_taskbar_attention(flash_if_background);
+        if play_sound && self.settings.agent_attention_sound {
+            let now = std::time::Instant::now();
+            let debounced = self
+                .last_attention_chime_at
+                .is_some_and(|prev| now.duration_since(prev) < std::time::Duration::from_millis(1500));
+            if !debounced {
+                self.last_attention_chime_at = Some(now);
+                if let Some(host) = &self.webview_host {
+                    host.play_attention_sound();
+                }
+            }
+        }
     }
 
     fn on_window_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3155,6 +3211,7 @@ impl BrowserApp {
                     });
                     self.inspector_open = true;
                     self.inspector_tab = InspectorTab::Agent;
+                    self.notify_agent_attention(true, true);
                     cx.notify();
                 }
             }
@@ -3226,6 +3283,7 @@ impl BrowserApp {
                     });
                     self.inspector_open = true;
                     self.inspector_tab = InspectorTab::Agent;
+                    self.notify_agent_attention(true, true);
                 }
                 cx.notify();
             }
@@ -3291,6 +3349,7 @@ impl BrowserApp {
                 });
                 self.inspector_open = true;
                 self.inspector_tab = InspectorTab::Agent;
+                self.notify_agent_attention(true, true);
                 cx.notify();
             }
             McpCommand::DeleteCustomTools {
@@ -3337,6 +3396,7 @@ impl BrowserApp {
                 });
                 self.inspector_open = true;
                 self.inspector_tab = InspectorTab::Agent;
+                self.notify_agent_attention(true, true);
                 cx.notify();
             }
             McpCommand::GetAuthoringSkill {
@@ -3459,6 +3519,7 @@ impl BrowserApp {
                 });
                 self.inspector_open = true;
                 self.inspector_tab = InspectorTab::Agent;
+                self.notify_agent_attention(true, true);
                 cx.notify();
             }
         }
@@ -4014,6 +4075,7 @@ impl BrowserApp {
             }
         }
         self.pending_approvals = remaining;
+        self.sync_taskbar_attention(false);
     }
 
     fn resolve_approval(
@@ -4057,6 +4119,7 @@ impl BrowserApp {
                 let msg = format!("Added lesson '{title}' to Global Skill (custom-webmcp-authoring.md)");
                 self.set_status_toast(msg.clone(), false, cx);
                 let _ = response_tx.send(Ok(msg));
+                self.sync_taskbar_attention(false);
                 cx.notify();
                 return;
             }
@@ -4110,6 +4173,7 @@ impl BrowserApp {
                         let _ = response_tx.send(Err(err_msg));
                     }
                 }
+                self.sync_taskbar_attention(false);
                 cx.notify();
                 return;
             }
@@ -4254,6 +4318,7 @@ impl BrowserApp {
                 }
             }
         }
+        self.sync_taskbar_attention(false);
         cx.notify();
     }
 
@@ -4418,9 +4483,13 @@ impl BrowserApp {
         if self.agent_session.is_none() {
             self.queued_prompt = Some(trimmed);
             self.agent_busy = true;
+        self.unseen_agent_completion = false;
+        self.sync_taskbar_attention(false);
             self.connect_agent(window, cx);
             if self.agent_session.is_some() {
                 self.agent_busy = true;
+        self.unseen_agent_completion = false;
+        self.sync_taskbar_attention(false);
             }
             cx.notify();
             return;
@@ -4430,6 +4499,8 @@ impl BrowserApp {
         if self.agent_connected_name.is_none() {
             self.queued_prompt = Some(trimmed);
             self.agent_busy = true;
+        self.unseen_agent_completion = false;
+        self.sync_taskbar_attention(false);
             cx.notify();
             return;
         }
@@ -4445,6 +4516,8 @@ impl BrowserApp {
             return;
         };
         self.agent_busy = true;
+        self.unseen_agent_completion = false;
+        self.sync_taskbar_attention(false);
         self.agent_status = "Thinking...".to_string();
         if let Err(err) = handle.send_prompt(payload) {
             self.agent_busy = false;
@@ -4566,6 +4639,14 @@ impl BrowserApp {
                     .map(|n| format!("Connected · {n}"))
                     .unwrap_or_else(|| "Connected".to_string());
                 self.save_chat_history();
+                let in_background = self
+                    .webview_host
+                    .as_ref()
+                    .is_some_and(|h| !h.is_window_foreground());
+                if in_background {
+                    self.unseen_agent_completion = true;
+                    self.notify_agent_attention(true, true);
+                }
             }
             AgentEvent::Error(err) => {
                 self.agent_busy = false;
@@ -4578,6 +4659,14 @@ impl BrowserApp {
                     },
                     cx,
                 );
+                let in_background = self
+                    .webview_host
+                    .as_ref()
+                    .is_some_and(|h| !h.is_window_foreground());
+                if in_background {
+                    self.unseen_agent_completion = true;
+                    self.notify_agent_attention(true, true);
+                }
             }
             AgentEvent::Disconnected => {
                 self.agent_session = None;
@@ -4636,6 +4725,7 @@ impl BrowserApp {
                     tab.pending_hitl = None;
                     tab.in_flight_call_id = None;
                 }
+                self.sync_taskbar_attention(false);
                 if tab_id == self.active_tab_id {
                     self.url_input.update(cx, |s, cx| {
                         s.set_value(url.clone(), window, cx);
@@ -4735,6 +4825,7 @@ impl BrowserApp {
                         }
                     }
                     self.pending_approvals = remaining;
+                    self.sync_taskbar_attention(false);
                     self.reconcile_tab_tools(tab_id, window, cx);
                 } else {
                     self.sync_mcp_hub();
@@ -4978,6 +5069,7 @@ impl BrowserApp {
                     tab.pending_hitl = Some(prompt.clone());
                 }
                 self.push_trace(tab_id, TraceKind::UserInteraction, prompt, None);
+                self.notify_agent_attention(true, true);
             }
             BridgeToHostMessage::UserInteractionCompleted { tool_name, .. } => {
                 if let Some(tab) = self.tab_mut(tab_id) {
@@ -4989,6 +5081,7 @@ impl BrowserApp {
                     format!("User interaction completed for '{tool_name}'"),
                     None,
                 );
+                self.sync_taskbar_attention(false);
             }
             BridgeToHostMessage::Trace {
                 kind,
@@ -9903,6 +9996,72 @@ impl BrowserApp {
                                 this.save_settings();
                                 cx.notify();
                             })),
+                    ),
+            )
+            // Section 0b: Agent Attention Alerts (Sound + Taskbar Icon Feedback)
+            .child(
+                div()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(theme.background)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child("AGENT NOTIFICATIONS"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                Switch::new("set-agent-attention-sound")
+                                    .small()
+                                    .checked(self.settings.agent_attention_sound)
+                                    .label("Play sound when agent needs attention")
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.settings.agent_attention_sound = *checked;
+                                        this.save_settings();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-test-attention-sound")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Volume2)
+                                    .label("Test")
+                                    .tooltip("Play notification chime")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        if let Some(host) = &this.webview_host {
+                                            host.play_attention_sound();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Switch::new("set-agent-attention-taskbar")
+                            .small()
+                            .checked(self.settings.agent_attention_taskbar)
+                            .label("Show badge & highlight on taskbar icon")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.settings.agent_attention_taskbar = *checked;
+                                this.save_settings();
+                                this.sync_taskbar_attention(false);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Alerts you with an amber count badge and chime on approvals/HITL prompts, plus a blue dot when a background agent finishes."),
                     ),
             )
             // Section 1: Appearance & WebMCP Engine

@@ -86,6 +86,19 @@ pub enum NativeMenuItem {
     },
 }
 
+/// Visual attention state displayed on the Windows taskbar icon via `ITaskbarList3`
+/// overlay badges, progress-bar highlight, and optional `FlashWindowEx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskbarAttention {
+    /// No pending agent attention; clear overlay icon, progress bar, and taskbar flash.
+    #[default]
+    None,
+    /// Agent is waiting on user approval or an in-page HITL confirmation (amber numbered badge + amber bar).
+    ApprovalNeeded(usize),
+    /// Agent finished responding while the window was unfocused (cyan dot badge until window regains focus).
+    AgentFinished,
+}
+
 /// Events emitted by the WebView2 host back to the GPUI application.
 #[derive(Debug, Clone)]
 pub enum HostEvent {
@@ -190,18 +203,26 @@ mod win {
         NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
         WebMessageReceivedEventHandler, ZoomFactorChangedEventHandler, take_pwstr,
     };
-    use windows::Win32::System::Com::IStream;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream};
+    use windows::Win32::System::Diagnostics::Debug::MessageBeep;
     use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateBitmap, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteObject,
+    };
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, SetFocus, VK_CONTROL, VK_F5, VK_F12, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT,
         VK_TAB,
     };
+    use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_NOPROGRESS, TBPF_PAUSED, TaskbarList};
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, ICON_BIG, ICON_SMALL,
-        IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MF_CHECKED, MF_DISABLED, MF_GRAYED,
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, FLASHW_STOP,
+        FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetCursorPos,
+        GetForegroundWindow, HICON, HMENU, ICON_BIG, ICON_SMALL, ICONINFO, IMAGE_ICON, IsChild,
+        LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MB_ICONASTERISK, MF_CHECKED, MF_DISABLED, MF_GRAYED,
         MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, SW_RESTORE, SendMessageW,
         SetForegroundWindow, ShowWindow, TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_NONOTIFY,
         TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, TrackPopupMenuEx, WM_NULL, WM_SETICON,
@@ -232,6 +253,8 @@ mod win {
         active_tab: Option<TabId>,
         last_bounds: PhysicalRect,
         viewport_visible: bool,
+        taskbar: Option<ITaskbarList3>,
+        last_taskbar_attention: TaskbarAttention,
         event_tx: mpsc::UnboundedSender<HostEvent>,
     }
 
@@ -264,6 +287,8 @@ mod win {
                 active_tab: None,
                 last_bounds: PhysicalRect::default(),
                 viewport_visible: true,
+                taskbar: None,
+                last_taskbar_attention: TaskbarAttention::None,
                 event_tx: event_tx.clone(),
             }));
 
@@ -558,6 +583,133 @@ mod win {
         /// `--enable-features=WebMCPTesting`.
         pub fn native_webmcp_flag_active(&self) -> bool {
             self.inner.borrow().native_webmcp_flag_active
+        }
+
+        /// Returns `true` if `mcpbrowser` (or any of its child WebView2 HWNDs) is currently the
+        /// foreground Windows window.
+        pub fn is_window_foreground(&self) -> bool {
+            let parent = self.inner.borrow().parent_hwnd;
+            unsafe {
+                let fg = GetForegroundWindow();
+                if fg.0.is_null() {
+                    return false;
+                }
+                fg == parent || IsChild(parent, fg).as_bool()
+            }
+        }
+
+        /// Play the native Windows notification chime (non-blocking; respects Volume Mixer & Focus Assist).
+        pub fn play_attention_sound(&self) {
+            let alias = HSTRING::from("SystemNotification");
+            unsafe {
+                let played = PlaySoundW(
+                    PCWSTR(alias.as_ptr()),
+                    None,
+                    SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
+                )
+                .as_bool();
+                if !played {
+                    let _ = MessageBeep(MB_ICONASTERISK);
+                }
+            }
+        }
+
+        /// Update the Windows taskbar icon overlay badge, attention highlight bar, and (when in the
+        /// background) gentle taskbar button flash.
+        pub fn set_taskbar_attention(
+            &self,
+            attention: TaskbarAttention,
+            flash_if_background: bool,
+        ) {
+            let is_fg = self.is_window_foreground();
+            let mut guard = self.inner.borrow_mut();
+            let parent = guard.parent_hwnd;
+
+            if guard.taskbar.is_none() {
+                unsafe {
+                    if let Ok(tb) =
+                        CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+                    {
+                        if tb.HrInit().is_ok() {
+                            guard.taskbar = Some(tb);
+                        }
+                    }
+                }
+            }
+
+            if guard.last_taskbar_attention != attention {
+                guard.last_taskbar_attention = attention;
+                if let Some(tb) = &guard.taskbar {
+                    unsafe {
+                        match attention {
+                            TaskbarAttention::None => {
+                                let _ = tb.SetOverlayIcon(parent, HICON::default(), PCWSTR::null());
+                                let _ = tb.SetProgressState(parent, TBPF_NOPROGRESS);
+                            }
+                            TaskbarAttention::ApprovalNeeded(count) => {
+                                let desc = HSTRING::from(format!(
+                                    "Agent needs your approval ({count} pending)"
+                                ));
+                                if let Some(hicon) = create_taskbar_badge_hicon(attention) {
+                                    let _ = tb.SetOverlayIcon(
+                                        parent,
+                                        hicon,
+                                        PCWSTR(desc.as_ptr()),
+                                    );
+                                    let _ = DestroyIcon(hicon);
+                                }
+                                let _ = tb.SetProgressState(parent, TBPF_PAUSED);
+                                let _ = tb.SetProgressValue(parent, 100, 100);
+                            }
+                            TaskbarAttention::AgentFinished => {
+                                let desc = HSTRING::from("Agent finished responding");
+                                if let Some(hicon) = create_taskbar_badge_hicon(attention) {
+                                    let _ = tb.SetOverlayIcon(
+                                        parent,
+                                        hicon,
+                                        PCWSTR(desc.as_ptr()),
+                                    );
+                                    let _ = DestroyIcon(hicon);
+                                }
+                                let _ = tb.SetProgressState(parent, TBPF_NOPROGRESS);
+                            }
+                        }
+                    }
+                }
+            }
+
+            unsafe {
+                match attention {
+                    TaskbarAttention::None => {
+                        let fi = FLASHWINFO {
+                            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                            hwnd: parent,
+                            dwFlags: FLASHW_STOP,
+                            uCount: 0,
+                            dwTimeout: 0,
+                        };
+                        let _ = FlashWindowEx(&fi);
+                    }
+                    TaskbarAttention::ApprovalNeeded(_) | TaskbarAttention::AgentFinished => {
+                        if flash_if_background && !is_fg {
+                            let flashes = if matches!(attention, TaskbarAttention::ApprovalNeeded(_))
+                            {
+                                3
+                            } else {
+                                2
+                            };
+                            let fi = FLASHWINFO {
+                                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                                hwnd: parent,
+                                dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                                uCount: flashes,
+                                dwTimeout: 0,
+                            };
+                            let _ = FlashWindowEx(&fi);
+                        }
+                    }
+                }
+            }
         }
 
         /// Execute a Chrome DevTools Protocol (CDP) method on `tab_id` asynchronously.
@@ -1784,6 +1936,141 @@ mod win {
         }
         out
     }
+
+    /// Render a crisp 16×16 BGRA (top-down, straight alpha) taskbar overlay badge.
+    pub(crate) fn render_taskbar_badge_bgra(attention: TaskbarAttention) -> Vec<u8> {
+        const SIZE: usize = 16;
+        let mut buf = vec![0u8; SIZE * SIZE * 4];
+        let (fill_rgb, ring_rgb, glyph): ((u8, u8, u8), (u8, u8, u8), Option<char>) =
+            match attention {
+                TaskbarAttention::None => return buf,
+                TaskbarAttention::ApprovalNeeded(count) => {
+                    let ch = match count {
+                        0 | 1 => '1',
+                        2 => '2',
+                        3 => '3',
+                        4 => '4',
+                        5 => '5',
+                        6 => '6',
+                        7 => '7',
+                        8 => '8',
+                        9 => '9',
+                        _ => '+',
+                    };
+                    ((245, 158, 11), (120, 53, 15), Some(ch))
+                }
+                TaskbarAttention::AgentFinished => ((56, 189, 248), (12, 74, 110), None),
+            };
+
+        let center = 7.5f32;
+        let outer_r = 7.3f32;
+        let inner_r = 6.0f32;
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let dx = x as f32 - center;
+                let dy = y as f32 - center;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let alpha = (outer_r + 0.5 - dist).clamp(0.0, 1.0);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let (r, g, b) = if dist <= inner_r {
+                    fill_rgb
+                } else {
+                    ring_rgb
+                };
+                let idx = (y * SIZE + x) * 4;
+                buf[idx] = b;
+                buf[idx + 1] = g;
+                buf[idx + 2] = r;
+                buf[idx + 3] = (alpha * 255.0).round() as u8;
+            }
+        }
+
+        if let Some(ch) = glyph {
+            // Crisp 5x7 bitmap glyph centered in the 16x16 circle (top-left at (5, 4)).
+            let rows: [u8; 7] = match ch {
+                '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+                '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+                '3' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110],
+                '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+                '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+                '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+                '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+                '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+                '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+                _ => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+            };
+            for (ry, &bits) in rows.iter().enumerate() {
+                for rx in 0..5usize {
+                    if (bits & (1 << (4 - rx))) != 0 {
+                        let px_x = 5 + rx;
+                        let px_y = 4 + ry;
+                        let idx = (px_y * SIZE + px_x) * 4;
+                        buf[idx] = 255;
+                        buf[idx + 1] = 255;
+                        buf[idx + 2] = 255;
+                        buf[idx + 3] = 255;
+                    }
+                }
+            }
+        } else {
+            // Subtle white inner dot for AgentFinished
+            for y in 6..10usize {
+                for x in 6..10usize {
+                    let dx = x as f32 - center;
+                    let dy = y as f32 - center;
+                    if (dx * dx + dy * dy).sqrt() <= 2.1 {
+                        let idx = (y * SIZE + x) * 4;
+                        buf[idx] = 255;
+                        buf[idx + 1] = 255;
+                        buf[idx + 2] = 255;
+                        buf[idx + 3] = 255;
+                    }
+                }
+            }
+        }
+        buf
+    }
+
+    fn create_taskbar_badge_hicon(attention: TaskbarAttention) -> Option<HICON> {
+        let pixels = render_taskbar_badge_bgra(attention);
+        unsafe {
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 16,
+                    biHeight: -16, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+            let hbm_color =
+                CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0).ok()?;
+            if bits_ptr.is_null() {
+                let _ = DeleteObject(hbm_color.into());
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits_ptr as *mut u8, pixels.len());
+
+            let hbm_mask = CreateBitmap(16, 16, 1, 1, None);
+            let icon_info = ICONINFO {
+                fIcon: true.into(),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: hbm_mask,
+                hbmColor: hbm_color,
+            };
+            let hicon = CreateIconIndirect(&icon_info).ok();
+            let _ = DeleteObject(hbm_color.into());
+            let _ = DeleteObject(hbm_mask.into());
+            hicon
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1844,5 +2131,23 @@ mod tests {
             win::map_virtual_key_to_shortcut(b'A' as u32, true, false, false),
             None
         );
+    }
+
+    #[test]
+    fn taskbar_badge_renders_distinct_approval_and_finished_icons() {
+        let approval_1 = win::render_taskbar_badge_bgra(TaskbarAttention::ApprovalNeeded(1));
+        let approval_many = win::render_taskbar_badge_bgra(TaskbarAttention::ApprovalNeeded(12));
+        let finished = win::render_taskbar_badge_bgra(TaskbarAttention::AgentFinished);
+        assert_eq!(approval_1.len(), 16 * 16 * 4);
+        assert_eq!(approval_many.len(), 16 * 16 * 4);
+        assert_eq!(finished.len(), 16 * 16 * 4);
+        // Corner pixel (0,0) is fully transparent
+        assert_eq!(approval_1[3], 0);
+        assert_eq!(finished[3], 0);
+        // Center pixel (7,7) is opaque
+        let center_alpha = approval_1[(7 * 16 + 7) * 4 + 3];
+        assert_eq!(center_alpha, 255);
+        assert_ne!(approval_1, approval_many);
+        assert_ne!(approval_1, finished);
     }
 }
