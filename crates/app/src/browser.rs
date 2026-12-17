@@ -68,7 +68,7 @@ const CHAT_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis
 const TOOL_DISCOVERY_QUICKSTART: &str = r#"# Before creating custom tools
 1. Call browser_get_page_info and check toolHint, loading and webmcpTools.
 2. If the page offers Site tools, ask the user to grant the access needed in this tab.
-3. If custom tools hide native ones, ask the user to choose Tools → Use native tools.
+3. If the user selected custom tools, ask before switching back via Tools → Use native tools.
 4. After a grant or save, refresh the tool list. Use waitForTool for an expected tool name.
 5. Prefer registered tools. Do not edit browser storage to bypass page permissions.
 6. Read state with browser_read_page or inspect controls with browser_inspect_dom.
@@ -220,6 +220,7 @@ struct TabState {
     /// Native WebMCP tools reported live by `bridge.js` on the page.
     native_tools: Vec<ToolDescriptor>,
     has_site_tools_control: bool,
+    rescan_pending: bool,
     /// Effective tools currently active on the tab (either `native_tools` or cached `CustomCached` tools).
     tools: Vec<ToolDescriptor>,
     selected_tool: Option<String>,
@@ -253,6 +254,7 @@ impl TabState {
             native_nav_api: false,
             native_tools: Vec::new(),
             has_site_tools_control: false,
+            rescan_pending: false,
             tools: Vec::new(),
             selected_tool: None,
             in_flight_call_id: None,
@@ -278,9 +280,18 @@ impl TabState {
         !self.is_inprivate && !self.loading && self.has_site_tools_control && self.native_tools.is_empty()
     }
 
+    fn uses_pack(&self, pack: &storage::SiteCustomToolPack) -> bool {
+        // Keep cached workarounds out of the way on opt-in pages, even
+        // before a grant or after it ends. An explicit choice still works.
+        !self.is_inprivate
+            && !self.loading
+            && pack.use_custom(self.has_site_tools_control || !self.native_tools.is_empty())
+    }
+
     fn reset_tools(&mut self) {
         self.native_tools.clear();
         self.has_site_tools_control = false;
+        self.rescan_pending = false;
         self.tools.clear();
         self.selected_tool = None;
         self.last_result = None;
@@ -326,6 +337,7 @@ struct PendingCustomExec {
 
 enum PendingApprovalAction {
     WebMcp {
+        registration: Box<ToolDescriptor>,
         response_tx: oneshot::Sender<Result<ToolInvocationResult, String>>,
     },
     Cdp {
@@ -356,7 +368,7 @@ impl PendingApprovalAction {
     /// stopped), so approving it must not run anything.
     fn is_abandoned(&self) -> bool {
         match self {
-            PendingApprovalAction::WebMcp { response_tx } => response_tx.is_closed(),
+            PendingApprovalAction::WebMcp { response_tx, .. } => response_tx.is_closed(),
             PendingApprovalAction::Cdp { response_tx, .. }
             | PendingApprovalAction::SaveCustomTools { response_tx, .. }
             | PendingApprovalAction::DeleteCustomTools { response_tx, .. }
@@ -3131,8 +3143,12 @@ impl BrowserApp {
 
     fn refresh_active_tools(&mut self, cx: &mut Context<Self>) {
         let tab_id = self.active_tab_id;
-        if let Some(host) = &self.webview_host {
-            let _ = host.send_bridge_message(tab_id, &HostToBridgeMessage::RefreshTools);
+        if self.webview_host.as_ref().is_some_and(|host| {
+            host.send_bridge_message(tab_id, &HostToBridgeMessage::RefreshTools).is_ok()
+        }) {
+            if let Some(tab) = self.tab_mut(tab_id) {
+                tab.rescan_pending = !tab.is_inprivate;
+            }
         }
         cx.notify();
     }
@@ -3634,8 +3650,7 @@ impl BrowserApp {
                 tab_id,
                 tool_name,
                 arguments,
-                origin,
-                read_only_hint,
+                registration,
                 response_tx,
             } => {
                 if response_tx.is_closed() {
@@ -3651,6 +3666,14 @@ impl BrowserApp {
                     ));
                     return;
                 }
+                if !target_tab.tools.contains(&registration) {
+                    let _ = response_tx.send(Err(format!(
+                        "Tool '{tool_name}' changed or was withdrawn. Refresh browser_get_page_info before trying again."
+                    )));
+                    return;
+                }
+                let origin = registration.origin.clone();
+                let read_only_hint = registration.is_read_only();
                 let (bare_origin, _) = storage::split_scope_key(&origin);
                 if self.settings.denied_origins.contains(&origin)
                     || (!bare_origin.is_empty()
@@ -3719,7 +3742,7 @@ impl BrowserApp {
                         tool_name,
                         origin,
                         arguments,
-                        action: PendingApprovalAction::WebMcp { response_tx },
+                        action: PendingApprovalAction::WebMcp { registration, response_tx },
                     });
                     self.inspector_open = true;
                     self.inspector_tab = InspectorTab::Agent;
@@ -4009,7 +4032,7 @@ impl BrowserApp {
             };
 
             let effective = match custom_pack {
-                Some(pack) if pack.mode == SiteToolMode::UseCustom && !pack.tools.is_empty() => {
+                Some(pack) if tab.uses_pack(pack) => {
                     let scope = pack.scope_key();
                     if !tab.native_tools.is_empty() {
                         native_available_origin = Some((scope.clone(), tab.native_tools.len()));
@@ -4060,7 +4083,7 @@ impl BrowserApp {
             if self.native_toast_shown_origins.insert(origin.clone()) {
                 self.set_status_toast(
                     format!(
-                        "Native WebMCP ({native_count} tools) detected on {origin} — open Tools to revert"
+                        "{native_count} native tools available on {origin}. Open Tools to switch."
                     ),
                     false,
                     cx,
@@ -4279,7 +4302,7 @@ impl BrowserApp {
         let Some(spec) = self
             .custom_tools
             .match_url(&tab.url)
-            .filter(|p| p.mode == SiteToolMode::UseCustom)
+            .filter(|p| tab.uses_pack(p))
             .and_then(|p| p.tools.iter().find(|t| t.name == tool_name))
             .cloned()
         else {
@@ -4752,7 +4775,7 @@ impl BrowserApp {
             if req.tab_id == tab_id {
                 let err_msg = format!("{} ('{}')", reason, req.tool_name);
                 match req.action {
-                    PendingApprovalAction::WebMcp { response_tx } => {
+                    PendingApprovalAction::WebMcp { response_tx, .. } => {
                         let _ = response_tx.send(Err(err_msg));
                     }
                     PendingApprovalAction::Cdp { response_tx, .. }
@@ -4777,7 +4800,7 @@ impl BrowserApp {
         for req in self.pending_approvals.drain(..) {
             let err_msg = format!("{} ('{}')", reason, req.tool_name);
             match req.action {
-                PendingApprovalAction::WebMcp { response_tx } => {
+                PendingApprovalAction::WebMcp { response_tx, .. } => {
                     let _ = response_tx.send(Err(err_msg));
                 }
                 PendingApprovalAction::Cdp { response_tx, .. }
@@ -4872,6 +4895,11 @@ impl BrowserApp {
                     if tab.is_inprivate {
                         return false;
                     }
+                    if let PendingApprovalAction::WebMcp { registration, .. } = &req.action {
+                        if !tab.tools.contains(registration) {
+                            return false;
+                        }
+                    }
                     if !storage::url_matches_approval_scope(&tab.url, &tab.origin, &req.origin) {
                         return false;
                     }
@@ -4891,7 +4919,7 @@ impl BrowserApp {
                 });
             if !scope_valid {
                 let err_msg = format!(
-                    "Cancelled '{}': tab closed or navigated away from {} before approval completed.",
+                    "Cancelled '{}': the tab, tool or access for {} changed before approval.",
                     req.tool_name, req.origin
                 );
                 self.push_trace(
@@ -4901,7 +4929,7 @@ impl BrowserApp {
                     None,
                 );
                 match req.action {
-                    PendingApprovalAction::WebMcp { response_tx } => {
+                    PendingApprovalAction::WebMcp { response_tx, .. } => {
                         let _ = response_tx.send(Err(err_msg));
                     }
                     PendingApprovalAction::Cdp { response_tx, .. }
@@ -4928,7 +4956,7 @@ impl BrowserApp {
                 self.save_settings();
             }
             match req.action {
-                PendingApprovalAction::WebMcp { response_tx } => {
+                PendingApprovalAction::WebMcp { response_tx, .. } => {
                     self.dispatch_mcp_tool_call(
                         req.call_id,
                         req.tab_id,
@@ -4961,12 +4989,19 @@ impl BrowserApp {
                     self.custom_tools.save(&self.custom_tools_path);
                     self.native_banner_dismissed_origins.remove(&req.origin);
                     self.reconcile_tabs_for_origin(&req.origin, window, cx);
+                    let active = self.tabs.iter().find(|t| t.id == req.tab_id).is_some_and(|tab| {
+                        names.iter().all(|name| tab.tools.iter().any(|tool| {
+                            tool.source.is_custom() && tool.origin == req.origin && &tool.name == name
+                        }))
+                    });
+                    let status = if active {
+                        "Refresh the tool list to call them."
+                    } else {
+                        "Saved but inactive. Keep using native tools unless the user selects Tools → Use custom."
+                    };
                     let msg = format!(
-                        "Cached {} custom tool(s) for {} (total active: {}). You can now call and verify them live: {}",
-                        names.len(),
-                        req.origin,
-                        total,
-                        names.join(", ")
+                        "Saved {} custom tool(s) for {} ({} total): {}. {status}",
+                        names.len(), req.origin, total, names.join(", ")
                     );
                     self.set_status_toast(
                         format!("Saved {total} custom tool(s) for {}", req.origin),
@@ -5045,7 +5080,7 @@ impl BrowserApp {
             }
             let err_msg = format!("User declined '{}'", req.tool_name);
             match req.action {
-                PendingApprovalAction::WebMcp { response_tx } => {
+                PendingApprovalAction::WebMcp { response_tx, .. } => {
                     let _ = response_tx.send(Err(err_msg));
                 }
                 PendingApprovalAction::Cdp { response_tx, .. }
@@ -5633,7 +5668,7 @@ impl BrowserApp {
                                 req.tool_name, req.origin
                             );
                             match req.action {
-                                PendingApprovalAction::WebMcp { response_tx } => {
+                                PendingApprovalAction::WebMcp { response_tx, .. } => {
                                     let _ = response_tx.send(Err(err_msg));
                                 }
                                 PendingApprovalAction::Cdp { response_tx, .. }
@@ -6103,13 +6138,25 @@ impl BrowserApp {
                 tools,
                 has_site_tools_control,
             } => {
+                let mut rescanned = None;
                 if let Some(tab) = self.tab_mut(tab_id) {
+                    if std::mem::take(&mut tab.rescan_pending) && !tab.is_inprivate {
+                        rescanned = Some(tab.tools.clone());
+                    }
                     tab.url = url;
                     tab.origin = origin;
                     tab.has_site_tools_control = has_site_tools_control;
                     tab.native_tools = tools;
                 }
                 self.reconcile_tab_tools(tab_id, window, cx);
+                // Normal changes already notified clients. A deliberate rescan
+                // also lets a client recover from a missed notification without
+                // reloading the document or losing the site's temporary grant.
+                if let (Some(before), Some(tab)) = (rescanned, self.active_tab()) {
+                    if tab.id == tab_id && before == tab.tools {
+                        self.mcp_hub.notify_tool_list_changed();
+                    }
+                }
             }
             BridgeToHostMessage::InvocationResult(res) => {
                 self.finish_tool_invocation(tab_id, res, None, cx);
@@ -9636,15 +9683,13 @@ impl BrowserApp {
         let custom_pack = tab
             .filter(|t| !t.is_inprivate && !t.url.is_empty())
             .and_then(|t| self.custom_tools.match_url(&t.url).cloned());
-        let custom_active = custom_pack
-            .as_ref()
-            .is_some_and(|p| p.mode == SiteToolMode::UseCustom && !p.tools.is_empty());
+        let custom_active = tools.iter().any(|tool| tool.source.is_custom());
         let show_native_revert_banner = custom_active
             && native_tools_count > 0
             && !self.native_banner_dismissed_origins.contains(&tab_origin);
         let archived_custom_count = custom_pack
             .as_ref()
-            .filter(|p| p.mode == SiteToolMode::PreferNative)
+            .filter(|_| !custom_active && tab.is_some_and(|t| !t.loading))
             .map_or(0, |p| p.tools.len());
         let custom_author = custom_pack
             .as_ref()
@@ -9717,7 +9762,7 @@ impl BrowserApp {
                                 .text_xs()
                                 .text_color(theme.foreground)
                                 .child(format!(
-                                    "{tab_origin} now has its own WebMCP tools. Your custom tools are still in use."
+                                    "Custom tools are selected for {tab_origin}. Switch to native tools to use the site’s own actions."
                                 )),
                         )
                         .child(
@@ -9782,7 +9827,7 @@ impl BrowserApp {
                         })),
                 )
             })
-            // Archived custom tools (the user went back to native WebMCP)
+            // Keep the pack available without displacing the site's tools.
             .when(archived_custom_count > 0, |this| {
                 let origin_use = tab_origin.clone();
                 let origin_del = tab_origin.clone();
@@ -9803,10 +9848,10 @@ impl BrowserApp {
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child(if archived_custom_count == 1 {
-                                    "Using native WebMCP. 1 custom tool is archived.".to_string()
+                                    "1 custom tool saved.".to_string()
                                 } else {
                                     format!(
-                                        "Using native WebMCP. {archived_custom_count} custom tools are archived."
+                                        "{archived_custom_count} custom tools saved."
                                     )
                                 }),
                         )
@@ -9821,6 +9866,7 @@ impl BrowserApp {
                                         .xsmall()
                                         .ghost()
                                         .label("Use custom")
+                                        .tooltip("Use only the saved custom tools for this site scope, even when native tools are available")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.set_origin_tool_mode(
                                                 &origin_use,
@@ -12430,9 +12476,9 @@ impl BrowserApp {
                                                                 if pack.mode
                                                                     == SiteToolMode::UseCustom
                                                                 {
-                                                                    "Custom active"
+                                                                    if pack.prefer_custom { "Custom selected" } else { "Custom fallback" }
                                                                 } else {
-                                                                    "Native preferred"
+                                                                    "Native only"
                                                                 },
                                                                 if has_sk {
                                                                     " · Site skill"
@@ -14052,18 +14098,50 @@ mod tests {
 
 
     #[::core::prelude::v1::test]
+    fn saved_custom_tools_do_not_hide_an_opt_in_site() {
+        let origin = "https://example.test";
+        let mut tab = TabState::new(TabId(1), format!("{origin}/workshop"));
+        let mut store = storage::CustomToolStore::default();
+        let spec = webmcp_protocol::CustomToolSpec {
+            name: "inspect".into(), description: "Test".into(),
+            input_schema: serde_json::json!({"type":"object"}),
+            annotations: Default::default(), code: "return {};".into(),
+        };
+        store.upsert_tools(origin, "agent", vec![spec.clone()], false);
+        let saved = store.match_url(&tab.url).unwrap();
+        tab.loading = true;
+        assert!(!tab.uses_pack(saved));
+        tab.loading = false;
+        assert!(tab.uses_pack(saved));
+        tab.has_site_tools_control = true;
+        assert!(!tab.uses_pack(saved));
+        let mut native = spec.to_descriptor(origin);
+        native.source = webmcp_protocol::ToolSource::ImperativeDocument;
+        tab.native_tools = vec![native];
+        tab.has_site_tools_control = false;
+        assert!(!tab.uses_pack(saved));
+        store.set_mode(origin, SiteToolMode::UseCustom);
+        let pinned = store.match_url(&tab.url).unwrap();
+        assert!(tab.uses_pack(pinned));
+        tab.is_inprivate = true;
+        assert!(!tab.uses_pack(pinned));
+    }
+
+    #[::core::prelude::v1::test]
     fn navigation_resets_site_access_and_old_tool_results() {
         let mut tab = TabState::new(TabId(1), "https://example.test/".into());
         tab.loading = false;
         tab.has_site_tools_control = true;
         tab.last_result = Some(failed_invocation("c1".into(), "inspect".into(), 1, "old".into()));
         tab.selected_tool = Some("inspect".into());
+        tab.rescan_pending = true;
         assert!(tab.needs_site_access());
         tab.is_inprivate = true;
         assert!(!tab.needs_site_access());
         tab.is_inprivate = false;
         tab.reset_tools();
         assert!(!tab.needs_site_access());
+        assert!(!tab.rescan_pending);
         assert!(tab.selected_tool.is_none());
         assert!(tab.last_result.is_none());
     }

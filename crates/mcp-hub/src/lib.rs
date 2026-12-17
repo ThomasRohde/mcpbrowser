@@ -131,8 +131,9 @@ pub enum McpCommand {
         tab_id: TabId,
         tool_name: String,
         arguments: Value,
-        origin: String,
-        read_only_hint: bool,
+        /// Bind approval to the descriptor the client actually called, even
+        /// when an opt-in grant replaces a custom tool with the same name.
+        registration: Box<ToolDescriptor>,
         response_tx: oneshot::Sender<Result<ToolInvocationResult, String>>,
     },
     Navigate {
@@ -311,8 +312,13 @@ impl McpHubHandle {
         };
         self.shared.snapshot_changed.notify_waiters();
         if tools_changed {
-            let _ = self.shared.tools_changed_tx.send(());
+            self.notify_tool_list_changed();
         }
+    }
+
+    /// Ask connected clients to refresh the current inventory after a rescan.
+    pub fn notify_tool_list_changed(&self) {
+        let _ = self.shared.tools_changed_tx.send(());
     }
 
     /// Return the currently exposed tools (builtin + active/all-tab WebMCP tools) as OpenAI-compatible specs.
@@ -1460,17 +1466,11 @@ async fn execute_page_tool(
     args: Value,
 ) -> Result<ToolOutput, String> {
     // Resolve target tab + WebMCP tool (either active tab or namespaced background tab)
-    let (tab_id, actual_tool_name, origin, read_only_hint, has_schema) = {
+    let (tab_id, registration) = {
         let guard = shared.snapshot.read().expect("snapshot lock poisoned");
         if let Some(found) = guard.active_tools.iter().find(|t| t.name == name) {
             discovery::check_container_args(found, &args)?;
-            (
-                guard.active_tab,
-                found.name.clone(),
-                found.origin.clone(),
-                found.is_read_only(),
-                found.output_schema.is_some(),
-            )
+            (guard.active_tab, Box::new(found.clone()))
         } else if guard.exposure_policy == TabExposurePolicy::AllTabsNamespaced {
             let Some((target_tab_id, raw_tool_name)) = parse_namespaced_tool(name) else {
                 return Err(format!(
@@ -1488,13 +1488,7 @@ async fn execute_page_tool(
                 ));
             };
             discovery::check_container_args(found, &args)?;
-            (
-                target_tab_id,
-                found.name.clone(),
-                found.origin.clone(),
-                found.is_read_only(),
-                found.output_schema.is_some(),
-            )
+            (target_tab_id, Box::new(found.clone()))
         } else {
             return Err(format!(
                 "WebMCP tool '{name}' is not registered on the active page ({}). Check browser_get_page_info for toolHint and current registrations.",
@@ -1506,15 +1500,15 @@ async fn execute_page_tool(
     let call_id = Uuid::new_v4().to_string();
     let (response_tx, response_rx) = oneshot::channel();
 
+    let has_schema = registration.output_schema.is_some();
     shared
         .cmd_tx
         .send(McpCommand::InvokePageTool {
             call_id,
             tab_id,
-            tool_name: actual_tool_name,
+            tool_name: registration.name.clone(),
             arguments: args,
-            origin,
-            read_only_hint,
+            registration,
             response_tx,
         })
         .map_err(|_| "Browser UI is no longer running".to_string())?;

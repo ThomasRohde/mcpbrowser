@@ -1,5 +1,5 @@
 //! Describe what the current tab exposes without treating an empty registry as
-//! evidence that a site lacks WebMCP. Page hints never change access or routing.
+//! evidence that a site lacks WebMCP. Page hints never grant access.
 use super::{BrowserSnapshot, SharedHubState};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -22,7 +22,7 @@ impl ToolDiscovery {
             )
         } else if custom_active && self.native_count > 0 {
             Some(
-                "Saved custom tools are hiding the site's registered WebMCP tools. Ask the user to choose Tools → Use native tools, then refresh browser_get_page_info. The saved tools are retained.",
+                "Custom tools are selected instead of the site's registered WebMCP tools. Ask the user to choose Tools → Use native tools, then refresh browser_get_page_info. The saved tools are retained.",
             )
         } else if self.native_count == 0 && self.has_site_tools_control {
             Some(
