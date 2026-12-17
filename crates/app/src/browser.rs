@@ -3978,10 +3978,10 @@ impl BrowserApp {
                     if !tab.native_tools.is_empty() {
                         native_available_origin = Some((scope.clone(), tab.native_tools.len()));
                     }
-                    pack.tools
-                        .iter()
-                        .map(|spec| spec.to_descriptor(&scope))
-                        .collect()
+                    merge_custom_and_native_tools(
+                        pack.tools.iter().map(|spec| spec.to_descriptor(&scope)).collect(),
+                        &tab.native_tools,
+                    )
                 }
                 _ => tab.native_tools.clone(),
             };
@@ -4016,7 +4016,7 @@ impl BrowserApp {
             if self.native_toast_shown_origins.insert(origin.clone()) {
                 self.set_status_toast(
                     format!(
-                        "Native WebMCP ({native_count} tools) detected on {origin} — open Tools to revert"
+                        "Native WebMCP ({native_count} tools) detected on {origin}; listed next to your custom tools"
                     ),
                     false,
                     cx,
@@ -9636,7 +9636,7 @@ impl BrowserApp {
                                 .text_xs()
                                 .text_color(theme.foreground)
                                 .child(format!(
-                                    "{tab_origin} now has its own WebMCP tools. Your custom tools are still in use."
+                                    "{tab_origin} now has its own WebMCP tools. Both sets are available. A custom tool with the same name as a native tool replaces it."
                                 )),
                         )
                         .child(
@@ -13642,6 +13642,23 @@ fn origin_from_url(url: &str) -> String {
     storage::origin_from_url(url)
 }
 
+/// Tools for a site that has an active custom pack: the custom tools first, then every
+/// tool the page registered itself. A page can register its tools late (for example after
+/// the user allows them in the page), so a custom pack must never hide them. A custom tool
+/// replaces a page tool with the same name.
+fn merge_custom_and_native_tools(
+    mut custom: Vec<ToolDescriptor>,
+    native: &[ToolDescriptor],
+) -> Vec<ToolDescriptor> {
+    let extra: Vec<ToolDescriptor> = native
+        .iter()
+        .filter(|tool| !custom.iter().any(|c| c.name == tool.name))
+        .cloned()
+        .collect();
+    custom.extend(extra);
+    custom
+}
+
 fn truncate_str(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
@@ -13942,6 +13959,33 @@ fn init_webview_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn custom_pack_keeps_native_tools_visible() {
+        let tool = |name: &str, source: ToolSource| ToolDescriptor {
+            name: name.into(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+            output_schema: None,
+            annotations: Default::default(),
+            source,
+            auto_submit: false,
+            origin: "https://example.test".into(),
+        };
+        let custom = vec![
+            tool("click_control", ToolSource::CustomCached),
+            tool("rg_list_parts", ToolSource::CustomCached),
+        ];
+        let native = vec![
+            tool("rg_get_context", ToolSource::ImperativeDocument),
+            tool("rg_list_parts", ToolSource::ImperativeDocument),
+        ];
+        let merged = merge_custom_and_native_tools(custom, &native);
+        let names: Vec<_> = merged.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["click_control", "rg_list_parts", "rg_get_context"]);
+        assert!(merged[1].source.is_custom());
+        assert_eq!(merged[2].source, ToolSource::ImperativeDocument);
+    }
 
 
     #[::core::prelude::v1::test]
