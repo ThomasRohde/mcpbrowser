@@ -123,10 +123,11 @@ impl ToolDescriptor {
         self.annotations.read_only_hint.unwrap_or(false)
     }
 
-    /// Build a sample JSON object matching the tool's `input_schema` properties
-    /// to pre-populate the manual runner editor.
+    /// Seed the manual runner with required arguments and declared defaults.
+    /// Optional values like zero, an empty array or false can change a call's meaning.
     pub fn sample_arguments(&self) -> Value {
         let mut map = serde_json::Map::new();
+        let required = self.input_schema["required"].as_array();
         if let Some(props) = self
             .input_schema
             .get("properties")
@@ -135,14 +136,25 @@ impl ToolDescriptor {
             for (key, prop) in props {
                 let sample = if let Some(default_val) = prop.get("default") {
                     default_val.clone()
+                } else if !required.is_some_and(|keys| keys.iter().any(|k| k.as_str() == Some(key)))
+                {
+                    continue;
                 } else if let Some(enum_vals) = prop.get("enum").and_then(|e| e.as_array()) {
-                    enum_vals.first().cloned().unwrap_or(Value::String(String::new()))
+                    enum_vals
+                        .first()
+                        .cloned()
+                        .unwrap_or(Value::String(String::new()))
                 } else {
                     match prop.get("type").and_then(|t| t.as_str()) {
                         Some("number") | Some("integer") => serde_json::json!(0),
                         Some("boolean") => Value::Bool(false),
                         Some("array") => Value::Array(Vec::new()),
                         Some("object") => Value::Object(serde_json::Map::new()),
+                        Some("null") => Value::Null,
+                        None if prop.get("items").is_some() => Value::Array(Vec::new()),
+                        None if prop.get("properties").is_some() => {
+                            Value::Object(serde_json::Map::new())
+                        }
                         _ => Value::String(String::new()),
                     }
                 };
@@ -455,8 +467,15 @@ mod tests {
                 "properties": {
                     "category": { "type": "string", "enum": ["audio", "displays"] },
                     "maxPrice": { "type": "number", "default": 499 },
-                    "inStockOnly": { "type": "boolean" }
-                }
+                    "inStockOnly": { "type": "boolean" },
+                    "ids": { "type": "array" },
+                    "offset": { "type": "integer" },
+                    "preview": { "type": "boolean" },
+                    "details": { "type": "object" },
+                    "ranges": { "type": "array", "default": [[1,2]] },
+                    "sort": { "enum": ["name", "price"] }
+                },
+                "required": ["category", "inStockOnly", "ids"]
             }),
             output_schema: None,
             annotations: ToolAnnotations::default(),
@@ -466,9 +485,12 @@ mod tests {
         };
 
         let sample = tool.sample_arguments();
-        assert_eq!(sample["category"], "audio");
-        assert_eq!(sample["maxPrice"], 499);
-        assert_eq!(sample["inStockOnly"], false);
+        assert_eq!(
+            sample,
+            serde_json::json!({
+                "category":"audio", "maxPrice":499, "inStockOnly":false, "ids":[], "ranges":[[1,2]]
+            })
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod report;
 mod settings;
 mod storage;
 mod theme;
+mod tool_form;
 mod updater;
 mod url_suggest;
 mod webview_element;

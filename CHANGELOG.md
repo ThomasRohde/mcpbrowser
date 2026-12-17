@@ -4,6 +4,16 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-17
+
+### Added
+- **Structured input in Tools → Form.** Array and object arguments have labelled multiline JSON fields. Paste a list of IDs or a nested object directly into its field. Syntax errors identify the field, line and column before the page receives a call.
+
+### Fixed
+- Form sends arrays, objects and typed choices as their original JSON values. Text that resembles JSON stays text.
+- Optional arguments without defaults start unset. You can distinguish omission from an explicit `false`, `0`, `[]` or `{}`.
+- Switching between Form and JSON preserves nested values. If Form cannot represent an argument, the editor retains the complete JSON so nothing is silently dropped.
+
 ## [1.5.4] - 2026-12-17
 
 ### Added
