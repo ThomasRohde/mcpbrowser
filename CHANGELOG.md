@@ -4,7 +4,7 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.8.0] - 2026-12-18
 
 ### Added
 - Import favorites from other browsers. On the Favorites page (`mcpbrowser://favorites`), click **Import** (or **Import from another browser** when the list is empty). The page finds Microsoft Edge, Google Chrome, Brave, Vivaldi, Opera, Opera GX, Chromium, Firefox, LibreWolf and Waterfox profiles on this PC and shows how many favorites each holds. Folders and the favorites bar stay as they were in the other browser. Favorites you already have are not added again, and **Undo** removes an import.
