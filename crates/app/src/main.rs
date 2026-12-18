@@ -49,7 +49,7 @@ fn main() {
         .init();
 
     storage::migrate_legacy_settings_if_needed();
-    let initial_settings = AppSettings::load_from(&AppSettings::default_path());
+    let (profile, initial_settings) = AppSettings::load_active(storage::settings_path_for_profile);
 
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -96,7 +96,9 @@ fn main() {
             let cmd_rx = mcp_cmd_rx.take();
 
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| BrowserApp::new(initial_url, favorites_base, rt, hub, cmd_rx, window, cx))
+                cx.new(|cx| BrowserApp::new(
+                    profile, initial_settings, initial_url, favorites_base, rt, hub, cmd_rx, window, cx,
+                ))
             })
             .detach_and_log_err(cx);
         });

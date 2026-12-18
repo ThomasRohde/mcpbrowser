@@ -357,6 +357,19 @@ impl AppSettings {
         storage::settings_path_for_profile("Default")
     }
 
+    /// Only Default chooses the startup profile. Its appearance and browser settings
+    /// must come from the same file before either GPUI or WebView2 starts.
+    pub fn load_active(path_for: impl Fn(&str) -> PathBuf) -> (String, Self) {
+        let root = Self::load_from(&path_for("Default"));
+        let name = root.active_profile.trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("Default") {
+            return ("Default".into(), root);
+        }
+        let mut active = Self::load_from(&path_for(name));
+        active.active_profile = name.to_owned();
+        (name.to_owned(), active)
+    }
+
     pub fn load_from(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(raw) => {
@@ -400,6 +413,26 @@ impl AppSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_profile_drives_theme_and_ignores_nested_profile_choices() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = |name: &str| dir.join(format!("{name}.json"));
+        let mut root = AppSettings::default();
+        root.active_profile = "Work".into();
+        root.dark_mode = true;
+        root.save_to(&path("Default"));
+        let mut work = AppSettings::default();
+        work.dark_mode = false;
+        work.active_profile = "Another".into();
+        work.save_to(&path("Work"));
+        let (name, settings) = AppSettings::load_active(path);
+        assert_eq!(name, "Work");
+        assert_eq!(settings.active_profile, name);
+        assert!(!settings.dark_mode);
+        assert!(AppSettings::load_from(&path("Default")).dark_mode);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn picker_cache_roundtrips_per_profile_and_per_agent() {

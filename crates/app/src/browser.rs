@@ -774,6 +774,8 @@ fn startup_tabs(saved: SavedSession, favorites_base_url: &str) -> (Vec<TabState>
 
 impl BrowserApp {
     pub fn new(
+        profile_name: String,
+        settings: AppSettings,
         playground_url: String,
         favorites_base_url: String,
         runtime: Arc<tokio::runtime::Runtime>,
@@ -782,19 +784,7 @@ impl BrowserApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let default_settings_path = AppSettings::default_path();
-        let default_settings = AppSettings::load_from(&default_settings_path);
-        let profile_name = if default_settings.active_profile.trim().is_empty() {
-            "Default".to_string()
-        } else {
-            default_settings.active_profile.clone()
-        };
         let settings_path = storage::settings_path_for_profile(&profile_name);
-        let settings = if profile_name == "Default" {
-            default_settings
-        } else {
-            AppSettings::load_from(&settings_path)
-        };
         let history_path = storage::history_path_for_profile(&profile_name);
         let session_path = storage::session_path_for_profile(&profile_name);
         let chats_path = storage::chats_path_for_profile(&profile_name);
@@ -6747,11 +6737,7 @@ impl BrowserApp {
             match cmd {
                 1 => this.open_inprivate_tab("https://duckduckgo.com".to_string(), window, cx),
                 2 => this.switch_profile_preference("Work".to_string(), cx),
-                3 => {
-                    this.inspector_open = true;
-                    this.settings_sheet_open = true;
-                    cx.notify();
-                }
+                3 => this.open_settings_section(SettingsSection::EdgeImport, cx),
                 id if id >= 100 => {
                     if let Some(p_name) = profs.get((id - 100) as usize) {
                         this.switch_profile_preference(p_name.clone(), cx);
