@@ -824,6 +824,8 @@ enum ChatEntry {
     ToolCall {
         id: usize,
         tool_call_id: String,
+        // A live request ID is only meaningful in its originating process.
+        #[serde(skip)]
         bridge_call_id: Option<String>,
         title: String,
         raw_tool_name: String,
@@ -837,6 +839,23 @@ enum ChatEntry {
         text: String,
         is_error: bool,
     },
+}
+
+/// A transcript can outlive a session or even the browser process. A pending
+/// card must no longer accept a same-name call once the turn has ended.
+fn interrupt_pending_cards(entries: &mut [ChatEntry]) -> bool {
+    let mut changed = false;
+    for entry in entries {
+        if let ChatEntry::ToolCall { status, ok, bridge_call_id, .. } = entry {
+            if ok.is_none() && matches!(status.as_str(), "Running" | "Pending" | "InProgress") {
+                *status = "Interrupted".into();
+                *ok = Some(false);
+                *bridge_call_id = None;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 pub struct BrowserApp {
@@ -1075,7 +1094,8 @@ impl BrowserApp {
         }
         let custom_skill_text = CustomToolSkillStore::load_or_seed(&skill_path);
         let persisted_store = PersistedChats::load(&chats_path);
-        let persisted_active_chat = persisted_store.active_entries;
+        let mut persisted_active_chat = persisted_store.active_entries;
+        interrupt_pending_cards(&mut persisted_active_chat);
         let persisted_chats = persisted_store.history;
         let next_session_id = persisted_chats
             .iter()
@@ -1998,6 +2018,7 @@ impl BrowserApp {
         if self.chat_entries.is_empty() {
             return;
         }
+        interrupt_pending_cards(&mut self.chat_entries);
         let title = self
             .chat_entries
             .iter()
@@ -2056,6 +2077,7 @@ impl BrowserApp {
             return;
         };
         let mut restored = self.chat_history.remove(pos);
+        interrupt_pending_cards(&mut restored.entries);
         let fallback_agent = restored.agent.short_label().to_string();
         for entry in &mut restored.entries {
             if let ChatEntry::Assistant { agent_name, .. } = entry {
@@ -5247,7 +5269,7 @@ impl BrowserApp {
                 ..
             } = entry
             {
-                if bridge_call_id.is_none() && result.is_none() && status == "Running"
+                if self.agent_busy && bridge_call_id.is_none() && result.is_none() && status == "Running"
                     && (raw_tool_name == &tool_name || raw_tool_name.ends_with(&format!("__{tool_name}")))
                 {
                     *bridge_call_id = Some(call_id.clone());
@@ -5661,6 +5683,9 @@ impl BrowserApp {
     // --- Embedded Agent Session Control ---
 
     fn teardown_agent_session(&mut self, cancel_reason: &str) {
+        if interrupt_pending_cards(&mut self.chat_entries) {
+            self.save_chat_history();
+        }
         self.direct_session_config = None;
         self.agent_session_gen = self.agent_session_gen.wrapping_add(1);
         if let Some(handle) = self.agent_session.take() {
@@ -5725,6 +5750,9 @@ impl BrowserApp {
 
         if let Some(existing) = self.agent_session.take() {
             existing.shutdown();
+            if interrupt_pending_cards(&mut self.chat_entries) {
+                self.save_chat_history();
+            }
         }
         self.agent_connected_name = None;
         self.agent_selectors = self.settings.cached_agent_selectors();
@@ -5810,12 +5838,19 @@ impl BrowserApp {
         if self.settings.selected_agent == AgentKind::OpenAiCodex {
             prefix.push_str(agent_host::CODEX_BROWSER_CONTEXT);
         }
-        prefix.push_str(&Self::agent_page_context(self.active_tab(), &self.tabs, &self.attached_tab_ids));
+        prefix.push_str(&Self::agent_page_context(
+            self.active_tab(), &self.tabs, &self.attached_tab_ids, self.settings.tab_exposure_policy,
+        ));
         prefix.push('\n');
         format!("{prefix}{trimmed}")
     }
 
-    fn agent_page_context(active: Option<&TabState>, tabs: &[TabState], attached_ids: &[TabId]) -> String {
+    fn agent_page_context(
+        active: Option<&TabState>,
+        tabs: &[TabState],
+        attached_ids: &[TabId],
+        policy: TabExposurePolicy,
+    ) -> String {
         let mut prefix = String::new();
         if let Some(tab) = active.filter(|t| !t.is_inprivate) {
             let names: Vec<&str> = tab.tools.iter().map(|t| t.name.as_str()).collect();
@@ -5843,8 +5878,14 @@ impl BrowserApp {
             .map(|t| format!("tab {} (\"{}\" - {})", t.id.0, t.title, t.url))
             .collect();
         if !attached.is_empty() {
+            let instruction = match policy {
+                TabExposurePolicy::ActiveTabOnly =>
+                    "Only the active tab is readable. For each attached background tab call browser_switch_tab(tabId=...) before browser_read_page().",
+                TabExposurePolicy::AllTabsNamespaced =>
+                    "Use browser_read_page(tabId=...) for each attached tab.",
+            };
             prefix.push_str(&format!(
-                "[User attached @tab context — call browser_read_page(tabId=...) to inspect these tabs: {}]\n",
+                "[User attached @tab context. {instruction} Tabs: {}]\n",
                 attached.join("; ")
             ));
         }
@@ -5970,7 +6011,9 @@ impl BrowserApp {
             AgentEvent::Permission { title, reply } => {
                 if self.agent_busy && !reply.is_closed() {
                     self.agent_permissions.push((Uuid::new_v4(), title, reply));
-                    self.sync_taskbar_attention(true);
+                    self.inspector_open = true;
+                    self.settings_sheet_open = false;
+                    self.notify_agent_attention(true, true);
                 }
             }
             AgentEvent::Warning(text) => {
@@ -6074,7 +6117,7 @@ impl BrowserApp {
                         ..
                     } = entry
                     {
-                        if id == &tool_call_id {
+                        if id == &tool_call_id && st != "Interrupted" {
                             *st = status;
                             updated_ix = Some(ix);
                             break;
@@ -6090,6 +6133,7 @@ impl BrowserApp {
                 }
             }
             AgentEvent::TurnCompleted { .. } => {
+                interrupt_pending_cards(&mut self.chat_entries);
                 self.agent_permissions.clear();
                 // A stopped turn drops its waiting tool call; clear its approval card.
                 self.prune_abandoned_calls(cx);
@@ -6110,6 +6154,7 @@ impl BrowserApp {
                 }
             }
             AgentEvent::Error(err) => {
+                interrupt_pending_cards(&mut self.chat_entries);
                 self.agent_permissions.clear();
                 self.prune_abandoned_calls(cx);
                 self.agent_busy = false;
@@ -6132,6 +6177,9 @@ impl BrowserApp {
                 }
             }
             AgentEvent::Disconnected => {
+                if interrupt_pending_cards(&mut self.chat_entries) {
+                    self.save_chat_history();
+                }
                 self.agent_permissions.clear();
                 self.sync_taskbar_attention(false);
                 self.agent_session = None;
@@ -15971,10 +16019,17 @@ mod tests {
         let tabs = vec![hidden, public];
         let ids = [TabId(10), TabId(11), TabId(99)];
         assert!(!tabs[0].can_attach());
-        let context = BrowserApp::agent_page_context(Some(&tabs[0]), &tabs, &ids);
+        let active_only = TabExposurePolicy::ActiveTabOnly;
+        let context = BrowserApp::agent_page_context(Some(&tabs[0]), &tabs, &ids, active_only);
         assert!(!context.contains("secret-marker"));
         assert!(context.contains("example.test"));
-        assert!(BrowserApp::agent_page_context(Some(&tabs[0]), &tabs, &[]).is_empty());
+        assert!(context.contains("browser_switch_tab"));
+        let all = BrowserApp::agent_page_context(
+            Some(&tabs[0]), &tabs, &ids, TabExposurePolicy::AllTabsNamespaced,
+        );
+        assert!(all.contains("browser_read_page(tabId=") && !all.contains("browser_switch_tab"));
+        assert!(!all.contains("secret-marker"));
+        assert!(BrowserApp::agent_page_context(Some(&tabs[0]), &tabs, &[], active_only).is_empty());
         let targets = PromptTargets::capture(Some(&tabs[0]), &tabs, &ids);
         assert_eq!(targets.active, None);
         assert_eq!(targets.attached, vec![(TabId(11), tabs[1].url.clone())]);
@@ -16015,6 +16070,25 @@ mod tests {
         assert!(history.is_empty() && reopened.history.is_empty());
         assert_eq!(reopened.active_entries.len(), 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn restored_chats_retire_unfinished_cards_and_drop_live_bridge_ids() {
+        let card = |status: &str| ChatEntry::ToolCall {
+            id: 1, tool_call_id: "agent".into(), bridge_call_id: Some("live-call".into()),
+            title: "Test".into(), raw_tool_name: "test".into(), status: status.into(),
+            arguments: None, result: None, duration_ms: None, ok: None,
+        };
+        let mut entries = vec![card("Running"), card("InProgress"), card("Pending"), card("Completed")];
+        assert!(!serde_json::to_string(&entries).unwrap().contains("live-call"));
+        assert!(interrupt_pending_cards(&mut entries));
+        for entry in &entries[..3] {
+            assert!(matches!(entry, ChatEntry::ToolCall {
+                status, bridge_call_id: None, ok: Some(false), ..
+            } if status == "Interrupted"));
+        }
+        assert!(matches!(&entries[3], ChatEntry::ToolCall { status, .. } if status == "Completed"));
+        assert!(!interrupt_pending_cards(&mut entries));
     }
 
     #[::core::prelude::v1::test]

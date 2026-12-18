@@ -1948,6 +1948,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn acp_questions_use_only_one_time_answers_and_reject_on_stop() {
+        for answer in [Some(true), Some(false), None] {
+            let request: RequestPermissionRequest = serde_json::from_value(serde_json::json!({
+                "sessionId":"fixture", "toolCall":{"toolCallId":"123","title":"Test question"},
+                "options":[
+                    {"optionId":"always","kind":"allow_always","name":"Always"},
+                    {"optionId":"yes","kind":"allow_once","name":"Once"},
+                    {"optionId":"no","kind":"reject_once","name":"Deny"}
+                ]
+            })).unwrap();
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let response = tokio::spawn(async move { permission_response(request, &events).await });
+            let Some(AgentEvent::Permission { title, reply }) = rx.recv().await else {
+                panic!("expected an inline question");
+            };
+            assert_eq!(title, "Test question");
+            if let Some(allow) = answer {
+                reply.send(allow).unwrap();
+            } else {
+                drop(reply);
+            }
+            let result = serde_json::to_value(response.await.unwrap()).unwrap();
+            assert_eq!(result["outcome"]["optionId"], if answer == Some(true) { "yes" } else { "no" });
+        }
+    }
+
+    #[tokio::test]
     async fn credential_rejection_never_sends_an_echoed_key_to_chat() {
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
