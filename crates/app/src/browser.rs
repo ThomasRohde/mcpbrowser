@@ -263,6 +263,14 @@ impl TabState {
         !self.is_inprivate && !self.is_new_tab()
     }
 
+    fn accepts_bridge_document(&self, reported: &str) -> bool {
+        // Only WebView2 navigation events own the address and origin. In particular
+        // the bridge also runs on Chromium's internal network error document.
+        !self.is_new_tab()
+            && !reported.starts_with("chrome-error:")
+            && origin_from_url(reported) == origin_from_url(&self.url)
+    }
+
     fn rescan_unavailable(&self) -> Option<&'static str> {
         if self.is_new_tab() {
             Some("Open a page before rescanning its tools")
@@ -6180,6 +6188,9 @@ impl BrowserApp {
                 }
             }
             HostEvent::SourceChanged { tab_id, url } => {
+                if url.starts_with("chrome-error:") {
+                    return;
+                }
                 let scope_changed = if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     let old_scope = self.tab_site_scope(tab);
                     let new_pack_scope = if !tab.is_inprivate {
@@ -6911,12 +6922,11 @@ impl BrowserApp {
                 native_document_model_context,
                 native_navigator_model_context,
             } => {
-                if let Some(tab) = self.tab_mut(tab_id) {
-                    tab.url = url.clone();
-                    tab.origin = origin.clone();
-                    tab.native_doc_api = native_document_model_context;
-                    tab.native_nav_api = native_navigator_model_context;
-                }
+                let Some(tab) = self.tab_mut(tab_id).filter(|tab| tab.accepts_bridge_document(&url)) else {
+                    return;
+                };
+                tab.native_doc_api = native_document_model_context;
+                tab.native_nav_api = native_navigator_model_context;
                 self.reconcile_tab_tools(tab_id, window, cx);
                 self.push_trace(
                     tab_id,
@@ -6927,20 +6937,17 @@ impl BrowserApp {
             }
             BridgeToHostMessage::ToolsSnapshot {
                 url,
-                origin,
                 tools,
                 has_site_tools_control,
+                ..
             } => {
-                let mut rescanned = None;
-                if let Some(tab) = self.tab_mut(tab_id) {
-                    if std::mem::take(&mut tab.rescan_pending) && !tab.is_inprivate {
-                        rescanned = Some(tab.tools.clone());
-                    }
-                    tab.url = url;
-                    tab.origin = origin;
-                    tab.has_site_tools_control = has_site_tools_control;
-                    tab.native_tools = tools;
-                }
+                let Some(tab) = self.tab_mut(tab_id).filter(|tab| tab.accepts_bridge_document(&url)) else {
+                    return;
+                };
+                let rescanned = (std::mem::take(&mut tab.rescan_pending) && !tab.is_inprivate)
+                    .then(|| tab.tools.clone());
+                tab.has_site_tools_control = has_site_tools_control;
+                tab.native_tools = tools;
                 self.reconcile_tab_tools(tab_id, window, cx);
                 // Normal changes already notified clients. A deliberate rescan
                 // also lets a client recover from a missed notification without
@@ -15743,6 +15750,15 @@ mod tests {
         let call = PendingToolCall::take_bridge_result(&mut pending, TabId(2), &result).unwrap();
         assert!(call.abandoned());
         assert!(PendingToolCall::take_bridge_result(&mut pending, TabId(2), &result).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn internal_error_and_previous_origin_cannot_replace_the_retry_address() {
+        let tab = TabState::new(TabId(10), "https://example.test/first".into());
+        assert!(!tab.accepts_bridge_document("chrome-error://chromewebdata/"));
+        assert!(!tab.accepts_bridge_document("https://other.example.test/first"));
+        assert!(tab.accepts_bridge_document("https://example.test/second#updated"));
+        assert!(!TabState::new(TabId(10), NEW_TAB_URL.into()).accepts_bridge_document("about:blank"));
     }
 
     #[::core::prelude::v1::test]
