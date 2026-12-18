@@ -4,6 +4,11 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Links in the agent chat now open in a new MCP Browser tab, not in the system default browser. This also applies to links in tool results, tool code and skills. If the active tab is the New Tab page, the link opens in that tab. `mailto:` and `tel:` links still go to the app that Windows uses for them. mcpbrowser does not change your default browser.
+
 ## [1.10.0] - 2026-12-18
 
 ### Changed

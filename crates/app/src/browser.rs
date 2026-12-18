@@ -2955,6 +2955,24 @@ impl BrowserApp {
         cx.notify();
     }
 
+    /// Open a link that was clicked in the browser's own UI (agent chat,
+    /// tool results, skills). Web links open in an MCP Browser tab, so the
+    /// system default browser is never involved. The New Tab page is reused
+    /// when it is the active tab.
+    fn open_ui_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match classify_ui_link(url) {
+            UiLinkTarget::InApp => {
+                if self.active_tab_is_new_tab() {
+                    self.navigate_active_to(url, window, cx);
+                } else {
+                    self.open_new_tab(url.to_string(), window, cx);
+                }
+            }
+            UiLinkTarget::System => cx.open_url(url),
+            UiLinkTarget::Ignore => {}
+        }
+    }
+
     fn switch_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab_id == tab_id {
             return;
@@ -8800,6 +8818,7 @@ impl BrowserApp {
                                                     )),
                                                     code_md,
                                                 )
+                                                .on_link_click(ui_link_handler(cx.entity().downgrade()))
                                                 .selectable(true)
                                                 .text_xs(),
                                             )
@@ -8832,6 +8851,7 @@ impl BrowserApp {
                                             SharedString::from(format!("skill-prop-{call_id}")),
                                             rule_markdown.clone(),
                                         )
+                                        .on_link_click(ui_link_handler(cx.entity().downgrade()))
                                         .selectable(true)
                                         .text_xs(),
                                     )
@@ -9171,6 +9191,7 @@ impl BrowserApp {
                                                             )),
                                                             text,
                                                         )
+                                                        .on_link_click(ui_link_handler(app_entity.downgrade()))
                                                         .selectable(true)
                                                         .text_sm(),
                                                     ),
@@ -9225,6 +9246,7 @@ impl BrowserApp {
                                                                 )),
                                                                 text,
                                                             )
+                                                            .on_link_click(ui_link_handler(app_entity.downgrade()))
                                                             .selectable(true)
                                                             .text_sm(),
                                                         ),
@@ -10841,6 +10863,7 @@ impl BrowserApp {
                                     SharedString::from(format!("schema-md-{}", tool.name)),
                                     schema_md,
                                 )
+                                .on_link_click(ui_link_handler(cx.entity().downgrade()))
                                 .selectable(true)
                                 .text_xs(),
                             ),
@@ -10883,6 +10906,7 @@ impl BrowserApp {
                                                 )),
                                                 code_md,
                                             )
+                                            .on_link_click(ui_link_handler(cx.entity().downgrade()))
                                             .selectable(true)
                                             .text_xs(),
                                         ),
@@ -11183,6 +11207,7 @@ impl BrowserApp {
                     SharedString::from(format!("res-md-{}", res.call_id)),
                     format!("```json\n{payload}\n```"),
                 )
+                .on_link_click(ui_link_handler(cx.entity().downgrade()))
                 .selectable(true)
                 .text_xs()
                 .into_any_element()
@@ -11357,6 +11382,7 @@ impl BrowserApp {
                                         )),
                                         site_md,
                                     )
+                                    .on_link_click(ui_link_handler(cx.entity().downgrade()))
                                     .selectable(true)
                                     .text_xs(),
                                 ),
@@ -14571,10 +14597,79 @@ fn init_webview_host(
     }
 }
 
+/// Where a link clicked in the browser's own UI should open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiLinkTarget {
+    /// A web page: open it in an MCP Browser tab.
+    InApp,
+    /// A non-web scheme that the OS handles (mail, phone).
+    System,
+    /// Anything else (for example `javascript:` or `file:`): do nothing.
+    Ignore,
+}
+
+fn classify_ui_link(url: &str) -> UiLinkTarget {
+    let url = url.trim();
+    let scheme = url
+        .split_once(':')
+        .map(|(scheme, _)| scheme.to_ascii_lowercase())
+        .unwrap_or_default();
+    match scheme.as_str() {
+        "http" | "https" => UiLinkTarget::InApp,
+        "mailto" | "tel" => UiLinkTarget::System,
+        _ => UiLinkTarget::Ignore,
+    }
+}
+
+/// A `TextView::on_link_click` handler that opens links inside MCP Browser
+/// instead of handing them to the system default browser.
+fn ui_link_handler(
+    app: WeakEntity<BrowserApp>,
+) -> impl Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + 'static {
+    move |url, event, window, cx| {
+        let activates = match event {
+            ClickEvent::Mouse(click) => {
+                matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+            }
+            ClickEvent::Keyboard(_) => true,
+            ClickEvent::Touch(click) => !click.long_press,
+        };
+        if !activates {
+            return;
+        }
+        let url = url.to_string();
+        let _ = app.update(cx, |this, cx| this.open_ui_link(&url, window, cx));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[::core::prelude::v1::test]
+    fn ui_links_open_web_pages_in_app() {
+        assert_eq!(
+            classify_ui_link("https://news.ycombinator.com/item?id=1"),
+            UiLinkTarget::InApp
+        );
+        assert_eq!(
+            classify_ui_link(" HTTP://example.test/ "),
+            UiLinkTarget::InApp
+        );
+        assert_eq!(
+            classify_ui_link("mailto:someone@example.test"),
+            UiLinkTarget::System
+        );
+        assert_eq!(
+            classify_ui_link("javascript:alert(1)"),
+            UiLinkTarget::Ignore
+        );
+        assert_eq!(
+            classify_ui_link("file:///C:/Windows/System32/calc.exe"),
+            UiLinkTarget::Ignore
+        );
+        assert_eq!(classify_ui_link("relative/path"), UiLinkTarget::Ignore);
+    }
 
     #[::core::prelude::v1::test]
     fn saved_custom_tools_do_not_hide_an_opt_in_site() {
