@@ -64,6 +64,8 @@ In **Tools → Form**, enter a value in each field. For a **JSON array** such as
 
 The runner fills in required samples and schema defaults. Leave other optional fields blank or choose **Unset** to omit them. Enter `[]`, `{}`, `0` or `false` when you intend to send that value. Form checks JSON syntax and the declared array or object shape before calling the tool. The page checks nested constraints and tool-specific rules.
 
+Switching browser tabs keeps an unfinished Form or JSON draft in memory for its original tool. Closing the tab, replacing the document or changing the tool definition discards that draft. Declarative tools leave password inputs out of the generated schema. Complete sensitive fields on the page yourself.
+
 **Using an MCP client.** Some sites register tools only after you grant access in the current tab. In RG Machines, open **Site tools** and choose **Allow site tools**. A tool with an `outputSchema` now returns its JSON object as `structuredContent` alongside text. If a write times out, check the page state before retrying. A cancelled request can no longer be approved, but a completed edit may already be visible.
 
 ![WebMCP Tools Inspector](docs/screenshots/tools-inspector.png)
@@ -80,6 +82,8 @@ The runner fills in required samples and schema defaults. Leave other optional f
 
 ### Everyday Browser Capabilities
 - **Per-Profile Persistent Storage:** Stored cleanly under `%LOCALAPPDATA%\mcpbrowser\Profiles\<name>\` (`settings.json`, `history.json`, `session.json`, `chats.json`, and `webview-userdata/`).
+- **InPrivate** excludes the tab from MCP clients, automatic agent context, trace reports and session restore. Text you type into chat still goes to the selected agent and can appear in the saved transcript.
+- **Playground bookmarks** use `mcpbrowser://playground` so they reopen when the local port changes. If you have an older bookmark to an expired loopback port, reopen the built-in fixture from `Ctrl+K` and bookmark it again.
 - **Native New Tab / Start Page & Smart Omnibox:** Fast GPU-rendered Start Page with time-of-day greeting, Smart Omnibox distinguishing URLs / `localhost` / IPv4 vs. web search (**Google, DuckDuckGo, Bing, Perplexity, Kagi**), inline URL completion and a suggestion dropdown ranked by visit frequency and recency from local history (clear it in Settings), Bookmarks & Top Sites speed dial, and Recently Closed Tabs quick restore.
 - **Favorites Page with Agent Tools (`mcpbrowser://favorites`):** Import favorites from Edge, Chrome, Brave, Vivaldi, Opera, Firefox and other browsers on this PC, or from an exported bookmarks HTML file. Favorites show their site icons on the bar and on the page. Search, edit, move and delete favorites by folder, find duplicates and dead links, and undo changes. The page exposes 21 WebMCP tools (`list_favorites`, `import_favorites`, `search_favorites`, `analyze_favorites`, `find_duplicate_favorites`, `get_prune_candidates`, `suggest_new_favorites`, `suggest_folders`, `check_favorite_links`, `add_favorite`, `update_favorite`, `move_favorites`, `sort_favorites`, `delete_favorites`, `undo_favorites_change` and more), so an agent can clean up and organize your favorites. Delete tools always need your approval.
 - **Tabs & Browsing Controls:** Real tab Favicons (`ICoreWebView2_15::GetFavicon`), live Audio indicator & click-to-mute (`ICoreWebView2_8`), Pinned Tabs, middle-click close, Duplicate / Close Other Tabs, Session Restore, `Ctrl+Shift+T` reopen closed tabs, Per-Tab Zoom (`Ctrl+`/`Ctrl-`/`Ctrl+0` + zoom reset pill), Find in Page (`Ctrl+F`), Download Manager (`Ctrl+J`) with Open, Show in Folder, Delete (to the Recycle Bin) and a choice of download folder, Multi-Profile switcher, and ephemeral **InPrivate Tabs** (`Ctrl+Shift+N`).
@@ -115,9 +119,11 @@ When you start a chat, MCP Browser checks the saved model against the agent’s 
 | **Direct LLM API** | In-process tool loop: native Claude Messages API when the base URL is `https://api.anthropic.com/v1`, else OpenAI-compatible `/v1/chat/completions` | Claude (default `claude-opus-5-5`, key from Settings or `ANTHROPIC_API_KEY`): streamed text and thinking summaries, adaptive thinking, prompt caching, refusal fallbacks, retries. Also works with Gemini, OpenAI, OpenRouter, or local Ollama |
 | **Custom ACP** | User-configured executable, args, env & extra system context | Bring any ACP-compatible agent binary |
 
+Direct API reads `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY` only for their respective HTTPS origins on the standard port (`api.anthropic.com`, `api.openai.com` and `generativelanguage.googleapis.com`). Changing the server origin clears the previous key in Settings. For other servers, enter a key explicitly if required and use the final endpoint URL. Direct API does not follow redirects.
+
 - **Universal Web Tools (Every Website):** `browser_read_page` (clean Markdown extraction), `browser_get_selection`, `browser_extract_links`, and `browser_capture_screenshot` work on any open tab, whether or not the site implements WebMCP.
 - **Native Webpage Right-Click AI Menu:** Right-click any text selection or webpage to choose **Ask AI Agent about selection** or **Summarize page with AI Agent**.
-- **`@tab` Multi-Tab Context & Persistent Chat History:** Attach multiple open tabs from the composer `+` menu for cross-tab comparisons, and resume saved per-profile chats from the Agent header or `Ctrl+K`.
+- **Multi-tab context and saved chats.** Attach tabs from the composer `+` menu. With **Active tab only**, the agent must switch to an attached tab to read it. Reopening a saved chat restores the transcript and starts a fresh agent session on the next prompt. Include any earlier details the agent will need.
 - **Human-in-the-Loop (HITL) Safety & Origin Memory:** Mutating WebMCP tools show inline approval cards (**Allow Once**, **Always Allow Origin**, **Deny**, **Block Origin**) persisted per profile, with optional auto-approval for `readOnlyHint: true` tools.
 
 ### When a site has tools but the agent cannot see them
@@ -258,6 +264,9 @@ Optional flags:
 ```powershell
 # Run all workspace unit tests
 cargo test --workspace
+
+# Test WebMCP registration, cancellation and forms using Node.js
+node --test tests/webmcp/bridge.test.mjs
 
 # Launch mcpbrowser
 cargo run --bin mcpbrowser

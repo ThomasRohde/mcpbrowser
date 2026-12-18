@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- Kept InPrivate pages and their popups out of automatic agent context, shared traces, reports and session history. Leaving a private tab also clears its Find text and undo history.
+- Restricted automatic Direct API credentials to their provider origins, cleared stale keys when changing servers and kept echoed credentials out of error notices. Stop now interrupts stalled requests, and retries omit failed turns.
+- Made WebMCP honor cancellation, replacement and withdrawal while waiting for tools. Declarative forms omit passwords. Favorites changes invalidate pending approval previews, and agent permission questions appear even when Settings covers the chat.
+- Prevented stale WebView2 callbacks from reviving closed tabs or opening an earlier address. Downloads keep the source page and tools, and reopening a session no longer repeats an initial download. Failed addresses remain available for retry.
+- Preserved distinct bookmark fragments, pinned tab order, search engine labels and the active profile’s theme. Playground bookmarks and restored tabs follow the new local port. Profile write errors are visible, and failed history deletions can be retried.
+- Restored keyboard navigation after closing overlays or switching away from a form. Reopened chats use a fresh agent session and show interrupted tools accurately.
+
+### Changed
+- Crowded tab strips keep the selected tab, new-tab button and window controls reachable. Agent choices, Settings, page actions and inspector exports fit a narrow sidebar. New Tab disables unavailable page actions.
+- Form Runner keeps unfinished Form and JSON edits in memory when switching tabs. Page feedback follows its tab, and the downloads bar scrolls to older items.
+
 ## [1.13.0] - 2026-12-18
 
 ### Changed
