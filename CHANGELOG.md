@@ -4,7 +4,7 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.11.0] - 2026-12-18
 
 ### Added
 - Choose where downloads are saved. In **Settings > General & Omnibox**, the **Download folder** row shows the current folder. Click **Change...** to pick a folder, or **Use default** to go back to the system Downloads folder. The system Downloads folder is the default.
