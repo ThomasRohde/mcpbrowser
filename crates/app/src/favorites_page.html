@@ -67,6 +67,11 @@
   dialog input[type=text], dialog input[type=url] { width: 100%; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--border);
     background: var(--bg); color: var(--fg); font: inherit; }
   dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  .import-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; max-height: 50vh; overflow: auto; }
+  .import-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
+  .import-row .name { flex: 1; }
+  .import-row .meta { color: var(--muted); font-size: 12px; }
+  .import-hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
   .agent-note { margin-top: 18px; color: var(--muted); font-size: 12px; }
 </style>
 </head>
@@ -74,6 +79,7 @@
 <header>
   <h1>★ Favorites</h1>
   <input id="search" type="search" placeholder="Search favorites by title, site or folder" autocomplete="off">
+  <button id="btn-import">Import</button>
   <button class="primary" id="btn-add">Add favorite</button>
 </header>
 <div class="layout">
@@ -92,7 +98,7 @@
       <thead><tr><th style="width:28px"><input type="checkbox" id="check-all"></th><th style="width:36px"></th><th>Title</th><th>Folder</th><th>Visits</th><th></th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
-    <div class="agent-note">An agent can use the tools on this page to list, search, add, edit, organize, clean up and suggest favorites. Changes from an agent need your approval first, unless you allowed this page.</div>
+    <div class="agent-note">An agent can use the tools on this page to list, search, add, import, edit, organize, clean up and suggest favorites. Changes from an agent need your approval first, unless you allowed this page.</div>
   </main>
 </div>
 <dialog id="edit-dialog">
@@ -117,6 +123,16 @@
     <strong>Move selected favorites</strong>
     <label for="m-folder">Folder (empty for none)</label><input type="text" id="m-folder" list="folder-list">
     <div class="buttons"><button value="cancel" formnovalidate>Cancel</button><button class="primary" value="move">Move</button></div>
+  </form>
+</dialog>
+<dialog id="import-dialog">
+  <form method="dialog">
+    <strong>Import favorites</strong>
+    <div class="import-hint">Favorites you already have are not added again. Undo removes an import.</div>
+    <div class="import-list" id="import-list"><div class="meta">Looking for other browsers…</div></div>
+    <label for="import-file">Or import a bookmarks HTML file (any browser can export one)</label>
+    <input type="file" id="import-file" accept=".html,.htm,text/html">
+    <div class="buttons"><button value="close">Close</button></div>
   </form>
 </dialog>
 <div id="toast"></div>
@@ -241,7 +257,9 @@
     $("check-all").checked = rows.length > 0 && rows.every((b) => state.selected.has(b.id));
     const tbody = $("rows");
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty">${state.all.length ? "No favorites match." : "No favorites yet. Press the star in the address bar, or add one here."}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="empty">${state.all.length ? "No favorites match." : 'No favorites yet. Press the star in the address bar, add one here, or <button class="primary" id="btn-import-empty">Import from another browser</button>'}</td></tr>`;
+      const btn = $("btn-import-empty");
+      if (btn) btn.onclick = openImport;
       return;
     }
     tbody.innerHTML = rows.map((b) => {
@@ -313,6 +331,49 @@
     else run("add", args, "Added");
   });
   $("btn-add").onclick = () => openEditor(null);
+
+  function importDone(r) {
+    toast(r.added ? `Imported ${r.added} favorite(s) from ${r.source}` + (r.alreadyPresent ? ` (${r.alreadyPresent} already here)` : "")
+                  : `No new favorites in ${r.source}`);
+    $("import-dialog").close();
+    state.filter = { kind: "all" };
+    refresh();
+  }
+  async function openImport() {
+    const list = $("import-list");
+    list.innerHTML = '<div class="meta">Looking for other browsers…</div>';
+    $("import-file").value = "";
+    $("import-dialog").showModal();
+    try {
+      const r = await host("import_sources");
+      if (!r.sources.length) {
+        list.innerHTML = '<div class="meta">No other browsers with favorites found on this PC. Export bookmarks as an HTML file in the other browser and pick it below.</div>';
+        return;
+      }
+      list.innerHTML = r.sources.map((src, ix) => `<div class="import-row">
+          <span class="name">${esc(src.label)}</span>
+          <span class="meta">${src.error ? esc(src.error) : `${src.count} favorite(s)`}</span>
+          <button class="primary" data-ix="${ix}" ${src.error || !src.count ? "disabled" : ""}>Import</button>
+        </div>`).join("");
+      list.querySelectorAll("button[data-ix]").forEach((btn) => {
+        btn.onclick = async (e) => {
+          e.preventDefault();
+          const src = r.sources[Number(btn.dataset.ix)];
+          btn.disabled = true; btn.textContent = "Importing…";
+          try { importDone(await host("import", { source: src.source })); }
+          catch (err) { toast(err.message); btn.disabled = false; btn.textContent = "Import"; }
+        };
+      });
+    } catch (e) { list.innerHTML = `<div class="meta">${esc(e.message)}</div>`; }
+  }
+  $("btn-import").onclick = openImport;
+  $("import-file").addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    if (file.size > 20 * 1024 * 1024) { toast("That file is too large for a bookmarks file."); return; }
+    try { importDone(await host("import_html", { html: await file.text(), fileName: file.name })); }
+    catch (err) { toast(err.message); }
+  });
   $("btn-delete").onclick = async () => {
     const ids = [...state.selected];
     if (await confirmBox(`Delete ${ids.length} favorite(s)?`)) { state.selected.clear(); run("delete", { ids }, `Deleted ${ids.length}`); }
@@ -406,6 +467,9 @@
     {}, "remove_duplicates", { readOnlyHint: false, destructiveHint: true });
   tool("delete_favorite_folder", "Remove a folder. Its favorites stay (with no folder) unless deleteFavorites is true. The user must approve.",
     { folder: { type: "string" }, deleteFavorites: { type: "boolean", default: false } }, "delete_folder", { readOnlyHint: false, destructiveHint: true }, ["folder"]);
+  tool("list_favorite_import_sources", "List other browsers and profiles on this PC (Edge, Chrome, Brave, Vivaldi, Opera, Firefox and others) that have favorites to import, with how many each holds.", {}, "import_sources", RO);
+  tool("import_favorites", "Import all favorites from one browser profile into mcpbrowser, keeping folders and the favorites bar. Favorites that already exist are skipped. undo_favorites_change removes the import.",
+    { source: { type: "string", description: "A source from list_favorite_import_sources, for example \"chrome:Default\"." } }, "import", { readOnlyHint: false, destructiveHint: false }, ["source"]);
   tool("undo_favorites_change", "Undo the last change to the favorites (up to 20 steps back).", {}, "undo", { readOnlyHint: false, destructiveHint: false });
 
   refresh();
