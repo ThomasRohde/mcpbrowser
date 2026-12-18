@@ -309,7 +309,7 @@ pub fn describe_op(op: &str, args: &Value, bookmarks: &[Bookmark]) -> Option<Str
             .ok()
             .map(|ids| format!("Delete {} favorite(s): {}", ids.len(), list(&ids))),
         "move" => ids_arg(args).ok().map(|ids| {
-            let folder = str_arg(args, "folder").filter(|f| !f.trim().is_empty());
+            let folder = str_arg(args, "folder").map(str::trim).filter(|f| !f.is_empty());
             format!(
                 "Move {} favorite(s) to {}: {}",
                 ids.len(),
@@ -329,11 +329,9 @@ pub fn describe_op(op: &str, args: &Value, bookmarks: &[Bookmark]) -> Option<Str
             ))
         }
         "delete_folder" => {
-            let folder = str_arg(args, "folder").unwrap_or("");
-            let count = bookmarks
-                .iter()
-                .filter(|b| matches_folder(b, &Some(folder.to_string())))
-                .count();
+            let key = folder_arg(args, "folder")?;
+            let folder = key.as_deref()?;
+            let count = bookmarks.iter().filter(|b| matches_folder(b, &key)).count();
             Some(if bool_arg(args, "deleteFavorites").unwrap_or(false) {
                 format!("Delete folder '{folder}' and its {count} favorite(s)")
             } else {
@@ -342,8 +340,8 @@ pub fn describe_op(op: &str, args: &Value, bookmarks: &[Bookmark]) -> Option<Str
         }
         "rename_folder" => Some(format!(
             "Rename folder '{}' to '{}'",
-            str_arg(args, "from").unwrap_or(""),
-            str_arg(args, "to").unwrap_or("")
+            str_arg(args, "from").unwrap_or("").trim(),
+            str_arg(args, "to").unwrap_or("").trim()
         )),
         "update" => str_arg(args, "id").map(|id| format!("Edit {}", name_of(id))),
         "add" => str_arg(args, "url").map(|u| format!("Add favorite {u}")),
@@ -713,11 +711,8 @@ pub fn execute(
             Ok(OpOutcome::write(json!({ "renamed": n, "folder": to })))
         }
         "delete_folder" => {
-            let folder = str_arg(args, "folder").map(str::trim).unwrap_or("");
-            if folder.is_empty() {
-                return Err("Pass `folder`.".into());
-            }
-            let key = Some(folder.to_string());
+            let key = folder_arg(args, "folder").flatten();
+            let folder = key.as_deref().ok_or("Pass `folder`.")?;
             let count = bookmarks.iter().filter(|b| matches_folder(b, &key)).count();
             if count == 0 {
                 return Err(format!("No folder named '{folder}'."));
@@ -1172,6 +1167,21 @@ mod tests {
         assert_eq!(nf.len(), 1);
         assert_eq!(nf[0]["folder"], "Github");
         assert_eq!(nf[0]["ids"], json!(["1", "2", "3"]));
+    }
+
+    #[test]
+    fn folder_approval_counts_the_same_favorites_as_execution() {
+        let mut bookmarks = vec![
+            bm("a", "Alpha", "https://a.test", Some("Work")),
+            bm("b", "Beta", "https://b.test", Some("WORK")),
+            bm("c", "Gamma", "https://c.test", None),
+        ];
+        let args = json!({"folder":" Work ", "deleteFavorites":true});
+        let preview = describe_op("delete_folder", &args, &bookmarks).unwrap();
+        assert_eq!(preview, "Delete folder 'Work' and its 2 favorite(s)");
+        let outcome = run("delete_folder", args, &mut bookmarks, &[]);
+        assert_eq!(outcome.result["deletedFavorites"], 2);
+        assert_eq!(bookmarks[0].id, "c");
     }
 
     #[test]

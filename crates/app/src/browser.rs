@@ -553,9 +553,21 @@ struct PendingApproval {
     tool_name: String,
     origin: String,
     arguments: serde_json::Value,
-    /// Plain-language summary shown above the raw arguments (for example which favorites a delete removes).
-    preview: Option<String>,
+    /// What will change in the current Favorites list. Invalidated by any edit.
+    favorites_preview: Option<String>,
     action: PendingApprovalAction,
+}
+
+fn cancel_stale_favorites_previews(pending: &mut Vec<PendingApproval>) -> bool {
+    let before = pending.len();
+    for request in pending.extract_if(.., |r| r.favorites_preview.is_some()) {
+        if let PendingApprovalAction::WebMcp { response_tx, .. } = request.action {
+            let _ = response_tx.send(Err(
+                "Favorites changed while waiting for approval. Review the list and request the change again.".into(),
+            ));
+        }
+    }
+    pending.len() != before
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4128,7 +4140,7 @@ impl BrowserApp {
                     );
                     self.pending_approvals.push(PendingApproval {
                         call_id,
-                        preview: None,
+                        favorites_preview: None,
                         tab_id,
                         tool_name,
                         origin,
@@ -4241,7 +4253,7 @@ impl BrowserApp {
                     );
                     self.pending_approvals.push(PendingApproval {
                         call_id,
-                        preview: approval_preview,
+                        favorites_preview: approval_preview,
                         tab_id,
                         tool_name,
                         origin,
@@ -4310,7 +4322,7 @@ impl BrowserApp {
                 });
                 self.pending_approvals.push(PendingApproval {
                     call_id,
-                    preview: None,
+                    favorites_preview: None,
                     tab_id,
                     tool_name: format!("Save {} custom tool(s)", tools.len()),
                     origin: scope,
@@ -4356,7 +4368,7 @@ impl BrowserApp {
                 let call_id = Uuid::new_v4().to_string();
                 self.pending_approvals.push(PendingApproval {
                     call_id,
-                    preview: None,
+                    favorites_preview: None,
                     tab_id,
                     tool_name: label,
                     origin: scope.clone(),
@@ -4478,7 +4490,7 @@ impl BrowserApp {
                 self.push_trace(self.active_tab_id, TraceKind::UserInteraction, trace_label, None);
                 self.pending_approvals.push(PendingApproval {
                     call_id,
-                    preview: None,
+                    favorites_preview: None,
                     tab_id: bound_tab_id,
                     tool_name: format!("Skill Update: {title}"),
                     origin: target_origin,
@@ -6600,6 +6612,11 @@ impl BrowserApp {
 
     /// Tell every open Favorites page to reload its list, and redraw the Favorites bar.
     fn notify_favorites_changed(&mut self, cx: &mut Context<Self>) {
+        // Even an identical preview count could now refer to different bookmarks.
+        if cancel_stale_favorites_previews(&mut self.pending_approvals) {
+            self.sync_taskbar_attention(false);
+            self.set_status_toast("Favorites changed. Canceled the pending Favorites request.", true, cx);
+        }
         self.send_favorites_page_event("favoritesChanged");
         // New favorites keep the icons seen this session, and get icons from other
         // browsers when they have none.
@@ -9597,7 +9614,7 @@ impl BrowserApp {
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .when_some(req.preview.clone(), |d, preview| {
+                                        .when_some(req.favorites_preview.clone(), |d, preview| {
                                             d.child(
                                                 div()
                                                     .text_sm()
@@ -15914,6 +15931,31 @@ mod tests {
         assert!(has_read_only_prompt(&tab));
         tab.is_inprivate = true;
         assert!(tab.agent_starters(true).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn changing_favorites_withdraws_previews_but_keeps_other_requests() {
+        let make = |preview| {
+            let (response_tx, rx) = oneshot::channel();
+            let registration = serde_json::from_value(serde_json::json!({
+                "name":"delete_favorite_folder", "description":"test", "source":"imperativeDocument",
+                "inputSchema":{"type":"object"}
+            })).unwrap();
+            (PendingApproval {
+                call_id: Uuid::new_v4().to_string(), tab_id: TabId(1),
+                tool_name: "delete_favorite_folder".into(), origin: "https://example.test".into(),
+                arguments: serde_json::json!({}), favorites_preview: preview,
+                action: PendingApprovalAction::WebMcp { registration, response_tx },
+            }, rx)
+        };
+        let (first, mut result) = make(Some("Delete 2 favorites".into()));
+        let (other, mut rx) = make(None);
+        let mut queue = vec![first, other];
+        assert!(cancel_stale_favorites_previews(&mut queue));
+        assert!(result.try_recv().unwrap().unwrap_err().contains("Favorites changed"));
+        assert_eq!(queue.len(), 1);
+        assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(!cancel_stale_favorites_previews(&mut queue));
     }
 
     #[::core::prelude::v1::test]
