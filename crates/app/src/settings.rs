@@ -201,6 +201,9 @@ pub struct AppSettings {
     pub auto_update: AutoUpdateConfig,
     #[serde(default)]
     pub bookmarks: Vec<Bookmark>,
+    /// Folder for new downloads. `None` means the system Downloads folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_folder: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -280,6 +283,7 @@ impl Default for AppSettings {
             claude_cli: ClaudeCliOptions::default(),
             auto_update: AutoUpdateConfig::default(),
             bookmarks: Vec::new(),
+            download_folder: None,
         }
     }
 }
@@ -384,6 +388,20 @@ mod tests {
         assert_eq!(legacy.theme_preset, ThemePreset::Nordic);
         assert_eq!(legacy.approval_timeout_secs, 300);
         assert_eq!(legacy.approval_timeout_label(), "5 min");
+    }
+
+    #[test]
+    fn download_folder_defaults_to_system_and_roundtrips() {
+        let s = AppSettings::default();
+        assert_eq!(s.download_folder, None);
+        let raw = serde_json::to_string(&s).unwrap();
+        assert!(!raw.contains("downloadFolder"));
+
+        let mut s = AppSettings::default();
+        s.download_folder = Some(PathBuf::from(r"D:\Downloads\mcp"));
+        let raw = serde_json::to_string(&s).unwrap();
+        let loaded: AppSettings = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded.download_folder, Some(PathBuf::from(r"D:\Downloads\mcp")));
     }
 
     #[test]
