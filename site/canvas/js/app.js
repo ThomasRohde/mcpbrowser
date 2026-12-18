@@ -147,24 +147,31 @@ async function open(id) {
   return { opened: d.id, title: d.title, elements: d.blocks.length };
 }
 
-async function createCanvas(title) {
+/** Create and open a canvas. Must run inside `serial`. */
+async function createCanvasNow(title) {
   const d = newDoc(title && String(title).trim() ? String(title).trim() : "Untitled canvas");
   await store.putDoc(d);
   announce(d.id);
-  return serial(() => open(d.id));
+  return open(d.id);
 }
 
-async function deleteCanvas(id) {
-  const list = await store.listDocs();
-  if (!list.some((c) => c.id === id)) throw new Error(`No canvas with id '${id}'.`);
-  await store.deleteDoc(id);
-  announce(id);
-  if (doc.id === id) {
-    const rest = list.filter((c) => c.id !== id);
-    if (rest.length) await serial(() => open(rest[0].id));
-    else await createCanvas();
-  } else await refreshPanel();
-  return { deleted: true, id, openId: doc.id };
+// Canvas-level operations take their place in the queue before any await, so
+// a later edit or snapshot always lands on the canvas they leave open.
+const createCanvas = (title) => serial(() => createCanvasNow(title));
+
+function deleteCanvas(id) {
+  return serial(async () => {
+    const list = await store.listDocs();
+    if (!list.some((c) => c.id === id)) throw new Error(`No canvas with id '${id}'.`);
+    await store.deleteDoc(id);
+    announce(id);
+    if (doc.id === id) {
+      const rest = list.filter((c) => c.id !== id);
+      if (rest.length) await open(rest[0].id);
+      else await createCanvasNow();
+    } else await refreshPanel();
+    return { deleted: true, id, openId: doc.id };
+  });
 }
 
 /** Runs in the queue, so it captures the doc after any pending edit or switch. */
