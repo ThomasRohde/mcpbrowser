@@ -325,7 +325,11 @@ test.describe("drafts and references",()=>{
 
 // Seed the actual three-store schema shipped by PR 23 before loading v2.
 async function legacy(page,unreadable=false) {
-  await page.goto("../");
+  // Seed the old database on the same origin before Canvas opens it.
+  await page.route("**/canvas/legacy-test", route => route.fulfill({
+    contentType: "text/html", body: "<!doctype html><title>Legacy storage</title>",
+  }));
+  await page.goto("./legacy-test");
   await page.evaluate(bad=>new Promise((resolve,reject)=>{
     const req=indexedDB.open("webmcp-canvas",1);
     req.onupgradeneeded=()=>{

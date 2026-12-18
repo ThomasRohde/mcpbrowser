@@ -3,30 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MCP Browser · WebMCP demos</title>
-  <style>
-    :root { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color-scheme: light dark; }
-    body { margin: 0; padding: 64px 24px; line-height: 1.6; }
-    main { max-width: 720px; margin: 0 auto; }
-    h1 { font-size: 2.2rem; margin: 0 0 8px; }
-    .card { display: block; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 14px; padding: 18px 22px; margin: 16px 0; color: inherit; text-decoration: none; }
-    .card:hover { border-color: #4f46e5; }
-    .card strong { font-size: 1.15rem; }
-    .muted { opacity: 0.7; }
-  </style>
+  <title>WebMCP Canvas</title>
+  <script>location.replace("./canvas/" + location.search + location.hash)</script>
 </head>
 <body>
-  <main>
-    <h1>MCP Browser demos</h1>
-    <p class="muted">Pages that expose <a href="https://github.com/webmachinelearning/webmcp">WebMCP</a> tools to AI agents. Open them in <a href="https://github.com/ThomasRohde/mcpbrowser">MCP Browser</a> (or another WebMCP-enabled browser) and let an agent drive them.</p>
-    <a class="card" href="canvas/">
-      <strong>WebMCP Canvas</strong><br>
-      Create a live model, sketch a layout or present a story. Edit it directly, review agent proposals and export an interactive HTML file. Six editable examples are included.
-    </a>
-    <a class="card" href="playground/">
-      <strong>WebMCP Playground</strong><br>
-      The built-in MCP Browser test page: imperative and declarative tools, AbortSignal, human-in-the-loop and legacy API checks.
-    </a>
-  </main>
+  <noscript><a href="./canvas/">Open WebMCP Canvas</a> with JavaScript enabled.</noscript>
 </body>
 </html>
