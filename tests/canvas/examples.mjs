@@ -17,8 +17,12 @@ try {
   const errors=[];
   for (const p of [page,reader]) p.on("pageerror",error=>errors.push(error.message));
   const click=name=>page.getByRole("button",{name,exact:true}).click();
+  async function action(name) {
+    if (await page.getByRole("button",{name:"Preview options"}).isVisible()) await click("Preview options");
+    await click(name);
+  }
   async function save(label,path) {
-    await click("Export");
+    await action("Export");
     const result=page.waitForEvent("download");
     await click(label);
     await (await result).saveAs(path);
@@ -29,7 +33,7 @@ try {
     const imported=typeof example==="string";
     const stem=imported ? example+"-handoff" : example.id;
     if (imported) {
-      await click("Canvases and files");
+      await action("Canvases and files");
       const choose=page.waitForEvent("filechooser");
       await click("Import canvas JSON");
       await (await choose).setFiles(resolve(import.meta.dirname,"../../docs/canvas/examples/"+example+".json"));

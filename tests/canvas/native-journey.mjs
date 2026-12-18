@@ -22,7 +22,8 @@ export async function journey(invoke,uiPort,directory) {
     const read = ()=>invoke("canvas_context");
     const files = await invoke("canvas_files");
     await page.goto("http://127.0.0.1:4178/canvas/#example=ferry");
-    await expect(page.getByRole("button",{name:"Edit a copy"})).toBeVisible();
+    await expect(page.getByRole("button",{name:"Preview options"})).toBeVisible();
+    await expect(page.locator("#top")).toBeHidden();
     await expect(page.locator("#dock")).toBeHidden();
     await page.getByRole("slider",{name:"One-way fare"}).press("ArrowRight");
     await expect(block(page,"profit")).toContainText("€214,000");

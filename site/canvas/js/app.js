@@ -23,8 +23,7 @@ function saveStatus() {
   const status = $("#save");
   if (ui.mode === "preview") {
     status.removeAttribute("data-draft");
-    status.textContent = "Preview";
-    if (s.trial) status.append(el("span",{text:" · Temporary inputs"}));
+    status.textContent = s.trial ? "Preview · Temporary inputs" : "Preview";
     return;
   }
   const draft = ui.inline?.dirty || ui.formDrafts.size || ui.noteDrafts.size || (document.activeElement===title && title.value!==s.doc?.title);
@@ -37,10 +36,13 @@ function setupChrome() {
     button("agent","Agent access","agent","WebMCP","host"),
     button("history","History and proposals","history"),
     button("note","Notes","notes"),
-    sep(),button("preview","Preview","preview"),button("undo","Reset preview inputs","reset-inputs","Reset"),
+    sep(),button("preview","Preview","preview"),
     button("present","Presentation (Ctrl+Enter)","present","Present"),
-    button("export","Export","export","Export","primary"),button("more","More commands","palette"),
-    button("edit","Edit","author","Edit","primary"));
+    button("export","Export","export","Export","primary"),button("more","More commands","palette"));
+  const options = button("more","Preview options",readerMenu,"","chrome");
+  options.id = "reader-options";
+  options.setAttribute("aria-haspopup","dialog");
+  $("#workspace").before(options);
   $("#dock").append(
     button("plus","Insert a block (/)","insert","","primary"),
     button("text","Add text","text"), button("board","Sketch a layout (R)","draw"),
@@ -57,27 +59,34 @@ function setupChrome() {
   welcome(ui);
 }
 
+function readerMenu() {
+  const d = modal(s.doc.title);
+  d.classList.add("reader-menu");
+  d.append(el("p",{class:"hint",text:$("#save").textContent}));
+  const item = (icon,label,action,text=label) => d.append(button(icon,label,()=>{
+    d.close();
+    return command(action);
+  },text));
+  item("edit",s.temporary ? "Edit a copy" : "Edit","author");
+  if (s.trial) item("undo","Reset preview inputs","reset-inputs","Reset inputs");
+  if (s.pending.length && !s.trial) item("check","Review agent proposals","proposals","Review " + s.pending.length);
+  item("present","Presentation (Ctrl+Enter)","present","Present");
+  item("export","Export","export");
+  item("files","Canvases and files","files");
+}
+
 function sync() {
   const d = s.doc;
   if (!d) return;
   const btn = ui.toolsButtons;
-  const reading = ui.mode === "preview";
-  title.disabled = reading;
-  btn.author.hidden = !reading;
-  const editLabel = s.temporary ? "Edit a copy" : "Edit";
-  if (btn.author.getAttribute("aria-label") !== editLabel) {
-    btn.author.setAttribute("aria-label",editLabel);
-    $("span",btn.author).textContent = editLabel;
-  }
-  btn.author.title = editLabel + " (E)";
-  btn["reset-inputs"].hidden = !reading || !s.trial;
-  btn.export.classList.toggle("primary",!reading);
+  title.disabled = ui.mode === "preview";
   btn.preview.disabled = !d.blocks.length;
   btn.undo.disabled = !d.undo.length;
   btn.redo.disabled = !d.redo.length;
   btn.present.disabled = !d.blocks.length;
   for (const k of ["history","notes","agent","inspect","layers"]) btn[k].classList.toggle("active",ui.panel === k);
   const pending = s.pending.length;
+  $("#reader-options").toggleAttribute("data-pending",pending > 0 && !s.trial);
   let review = $("#pending");
   if (pending && !review) {
     review = button("check","Review agent proposals","proposals","Review","proposal");
@@ -194,6 +203,7 @@ function render(event = {}) {
   $("#sheet").style.zoom = ui.mode === "present" ? 1 : ui.zoom;
   $("#append").hidden = empty;
   paint(doc);
+  if (ui.mode === "preview") stage.style.setProperty("--reader-paper",getComputedStyle(page).backgroundColor);
   if (event.previous && ui.point && JSON.stringify(was?.resolved[ui.point.id]) !== JSON.stringify(ui.committed.resolved[ui.point.id])) ui.point = null;
   if (ui.mode === "edit" && !ui.preview) ui.select([...ui.selection],{keepPoint:true});
   if (ui.mode !== "edit" || ui.preview) $("#toolbar").hidden = $("#resize").hidden = true;
@@ -212,6 +222,7 @@ function render(event = {}) {
 }
 
 function onChange(event) {
+  if (event.opened || event.remote) $("dialog.reader-menu[open]")?.close();
   if (event.opened) {
     if (!s.example) {
       const edit = new URLSearchParams(location.hash.slice(1)).get("mode")==="edit";

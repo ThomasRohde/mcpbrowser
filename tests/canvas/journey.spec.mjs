@@ -92,6 +92,7 @@ test.describe("contract and human handoff",()=>{
     expect(task.changed).toBe(true);
     const html = await call(second,"export",{format:"html"});
     expect(html.html).not.toContain("Check capacity next.");
+    await click(second,"Preview options");
     await click(second,"Export");
     const saved = second.waitForEvent("download");
     await click(second,"Interactive HTML");
@@ -139,6 +140,7 @@ test.describe("contract and human handoff",()=>{
     const p = await edit(page,[{action:"delete",id:"one"}]);
     expect(p.proposal).toBeTruthy();
     await page.reload();
+    await click(page,"Preview options");
     await click(page,"Review agent proposals");
     await click(page,"Reject");
     await expect(block(page,"one")).toBeVisible();
@@ -362,6 +364,7 @@ test("upgrade in place with unchanged source until first write, old undo and lat
   expect((await stored(page,"c_old")).version).toBeUndefined();
   const files=await call(page,"files");
   expect(files).toMatchObject({open:"c_old",revision:"c_old:123",snapshots:[{id:"s_old",name:"Version one"}]});
+  await click(page,"Preview options");
   await click(page,"Edit");
   await click(page,"Undo (Ctrl+Z)");
   await expect(block(page,"old")).toContainText("Before");
@@ -540,6 +543,7 @@ test("temporary URL inputs stay out of history and yield to newer saved changes"
   await expect(fare).toHaveValue("12");
   await expect(other.locator("#save")).toHaveText("Preview");
   expect((await read(other)).revision).toBe(kept.revision);
+  await click(other,"Preview options");
   await click(other,"Edit");
   await expect(other.locator("#dock")).toBeVisible();
   expect((await read(other)).id).toBe(doc.id);

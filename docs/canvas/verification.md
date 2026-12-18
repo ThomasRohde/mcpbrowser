@@ -52,7 +52,7 @@ The [runner](../../tests/canvas/native.ps1) starts a separate profile under the 
 
 ### Link preview
 
-The browser suite checks direct and same-tab links, the blank page, saved and unavailable IDs, draft recovery, opt-in editing, presentation return, export, original history and concurrent changes. The native WebView2 journey also opens a ferry link, changes the fare to €11 in preview and checks that WebMCP sees €214,000 profit while the library stays unchanged. Opening the temporary ID through WebMCP creates an editable copy with the same profit.
+The browser suite checks that the preview starts at the top of the viewport with no Canvas header, that the corner menu works by keyboard, and that editing brings the toolbar back. It also checks direct and same-tab links, the blank page, saved and unavailable IDs, draft recovery, opt-in editing, presentation return, export, original history and concurrent changes. The native WebView2 journey also opens a ferry link, changes the fare to €11 in preview and checks that WebMCP sees €214,000 profit while the library stays unchanged. Opening the temporary ID through WebMCP creates an editable copy with the same profit.
 
 ### One continuous handoff
 
@@ -84,7 +84,7 @@ The available browser identified itself as **ChatGPT in-app browser** (`iab`). I
 - Built a print-run model from a blank document, changed the heading, edited the brief directly and retrieved the selection and attribution. Proposed a break-even explanation. The preview showed 65 copies covering setup and €250 surplus at 100 copies.
 - Accepted, changed copies to 110 with the keyboard and observed €780 cost and €320 surplus. Reverting the earlier heading preserved the human brief, new quantity and accepted explanation. Reopening returned seven blocks and the same surplus. HTML export returned a populated file.
 - After refinement, selected **Search** on [the cover chart](http://127.0.0.1:4178/canvas/#example=signal) by keyboard. Context reported the Ink series, value 6 and original source row 1. Validating 150 opens in place of 90 returned rates of 10% and 7%. The revision remained unchanged. A single guide call returned both requested schemas and formula documentation.
-- Opened the ferry example by URL in the new preview. The UI and native WebMCP both reported €214,000 after a fare adjustment. **Reset** restored €122,110 and the initial revision. The example URL stayed the same and history stayed empty.
+- Opened the ferry example by URL in the new preview. The UI and native WebMCP both reported €214,000 after a fare adjustment. **Reset inputs** restored €122,110 and the initial revision. The example URL stayed the same and history stayed empty.
 
 The in-app browser was available to the main session. Fresh agent sessions could not access that same browser, so independent continuation used WebView2. The separate Windows ChatGPT application shell and its chat composer were not automated. No claim is made about other desktop versions or host permission prompts.
 

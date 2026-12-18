@@ -26,6 +26,7 @@ try {
     await page.goto(base + "#example=" + id);
     await page.locator("#page .cv-block").first().waitFor({timeout:5000});
     if (id==="ferry") await shot("link-preview");
+    await page.getByRole("button",{name:"Preview options",exact:true}).click();
     await page.getByRole("button",{name:"Edit a copy",exact:true}).click();
     await page.locator("body[data-mode=edit]").waitFor({timeout:5000});
   };
