@@ -2,6 +2,10 @@
 
 The page registers fourteen tools when the host exposes WebMCP. Start with `canvas_context`. Use the host’s own tool names if it adds a suffix. Some hosts return a JSON string and some decode the object. Wait for page registration on navigation and discover again. The page cannot initiate a chat, determine which model is connected or coordinate two agents outside the current document.
 
+## Start from the welcome page
+
+When `canvas_context` reports `mode: "home"`, its ID and revision refer to a fresh, unsaved workspace for that tab. `canvas_files` reports `open: null`. Reading the page and validating edits leave the library unchanged. The first applied edit, proposal or saved snapshot creates the corresponding document in the same transaction. Use `canvas_create` with `{"example":"ferry"}` to open a full copy of the demo, or list and open a saved file if the user wants to continue one.
+
 ## Read as little as you need
 
 | Tool | Purpose |

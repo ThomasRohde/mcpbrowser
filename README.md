@@ -90,13 +90,15 @@ The runner fills in required samples and schema defaults. Leave other optional f
 
 On a fresh start MCP Browser selects **Search** in the first tab and loads **Canvas** in the second. This also happens when session restore is off or the previous session contains only a single New Tab. If there are pages to restore, MCP Browser keeps their order and the active tab. **Ctrl+T** still opens just one Search tab.
 
+The Canvas start page lets you try a live example, create a page, import JSON or choose **Your canvases**. The welcome page keeps your last document closed. Links with `#doc=` still open that specific document in the browser where you saved it.
+
 A human and a WebMCP agent can work on the same live document. Try **The island line**, change the fare, select a month on the profit chart and ask a connected agent to explain it. The agent can test a change without saving, propose a revision or make an attributed edit. In an ordinary browser you can work directly with the page, its data and the formulas.
 
 ![A working ferry budget with live inputs and linked charts](docs/canvas/screenshots/ferry.png)
 
 The website is static and needs no account or build. Documents, revisions, snapshots and proposals stay in that browser’s IndexedDB. Export editable JSON or an interactive standalone HTML copy. Host permission prompts depend on the browser. Enable **Review all agent edits** in the page for a separate review step.
 
-[Authoring and gallery](docs/canvas/README.md) · [11 public tools](docs/canvas/webmcp.md) · [How to test](docs/canvas/verification.md) · [Design decisions](docs/canvas/decisions.md)
+[Authoring and gallery](docs/canvas/README.md) · [14 public tools](docs/canvas/webmcp.md) · [How to test](docs/canvas/verification.md) · [Design decisions](docs/canvas/decisions.md)
 
 ### Universal AI Browsing & Embedded Multi-Agent Workspace (`agent-host` + `mcp-hub`)
 | Agent Backend | Transport | Notes |

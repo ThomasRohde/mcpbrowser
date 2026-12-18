@@ -94,6 +94,18 @@ export async function journey(invoke,uiPort,directory) {
     page.setDefaultTimeout(7500);
     const shot = name=>page.screenshot({path:join(directory,name+".png"),animations:"disabled",timeout:6000});
     const read = ()=>invoke("canvas_context");
+    // The smoke test has already saved a ferry model in this WebView2 profile.
+    // A second visit with the desktop startup URL must still show Canvas home.
+    const saved = await read();
+    await page.goto("http://127.0.0.1:4178/canvas/");
+    await expect(page.locator("#home")).toBeVisible();
+    await expect(page.locator("#top")).toBeHidden();
+    await expect(page).toHaveURL("http://127.0.0.1:4178/canvas/");
+    await expect.poll(async()=> (await read()).mode).toBe("home");
+    const library = await invoke("canvas_files");
+    expect(library.open).toBeNull();
+    expect(library.canvases.some(file=>file.id === saved.id)).toBe(true);
+    await shot("welcome");
     await page.goto("http://127.0.0.1:4178/canvas/#example=ferry");
     await expect(page.getByRole("button",{name:"Exit presentation"})).toBeVisible();
     await expect(page.locator("#top")).toBeHidden();

@@ -42,6 +42,7 @@ function observations(model, requested) {
 
 export class Session {
   doc = null;
+  atHome = false;
   pending = [];
   assessments = new WeakMap();
   queue = Promise.resolve();
@@ -101,14 +102,14 @@ export class Session {
     return items;
   }
 
-  start(id) { return this.run(() => this.startNow(id)); }
-  async startNow(id) {
-    const list = await store.listDocs();
-    for (const item of list.sort((a,b)=>Number(b.id===id)-Number(a.id===id))) {
-      try { return await this.openNow(item.id); }
-      catch (err) { if (err.code !== "incompatible") throw err; }
-    }
-    return this.createNow();
+  // The home page never chooses a saved document for the user. Give tools
+  // a private, empty starting revision without adding files on every visit.
+  start() { return this.run(() => this.startNow()); }
+  startNow() {
+    this.doc = newDoc();
+    this.atHome = true;
+    this.pending = [];
+    this.onChange({ opened:true });
   }
 
   async openNow(id) {
@@ -122,6 +123,7 @@ export class Session {
     if (!d) throw Error("No saved canvas with that id in this browser.");
     this.pending = await this.proposalsFor(d);
     this.doc = d;
+    this.atHome = false;
     this.onChange({ opened: true });
     return { id, title: d.title, revision: this.revision, elements: d.blocks.length };
   }
@@ -186,7 +188,8 @@ export class Session {
         draft.undo = [...draft.undo, s].slice(-stackLimit);
         draft.redo = [];
       }
-    }, proposal);
+    }, proposal, this.atHome ? base : undefined);
+    this.atHome = false;
     this.doc = draft;
     if (proposal) this.pending = this.pending.filter(p => p.id !== proposal.id);
     this.announce();
@@ -221,7 +224,8 @@ export class Session {
         const item = { id: newId("p"), docId, base: this.doc.updatedAt, summary: label, at: Date.now(),
           ...(actor === "agent" && {withdrawToken:crypto.randomUUID()}), ...proposalData(this.doc,tx) };
         signal?.throwIfAborted?.();
-        await store.addProposal(item);
+        await store.addProposal(item, this.atHome ? this.doc : undefined);
+        this.atHome = false;
         this.pending.push(item);
         this.announce();
         this.onChange({ proposal: item, library: true });
@@ -352,7 +356,8 @@ export class Session {
         at: Date.now(), name: String(name || "").trim().slice(0, 120) || new Date().toLocaleString(),
         canvas: contentOf(this.doc),
       };
-      await store.addSnapshot(s, this.doc.updatedAt);
+      await store.addSnapshot(s, this.doc.updatedAt, this.atHome ? this.doc : undefined);
+      this.atHome = false;
       this.announce();
       this.onChange({ library: true });
       return { id: s.id, name: s.name, revision: this.revision };

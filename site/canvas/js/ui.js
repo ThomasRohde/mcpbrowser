@@ -5,6 +5,9 @@ export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 
 const icons = {
+  home: "M3 10 12 3l9 7v11h-7v-7h-4v7H3z",
+  expand: "M6 18 18 6M6 6h12v12",
+  import: "M12 3v12m-5-5 5 5 5-5M4 14v6h16v-6",
   files: "M3 5h7l3 3h8v11H3Z M3 10h18",
   down: "m6 9 6 6 6-6", right: "m9 6 6 6-6 6", left: "m15 6-6 6 6 6",
   up: "m6 15 6-6 6 6", plus: "M5 12h14M12 5v14", minus: "M5 12h14",

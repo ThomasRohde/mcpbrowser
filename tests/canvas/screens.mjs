@@ -19,7 +19,7 @@ try {
     await page.screenshot({path:resolve(dir,name+".png"),animations:"disabled"});
   };
   await page.goto(base);
-  await page.locator("#welcome .example").first().waitFor({timeout:5000});
+  await page.locator("#home .example").first().waitFor({timeout:5000});
   await shot("gallery");
   const open = async id=>{
     await page.goto("about:blank");

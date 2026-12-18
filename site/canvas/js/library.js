@@ -4,8 +4,8 @@ import { parseData } from "./calc.js";
 import { GALLERY } from "./gallery.js";
 import { download, exportHtml, fileName } from "./export.js";
 
-export function gallery(ui, close = ()=>{}) {
-  return el("div", {class:"gallery"}, GALLERY.map(g => {
+export function gallery(ui, close = ()=>{}, examples = GALLERY) {
+  return el("div", {class:"gallery"}, examples.map(g => {
     const cover = g.blocks.find(b => b.type === "image").props;
     const item = el("button",{ class:"example",type:"button","aria-label": "Open example " + g.title },
       el("img",{src:cover.src,alt:""}),el("span", {class:"category",text:g.category}),
@@ -35,12 +35,15 @@ export async function files(ui) {
   const list = await ui.s.list();
   const active = ui.s.doc;
   const items = el("div",{class:"file-list"});
+  if (!list.length) items.append(hint("No canvases saved here yet."));
   const d = modal("Your canvases",
     row(button("plus","New canvas",async()=>{await ui.s.create(); d.close();},"New canvas","primary"),
         button("files","Import canvas JSON",()=>pickFile(ui,"canvas",d),"Import JSON"),
-        button("gallery","Example gallery",()=>{d.close();ui.command("gallery");},"Examples")),
+        button("gallery","Example gallery",()=>{d.close();ui.command("gallery");},"Examples"),
+        !ui.s.atHome && button("home","Canvas home",()=>{d.close();location.hash="home";},"Home")),
     items,
-    hint("Saved on this device in this browser. Export JSON to move a canvas or keep a backup."),
+    hint("Saved on this device in this browser. Export JSON to move a canvas or keep a backup."));
+  if (!ui.s.atHome) d.append(
     row(button("copy","Make a copy",async()=>{await ui.s.create(null,{...active,title:active.title+" copy"});d.close();},"Make a copy"),
       button("trash","Delete canvas",async()=>{
         const rev = active.id + ":" + active.updatedAt;
