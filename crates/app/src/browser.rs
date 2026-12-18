@@ -59,8 +59,6 @@ const CUSTOM_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// tells the agent to make smaller, faster calls.
 const SLOW_TOOL_NOTE_MS: u64 = 2_000;
 
-/// Height of the agent chips strip at the top of the right dock.
-const AGENT_CHIPS_HEIGHT: f32 = 44.0;
 /// Height of the page tools and trace drawer when it is expanded.
 const DRAWER_HEIGHT: f32 = 320.0;
 /// Height of the drawer header, which stays visible when the drawer is collapsed.
@@ -263,6 +261,47 @@ impl TabState {
 
     fn can_attach(&self) -> bool {
         !self.is_inprivate && !self.is_new_tab()
+    }
+
+    fn agent_starters(&self, can_compare: bool) -> Vec<(&'static str, &'static str)> {
+        if self.is_inprivate {
+            return Vec::new();
+        }
+        let mut prompts = Vec::new();
+        if self.can_attach() && !self.loading && self.creation_error.is_none() {
+            if self.tools.is_empty() {
+                prompts.push((
+                    "Summarize this page",
+                    "Use browser_read_page to read the active webpage and summarize the key takeaways concisely.",
+                ));
+                prompts.push((
+                    "Extract important links",
+                    "Use browser_extract_links on the active page and group the most useful links.",
+                ));
+            } else {
+                prompts.push((
+                    "Explain this page’s WebMCP tools",
+                    "Inspect the active webpage's WebMCP tools and explain what actions you can perform here.",
+                ));
+                prompts.push((
+                    "Summarize this page and its data",
+                    "Read the active webpage and summarize its key information in a clean table.",
+                ));
+                if self.tools.iter().any(ToolDescriptor::is_read_only) {
+                    prompts.push((
+                        "Run a read-only WebMCP query",
+                        "Use a read-only WebMCP tool on this page to retrieve the current data and summarize it.",
+                    ));
+                }
+            }
+        }
+        if can_compare && prompts.len() < 3 {
+            prompts.push((
+                "Compare my open tabs",
+                "List my open tabs with browser_list_tabs and compare what is open across them.",
+            ));
+        }
+        prompts
     }
 
     fn discovery(&self) -> ToolDiscovery {
@@ -1019,7 +1058,7 @@ impl BrowserApp {
         let prompt_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .submit_on_enter(true)
-                .placeholder("Ask anything about this page...")
+                .placeholder("Ask the agent…")
         });
         let initial_chat_count = persisted_active_chat.len();
         let chat_scroller = cx.new(|cx| MessageScrollerState::new(initial_chat_count, cx));
@@ -8600,19 +8639,15 @@ impl BrowserApp {
     /// page tools and trace at the bottom, and settings as a sheet over the chat.
     fn render_inspector_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let sheet_open = self.settings_sheet_open;
 
-        div()
+        // The settings sheet starts below the chips, even when they wrap.
+        let body = div()
             .relative()
             .flex()
             .flex_col()
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .min_w_0()
-            .overflow_hidden()
-            .bg(theme.sidebar)
-            .border_l_1()
-            .border_color(theme.border)
-            .child(self.render_agent_chips(cx))
             .when_some(self.site_access_banner(), |panel, message| {
                 panel.child(
                     div()
@@ -8637,16 +8672,13 @@ impl BrowserApp {
                     .child(self.render_agent_panel(cx)),
             )
             .child(self.render_dock_drawer(cx))
-            .when(sheet_open, |panel| {
+            .when(self.settings_sheet_open, |panel| {
                 panel
                     .child(
                         div()
                             .id("settings-sheet-scrim")
                             .absolute()
-                            .left_0()
-                            .right_0()
-                            .top(px(AGENT_CHIPS_HEIGHT))
-                            .bottom_0()
+                            .inset_0()
                             .bg(gpui_kit::black().opacity(0.45))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.root_focus.focus(window, cx);
@@ -8655,7 +8687,19 @@ impl BrowserApp {
                             })),
                     )
                     .child(self.render_settings_sheet(cx))
-            })
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .bg(theme.sidebar)
+            .border_l_1()
+            .border_color(theme.border)
+            .child(self.render_agent_chips(cx))
+            .child(body)
     }
 
     /// A banner about site access or saved tools, shown above the agent chat.
@@ -8699,7 +8743,7 @@ impl BrowserApp {
             .flex_none()
             .items_center()
             .gap_1()
-            .h(px(AGENT_CHIPS_HEIGHT))
+            .py_2()
             .pl_2()
             .pr_1()
             .border_b_1()
@@ -8708,11 +8752,11 @@ impl BrowserApp {
                 div()
                     .id("agent-chips")
                     .flex()
+                    .flex_wrap()
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap_1p5()
-                    .overflow_x_scroll()
+                    .gap_1()
                     .children(agents.into_iter().map(|kind| {
                         let active = kind == selected;
                         let dot = if !active {
@@ -8733,12 +8777,15 @@ impl BrowserApp {
                         };
                         div()
                             .id(SharedString::from(format!("agent-chip-{}", kind.short_label())))
+                            .role(Role::Button)
+                            .aria_label(tooltip.clone())
+                            .aria_selected(active)
                             .flex()
                             .flex_none()
                             .items_center()
                             .gap_1p5()
                             .h(px(28.0))
-                            .px_2p5()
+                            .px_2()
                             .rounded_full()
                             .border_1()
                             .cursor_pointer()
@@ -8918,7 +8965,7 @@ impl BrowserApp {
             .absolute()
             .left_0()
             .right_0()
-            .top(px(AGENT_CHIPS_HEIGHT + 12.0))
+            .top(px(12.0))
             .bottom_0()
             .flex()
             .flex_col()
@@ -9556,6 +9603,29 @@ impl BrowserApp {
             })
             // Auto-scrolling MessageScroller + Collapsible Tool Cards + MessageFooter
             .child(if self.chat_entries.is_empty() {
+                let active = self.active_tab();
+                let new_tab = active.is_some_and(TabState::is_new_tab);
+                let private = active.is_some_and(|tab| tab.is_inprivate);
+                let can_compare = self.tabs.iter().filter(|tab| tab.can_attach()).nth(1).is_some();
+                let prompts = active.map(|tab| tab.agent_starters(can_compare)).unwrap_or_default();
+                let hint = if private {
+                    "Agents cannot see InPrivate pages. Chat messages are saved to this profile."
+                } else if new_tab && !is_connected {
+                    "Your first prompt connects the agent. Open a page for summaries and links."
+                } else if new_tab {
+                    "Ask a question below, or open a page for summaries and links."
+                } else if active.is_some_and(|tab| tab.creation_error.is_some()) {
+                    "Reload this tab to use page tools and suggestions."
+                } else if active.is_some_and(|tab| tab.loading) {
+                    "Page suggestions will appear when the page loads."
+                } else if is_ready {
+                    "Choose a prompt to send it, or type your own."
+                } else if is_connected {
+                    "Connecting to the selected agent…"
+                } else {
+                    "Sending a prompt connects the selected agent automatically."
+                };
+
                 div()
                     .id("agent-chat-empty")
                     .flex()
@@ -9564,119 +9634,58 @@ impl BrowserApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px_3()
-                    .py_3()
+                    .py_2()
                     .child(
                         div()
                             .flex()
                             .flex_col()
+                            .flex_none()
                             .items_center()
-                            .justify_center()
-                            .py_8()
-                            .px_3()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .size(px(36.0))
-                                    .rounded_full()
-                                    .bg(theme.primary.opacity(0.14))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Icon::new(IconName::Bot)
-                                            .size(px(18.0))
-                                            .text_color(theme.primary),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(theme.foreground)
-                                    .child("AI Browser Assistant"),
-                            )
+                            .gap_2()
+                            .px_2()
+                            .when(!self.drawer_open, |d| {
+                                d.pt_6().child(
+                                    div()
+                                        .size(px(36.0))
+                                        .rounded_full()
+                                        .bg(theme.primary.opacity(0.14))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(Icon::new(IconName::Bot).size(px(18.0)).text_color(theme.primary)),
+                                )
+                            })
+                            .child(div().text_sm().font_semibold().child("AI Browser Assistant"))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_center()
                                     .text_color(theme.muted_foreground)
-                                    .child(if self.active_tab().is_some_and(|t| t.is_inprivate) {
-                                        "Agents cannot see InPrivate pages. Chat messages are saved to this profile."
-                                    } else if is_connected {
-                                        "Connected to your open tabs & WebMCP tools. Try one of these:"
-                                    } else {
-                                        "Pick an agent above and send a prompt — it connects automatically."
-                                    }),
+                                    .child(hint),
                             )
-                            .when(!self.active_tab().is_some_and(|t| t.is_inprivate), |this| this.child({
-                                let has_webmcp = self
-                                    .active_tab()
-                                    .is_some_and(|t| !t.tools.is_empty());
-                                let (p1_lbl, p1_txt, p2_lbl, p2_txt, p3_lbl, p3_txt) = if has_webmcp
-                                {
-                                    (
-                                        "Discover & explain this page's WebMCP tools",
-                                        "Inspect the active webpage's WebMCP tools and explain what actions you can perform here.",
-                                        "Summarize this page & key data",
-                                        "Read the active webpage and summarize its key information in a clean table.",
-                                        "Run a read-only WebMCP query",
-                                        "Use a read-only WebMCP tool on this page to retrieve the current data and summarize it.",
-                                    )
-                                } else {
-                                    (
-                                        "Summarize this webpage",
-                                        "Use browser_read_page to read the active webpage and summarize the key takeaways concisely.",
-                                        "Extract important links & resources",
-                                        "Use browser_extract_links on the active page and group the most useful links.",
-                                        "Compare my open tabs",
-                                        "List my open tabs with browser_list_tabs and compare what is open across them.",
-                                    )
-                                };
-                                div()
-                                    .flex()
-                                    .flex_col()
+                            .when(new_tab && !private, |d| {
+                                d.child(
+                                    Button::new("agent-focus-address")
+                                        .small()
+                                        .outline()
+                                        .icon(IconName::Search)
+                                        .label("Go to address bar (Ctrl+L)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.focus_url_bar(window, cx);
+                                        })),
+                                )
+                            })
+                            .children(prompts.into_iter().enumerate().map(|(index, (label, text))| {
+                                Button::new(SharedString::from(format!("quick-prompt-{index}")))
                                     .w_full()
-                                    .gap_1()
-                                    .pt_1()
-                                    .child(
-                                        Button::new("quick-prompt-1")
-                                            .small()
-                                            .outline()
-                                            .label(p1_lbl)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.send_agent_prompt(
-                                                    Some(p1_txt.into()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("quick-prompt-2")
-                                            .small()
-                                            .outline()
-                                            .label(p2_lbl)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.send_agent_prompt(
-                                                    Some(p2_txt.into()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("quick-prompt-3")
-                                            .small()
-                                            .outline()
-                                            .label(p3_lbl)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.send_agent_prompt(
-                                                    Some(p3_txt.into()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
+                                    .small()
+                                    .outline()
+                                    .label(label)
+                                    .tooltip(format!("Send to {}", selected.display_name()))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.send_agent_prompt(Some(text.into()), window, cx);
+                                    }))
                             })),
                     )
                     .into_any_element()
@@ -11019,8 +11028,9 @@ impl BrowserApp {
             .when(tools.is_empty(), |this| {
                 this.child(
                     div()
-                        .py_8()
-                        .px_4()
+                        .py_2()
+                        .px_2()
+                        .flex_none()
                         .flex()
                         .flex_col()
                         .items_center()
@@ -11035,7 +11045,13 @@ impl BrowserApp {
                                 .text_sm()
                                 .font_medium()
                                 .text_color(theme.foreground)
-                                .child(if tab.is_some_and(TabState::needs_site_access) {
+                                .child(if is_inprivate_tab {
+                                    "InPrivate tab"
+                                } else if is_new_tab {
+                                    "Open a page to find tools"
+                                } else if tab.is_some_and(|t| t.creation_error.is_some()) {
+                                    "Page unavailable"
+                                } else if tab.is_some_and(TabState::needs_site_access) {
                                     "Enable site tools on the page"
                                 } else if tab.is_some_and(|t| t.loading) {
                                     "Checking for site tools…"
@@ -11048,15 +11064,35 @@ impl BrowserApp {
                                 .text_xs()
                                 .text_center()
                                 .text_color(theme.muted_foreground)
-                                .child(if tab.is_some_and(TabState::needs_site_access) {
-                                    "Open Site tools in this tab and choose the access you need. Tools appear here automatically. Reloading may end access."
-                                } else if is_inprivate_tab {
+                                .child(if is_inprivate_tab {
                                     "InPrivate tabs are excluded from the MCP server."
+                                } else if is_new_tab {
+                                    "Sites with WebMCP support list their tools here. Try the built-in test page to see how they work."
+                                } else if tab.is_some_and(|t| t.creation_error.is_some()) {
+                                    "Reload the page to try again."
+                                } else if tab.is_some_and(|t| t.loading) {
+                                    "Tools appear here as the page registers them."
+                                } else if tab.is_some_and(TabState::needs_site_access) {
+                                    "Open Site tools in this tab and choose the access you need. Tools appear here automatically. Reloading may end access."
                                 } else {
                                     "Some pages require you to enable site tools first. Check the page before creating custom tools."
                                 }),
                         )
-                        .when(!is_new_tab && !is_inprivate_tab && !tab.is_some_and(|t| t.loading || t.needs_site_access()), |d| {
+                        .when(is_new_tab && !is_inprivate_tab, |d| {
+                            d.child(
+                                Button::new("tools-open-test-page")
+                                    .small()
+                                    .outline()
+                                    .icon(IconName::Compass)
+                                    .label("Open WebMCP test page")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.navigate_active_to(&this.playground_url.clone(), window, cx);
+                                    })),
+                            )
+                        })
+                        .when(tab.is_some_and(|t| {
+                            t.can_attach() && t.creation_error.is_none() && !t.loading && !t.needs_site_access()
+                        }), |d| {
                             d.child(
                                 div().pt_2().child(
                                     Button::new("btn-generate-custom-tools")
@@ -15645,6 +15681,33 @@ mod tests {
         );
         assert_eq!(origin_from_url("mcpbrowser://newtab"), "mcpbrowser://newtab");
         assert_eq!(origin_from_url("about:blank"), "");
+    }
+
+    #[::core::prelude::v1::test]
+    fn quick_prompts_match_the_active_page_and_available_tools() {
+        let mut tab = TabState::new(TabId(10), NEW_TAB_URL.into());
+        assert!(tab.agent_starters(false).is_empty());
+        assert_eq!(tab.agent_starters(true).len(), 1);
+        tab.url = "https://example.test/".into();
+        tab.loading = true;
+        assert!(tab.agent_starters(false).is_empty());
+        tab.loading = false;
+        tab.creation_error = Some("failed".into());
+        assert!(tab.agent_starters(false).is_empty());
+        tab.creation_error = None;
+        assert_eq!(tab.agent_starters(false).len(), 2);
+        tab.tools.push(serde_json::from_value(serde_json::json!({
+            "name": "example", "description": "test", "source": "imperativeDocument",
+            "inputSchema": {"type":"object"}
+        })).unwrap());
+        let has_read_only_prompt = |tab: &TabState| {
+            tab.agent_starters(false).iter().any(|(label, _)| label.contains("read-only"))
+        };
+        assert!(!has_read_only_prompt(&tab));
+        tab.tools[0].annotations.read_only_hint = Some(true);
+        assert!(has_read_only_prompt(&tab));
+        tab.is_inprivate = true;
+        assert!(tab.agent_starters(true).is_empty());
     }
 
     #[::core::prelude::v1::test]
