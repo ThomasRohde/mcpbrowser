@@ -24,10 +24,15 @@ pub fn is_png_favicon(bytes: &[u8]) -> bool {
 /// The URL prefixes under which Chromium may have stored pages of `host`.
 /// `host` has no `www.` prefix (see the app's `favorites::host_of`).
 fn page_prefixes(host: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(4);
+    let mut out = Vec::with_capacity(6);
     for scheme in ["https", "http"] {
         out.push(format!("{scheme}://{host}/"));
         out.push(format!("{scheme}://www.{host}/"));
+    }
+    // Pages on a non-default port (for example `http://localhost:8080/`). The `:`
+    // keeps the match on the host boundary.
+    for scheme in ["https", "http"] {
+        out.push(format!("{scheme}://{host}:"));
     }
     out
 }
@@ -172,12 +177,15 @@ mod tests {
         add(&conn, "https://docs.rs/tokio", 5, 48, &png(5));
         add(&conn, "http://plain.example/", 6, 16, b"GIF89a");
         add(&conn, "https://github.community/", 7, 16, &png(7));
+        add(&conn, "http://localhost:8080/app", 8, 16, &png(8));
+        add(&conn, "http://localhost.example/", 9, 16, &png(9));
 
         let hosts = vec![
             "github.com".to_string(),
             "docs.rs".to_string(),
             "plain.example".to_string(),
             "missing.example".to_string(),
+            "localhost".to_string(),
         ];
         let icons = read_favicons_from_connection(&conn, &hosts).unwrap();
         // https://github.com/ matches first; 32 px wins over 64 px.
@@ -187,6 +195,8 @@ mod tests {
         // Not a PNG.
         assert!(!icons.contains_key("plain.example"));
         assert!(!icons.contains_key("missing.example"));
+        // A non-default port matches; another host with the same start does not.
+        assert_eq!(icons.get("localhost"), Some(&png(8)));
     }
 
     #[test]
