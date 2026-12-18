@@ -23,6 +23,7 @@ const text = (id,copy) => ({action:"add",type:"text",id,props:{text:copy}});
 const change = (id,text) => ({action:"update",id,props:{text}});
 async function open(page) {
   await page.goto("./");
+  await click(page,"New canvas");
   await expect(page.locator("#save")).toHaveText("Saved locally");
 }
 

@@ -60,6 +60,7 @@ async function save(p,button) {
 
 test.beforeEach(async({page})=>{
   await page.goto("./");
+  await click(page,"New canvas");
   await expect(page.locator("#save")).toHaveText("Saved locally");
 });
 
@@ -350,6 +351,8 @@ test("opening a link starts Present and Escape returns to the same editable docu
   await expect(editor(linked)).toBeVisible();
   await editor(linked).press("Escape");
   await linked.goto("./");
+  await expect(linked.locator("#home")).toBeVisible();
+  await linked.goto(url);
   await expectPresent(linked);
   await linked.getByRole("combobox",{name:"Passenger demand"}).focus();
   await escapeToEditor(linked);
@@ -369,6 +372,6 @@ test("a missing local document never silently shows a different saved canvas",as
   await p.goto("about:blank");
   await p.goto("./#doc=unavailable");
   await expect(p.getByRole("status").filter({hasText:"No saved canvas"})).toBeVisible();
-  await expect(p.locator("#welcome")).toBeVisible();
+  await expect(p.locator("#home")).toBeVisible();
   await expect(block(p,"profit")).toHaveCount(0);
 });

@@ -444,7 +444,7 @@ async function arrange(ui, action) {
 }
 
 function shortcuts(ui,e) {
-  if (e.defaultPrevented || e.isComposing || $("dialog[open]")) return;
+  if (ui.s.atHome || e.defaultPrevented || e.isComposing || $("dialog[open]")) return;
   if (ui.preview) { if (e.key === "Escape") ui.command("dismiss"); return; }
   const key = e.key.toLowerCase();
   const mod = e.ctrlKey || e.metaKey;

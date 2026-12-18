@@ -6,7 +6,13 @@ Make a page with live numbers, a spatial board or a story. A human and a connect
 
 From the repository root with Node 24 or newer, run `node tests/canvas/server.mjs` and open [Canvas on loopback](http://127.0.0.1:4178/canvas/). The server exposes just the public site. Any static server can serve `site/` without a build or package install. Use HTTPS or loopback. Opening the editor directly as a file will not work.
 
-![Start writing, sketch, import data or choose an illustrated example](screenshots/gallery.png)
+## Start on Canvas home
+
+The [Canvas home page](https://thomasrohde.github.io/mcpbrowser/canvas/) opens even when you have saved canvases. Try changing the one-way fare on **The island line**. The passengers and annual profit update immediately. **Open full model** creates a copy with your chosen fare. Trying the slider or visiting the page alone leaves your library unchanged.
+
+Choose **New canvas** to write, sketch or import data. **Import JSON** opens a copy of an exported document. Choose **Your canvases** to continue a saved file. From the editor, use **Canvas → Home** to return here.
+
+![Canvas home with a working ferry model and five more illustrated examples](screenshots/gallery.png)
 
 ## Open a link
 
@@ -14,7 +20,7 @@ Canvas opens links to examples and saved documents in **Present**. Press **Esc**
 
 ![The ferry budget in Present with the Exit button below the document](screenshots/link-presentation.png)
 
-Opening Canvas without a fragment resumes the last saved document. Blank pages, recovered drafts and items opened from the in-app gallery or file menu start in the editor. Append `&mode=edit` to an example or document fragment to open directly in the editor.
+An address with no fragment opens Canvas home. A restored tab or bookmark with `#doc=` still opens that document. Examples on the home page open in Present. Blank pages, recovered drafts and items opened from the editor’s gallery or file menu start in the editor. Append `&mode=edit` to an example or document fragment to open directly in the editor.
 
 ## Try a handoff
 

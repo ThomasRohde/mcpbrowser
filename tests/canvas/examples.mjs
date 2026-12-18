@@ -24,7 +24,7 @@ try {
     await (await result).saveAs(path);
   }
   await page.goto(base);
-  await expect(page.locator("#save")).toHaveText("Saved locally");
+  await expect(page.locator("#home")).toBeVisible();
   for (const example of [...GALLERY,"island-line","night-trains","harbour-roast","northstar"]) {
     const imported=typeof example==="string";
     const stem=imported ? (["island-line","night-trains"].includes(example) ? example+"-handoff" : example) : example.id;

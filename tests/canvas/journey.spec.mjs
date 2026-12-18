@@ -337,7 +337,7 @@ const stored=(page,id)=>page.evaluate(async id=>(await import("./js/store.js")).
 test("upgrade in place with unchanged source until first write, old undo and later formulas intact",async({page,context})=>{
   await install(context);
   await legacy(page);
-  await open(page);
+  await page.goto("./#doc=c_old");
   await expect(block(page,"old")).toContainText("{{Customer}}");
   await expect(block(page,"rate")).toContainText("=account");
   await expect(page.locator("#custom")).toHaveText("");
@@ -367,7 +367,7 @@ test("upgrade in place with unchanged source until first write, old undo and lat
 
 test("incompatible legacy content stays downloadable without blocking the other documents",async({page})=>{
   await legacy(page,true);
-  await open(page);
+  await page.goto("./#doc=c_bigger");
   await expect(page.getByRole("dialog",{name:"Original canvas kept"})).toContainText("Long series");
   const wait=page.waitForEvent("download");
   await click(page,"Download original JSON");
@@ -377,6 +377,8 @@ test("incompatible legacy content stays downloadable without blocking the other 
   expect(data.canvas.blocks[0].props.series[0].values).toHaveLength(1001);
   expect((await stored(page,"c_bigger")).updatedAt).toBe(200);
   await click(page,"Close");
+  await expect(page.locator("#home")).toBeVisible();
+  await page.goto("./#doc=c_old");
   await expect(block(page,"old")).toContainText("{{Customer}}");
 });
 

@@ -9,6 +9,7 @@ import { bindPanels } from "./panels.js";
 import { exportMenu, files, gallery, help, palette, pickFile, welcome } from "./library.js";
 import { buildTools, registerTools } from "./tools.js";
 import { GALLERY } from "./gallery.js";
+import { home } from "./home.js";
 
 const s = new Session();
 const stage = $("#stage"), page = $("#page"), title = $("#title");
@@ -21,6 +22,7 @@ const ui = {
 
 function saveStatus() {
   const status = $("#save");
+  if (s.atHome) { status.textContent = ""; return; }
   const draft = ui.inline?.dirty || ui.formDrafts.size || ui.noteDrafts.size || (document.activeElement===title && title.value!==s.doc?.title);
   status.toggleAttribute("data-draft",!!draft);
   status.textContent = draft ? (ui.inline?.backedUp ? "Draft in this tab" : "Unsaved draft") : "Saved locally";
@@ -79,7 +81,7 @@ function sync() {
   document.body.classList.toggle("previewing",!!ui.preview);
   saveStatus();
   if (document.activeElement !== title) title.value = d.title;
-  document.title = d.title + " · WebMCP Canvas";
+  document.title = s.atHome ? "WebMCP Canvas" : d.title + " · WebMCP Canvas";
   requestAnimationFrame(()=>{positionTools(ui); renderPins();});
 }
 
@@ -171,7 +173,8 @@ function render(event = {}) {
   const was = ui.committed;
   const doc = ui.preview?.draft || s.doc;
   const empty = !doc.blocks.length;
-  $("#welcome").hidden = !empty;
+  $("#home").hidden = !s.atHome;
+  $("#welcome").hidden = !empty || s.atHome;
   $("#sheet").hidden = empty;
   $("#sheet").style.maxWidth = doc.theme.maxWidth+"px";
   $("#sheet").style.zoom = ui.mode === "present" ? 1 : ui.zoom;
@@ -195,19 +198,29 @@ function render(event = {}) {
 }
 
 function onChange(event) {
-  if (event.opened) {
+  // An agent can turn the unsaved starting revision into a document with
+  // a first edit, proposal or snapshot, without issuing canvas_create.
+  const leavingHome = ui.mode === "home" && !s.atHome;
+  if (event.opened || leavingHome) {
     $("#toast").hidden = true;
     $("#top .space").textContent = "";
-    history.replaceState(null,"","#doc="+encodeURIComponent(s.doc.id));
+    if (s.atHome) {
+      if (location.hash) history.replaceState(null,"",location.pathname+location.search);
+      home(ui);
+    } else {
+      const link = "#doc="+encodeURIComponent(s.doc.id);
+      if (leavingHome && !location.hash) history.pushState(null,"",link);
+      else history.replaceState(null,"",link);
+    }
     ui.selection.clear();
     ui.savedDrafts ??= new Map();
     let drafts = ui.savedDrafts.get(s.doc.id);
     if (!drafts) {
       drafts = {formDrafts:new Map(),noteDrafts:new Map()};
-      ui.savedDrafts.set(s.doc.id,drafts);
+      if (!s.atHome) ui.savedDrafts.set(s.doc.id,drafts);
     }
     Object.assign(ui,drafts);
-    Object.assign(ui,{ focused:null,region:null,highlight:null,point:null,inline:null,mode:"edit",frame:0,zoom:1,beforeDrawing:null,tables:Object.create(null),preview:null });
+    Object.assign(ui,{ focused:null,region:null,highlight:null,point:null,inline:null,mode:s.atHome?"home":"edit",frame:0,zoom:1,beforeDrawing:null,tables:Object.create(null),preview:null });
     page.replaceChildren();
     ui.closePanel();
     ui.setDrawing(false);
@@ -221,13 +234,13 @@ function onChange(event) {
     toast("Page changed. Review the latest version.");
   }
   if (event.proposal) activity("New proposal · " + event.proposal.summary);
-  if (event.library) {
+  if (event.library && !leavingHome) {
     if (ui.preview && !s.pending.some(p=>p.id === ui.preview.id)) dismiss();
     sync();
     ui.refreshPanel();
   } else {
     render(event);
-    if (event.opened) ui.recover();
+    if (event.opened && !s.atHome) ui.recover();
   }
 }
 
@@ -437,7 +450,7 @@ async function openLink(initial) {
   const params = new URLSearchParams(location.hash.slice(1));
   const example = GALLERY.find(g=>g.id === params.get("example"));
   const id = params.get("doc");
-  if (!initial && !params.has("example") && !id && location.hash) return;
+  if (!initial && !params.has("example") && !id && location.hash && location.hash !== "#home") return;
   if (!initial) await ui.finish();
   try {
     if (example) await s.create(null,example);
@@ -445,7 +458,7 @@ async function openLink(initial) {
     else if (id) await s.open(id);
     else await s.start();
   } catch (error) {
-    if (!s.doc) await s.create();
+    if (!s.doc || s.atHome) await s.start();
     else history.replaceState(null,"","#doc="+encodeURIComponent(s.doc.id));
     toast(error);
     return;

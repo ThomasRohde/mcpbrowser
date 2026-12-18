@@ -116,6 +116,7 @@ function selectCanvas(ui, {ids, reveal = true, openEditor = false}) {
   if (ui.s.editing() || ui.preview || ui.drawing || document.querySelector("dialog[open]") ||
       document.activeElement?.matches("input,textarea,select,[contenteditable=true]"))
     throw Error("Finish the current input, drawing or review before changing the selection.");
+  if (ui.s.atHome) throw Error("The welcome page has no selection. Create, open or edit a canvas first.");
   if (ui.mode !== "edit") {
     if (!openEditor) throw Error("Selection needs the editor. Use canvas_scroll or pass openEditor:true to leave Present or Focus.");
     ui.enterEditor();
@@ -134,6 +135,7 @@ function context(ui, recent) {
   return {
     id: doc.id, title: doc.title, revision: s.revision, count: doc.blocks.length,
     mode: ui.mode, reviewOnly: s.reviewOnly, viewport: viewport(ui),
+    ...(s.atHome && {start:"This is a fresh, unsaved canvas. Apply an edit to start here, or use canvas_files and canvas_open for a saved document."}),
     selected: selected.slice(0,50).map(b => ({ id:b.id, type:b.type, summary:blockSummary(b) })),
     focused: ui.focused, editing: s.editing(), highlight: ui.inline?.dirty ? null : ui.highlight, point: ui.point, region: ui.region,
     notes: open.slice(0,10).map(t => ({id:t.id,target:t.target,text:t.text.slice(0,300),quote:t.quote,region:t.region})), openNotes: open.length,
@@ -293,7 +295,7 @@ export function buildTools(ui, ready) {
     tool("canvas_files", "List local canvases, gallery examples and snapshots of this canvas, or pass snapshot to compare it with the current document.",
       { snapshot:string("Snapshot id to compare") }, [], true, a => s.run(async () => a.snapshot ?
         {revision:s.revision,diff:diffContent(await s.snapshotContent(a.snapshot),s.doc)} :
-        {open:s.doc.id,revision:s.revision,canvases:await s.list(),snapshots:(await s.snapshots()).map(({id,name,at})=>({id,name,at})),examples:GALLERY.map(({id,title})=>({id,title}))})),
+        {open:s.atHome ? null : s.doc.id,revision:s.revision,canvases:await s.list(),snapshots:(await s.snapshots()).map(({id,name,at})=>({id,name,at})),examples:GALLERY.map(({id,title})=>({id,title}))})),
     tool("canvas_create", "Create and open a blank page, a gallery example copy, or an imported JSON copy. Originals stay intact.",
       {title:string("New title"),example:string("Gallery id"),json:{description:"Portable JSON object or string with title, theme and blocks."}}, [],false,
       a => {

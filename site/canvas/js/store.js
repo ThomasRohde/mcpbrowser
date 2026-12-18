@@ -80,18 +80,27 @@ export class StaleError extends Error {
   }
 }
 
+// Only a fresh home revision supplies an initial document. Add it in the
+// same transaction as the first write. A collision must never overwrite
+// another tab's work, and a failed write must never leave a blank file.
+function currentDoc(tx, id, initial) {
+  const docs = tx.objectStore("docs");
+  if (initial) docs.add(initial);
+  return docs.get(id);
+}
+
 /**
  * Save a doc and append its change record in one transaction. Fails with
  * StaleError, and writes nothing, if the stored doc is gone or its updatedAt
  * is no longer `baseUpdatedAt`. `onSeq(seq, doc)` runs once the change has its sequence
  * number, before the doc is written, so undo/redo stacks can reference it.
  */
-export async function commit(doc, change, baseUpdatedAt, onSeq, proposal) {
+export async function commit(doc, change, baseUpdatedAt, onSeq, proposal, initial) {
   const db = await open();
   const tx = db.transaction(["docs", "changes", "proposals"], "readwrite");
   let seq = null;
   let stale = false;
-  const check = tx.objectStore("docs").get(doc.id);
+  const check = currentDoc(tx, doc.id, initial);
   check.onsuccess = () => {
     const cur = check.result;
     // A missing doc was deleted in another tab: never recreate it here.
@@ -154,10 +163,10 @@ export async function listChanges(docId, limit = 50) {
   return out;
 }
 
-async function addAtRevision(store, record, updatedAt) {
+async function addAtRevision(store, record, updatedAt, initial) {
   const db = await open();
   const tx = db.transaction(["docs", store], "readwrite");
-  const req = tx.objectStore("docs").get(record.docId);
+  const req = currentDoc(tx, record.docId, initial);
   let stale = false;
   req.onsuccess = () => {
     if (!req.result || req.result.updatedAt !== updatedAt) {
@@ -169,8 +178,8 @@ async function addAtRevision(store, record, updatedAt) {
   catch (err) { if (stale) throw new StaleError(); throw err; }
 }
 
-export const addSnapshot = (snap, base) => addAtRevision("snapshots", snap, base);
-export const addProposal = (item) => addAtRevision("proposals", item, item.base);
+export const addSnapshot = (snap, base, initial) => addAtRevision("snapshots", snap, base, initial);
+export const addProposal = (item, initial) => addAtRevision("proposals", item, item.base, initial);
 export const rejectProposal = (id) => run(["proposals"], "readwrite", tx => tx.objectStore("proposals").delete(id));
 
 // The host supplies no persistent agent identity. Only the creation response

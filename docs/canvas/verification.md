@@ -28,11 +28,13 @@ On Windows the browser suite uses installed Chrome by default. To repeat in Edge
 | Check | Observed result |
 | --- | --- |
 | Node 25.9.0 | 40 passed. Expressions, transactions, migrations, limits, reference remapping, the gallery, agent handoffs and public examples. |
-| Chrome | 80 Playwright tests passed. Presentation links, direct editing, rendering, storage, the page tool contract, responsive layouts and offline files. |
-| Edge | The same 80 tests passed. |
+| Chrome | 90 Playwright tests passed. Welcome page, presentation links, direct editing, rendering, storage, the page tool contract, responsive layouts and offline files. |
+| Edge | The same 90 tests passed. |
 | MCP Browser and WebView2 | 14 tools discovered through the actual stdio bridge. Rebuilt all six examples from blank documents and completed the handoff below. |
 | ChatGPT in-app browser | Native discovery and invocation of page tools, round trip between UI and agent, proposal, selective revert, reopen, export and a separate chart selection test. |
 | Downloaded artifacts | All six gallery files, two agent handoffs, Harbour Roast and Northstar Robotics opened offline via `file:`. All block counts matched the editable files, with no error blocks. The two handoffs responded to input changes. |
+
+The [startup tests](../../tests/canvas/startup.spec.mjs) exercise the Pages root and the exact path used for fresh desktop starts. They save a private report, revisit both entry points, check that the report stays closed and reopen it deliberately. They also cover the live fare slider, independent tabs, Back and Forward, importing JSON, the first agent edit, proposals, snapshots and a forced storage failure. The first-write retry must save one document and one change. The v1.12.0 Windows portable build also passed the local WebView2 journey with a previously saved model.
 
 The browser tests include ordinary UI paths without any agent and a **test-only** registration harness in [contract.mjs](../../tests/canvas/contract.mjs). It captures the public descriptors so tests can interleave calls, UI input, navigation and injected failures. Only the two host checks below establish native WebMCP behavior.
 
