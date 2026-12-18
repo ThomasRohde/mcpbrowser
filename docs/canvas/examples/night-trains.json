@@ -1,0 +1,301 @@
+{
+  "format": "webmcp-canvas",
+  "version": 2,
+  "exportedAt": "2026-12-18T08:48:30.951Z",
+  "canvas": {
+    "title": "Night trains",
+    "theme": {
+      "mode": "dark",
+      "accent": "#74dfcf",
+      "background": "#0a1626",
+      "surface": "#11273b",
+      "text": "#f7f3e7",
+      "font": "sans",
+      "radius": 10,
+      "maxWidth": 1040,
+      "density": "compact"
+    },
+    "css": "",
+    "blocks": [
+      {
+        "id": "departure",
+        "type": "heading",
+        "parent": "",
+        "props": {
+          "text": "Will the sleeper pay for itself?",
+          "level": 1,
+          "eyebrow": "NIGHT TRAINS   /   22.40 DEPARTURE   /   SYNTHETIC DATA"
+        },
+        "span": 12,
+        "style": {
+          "font": "serif"
+        }
+      },
+      {
+        "id": "passengers",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "Passengers · 300 berths",
+          "kind": "slider",
+          "unit": "",
+          "value": 240,
+          "min": 0,
+          "max": 300,
+          "step": 1
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "fare",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "Average fare",
+          "kind": "slider",
+          "unit": " €",
+          "value": 80,
+          "min": 30,
+          "max": 150,
+          "step": 1
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "trainCost",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "Cost per departure",
+          "kind": "slider",
+          "unit": " €",
+          "value": 16000,
+          "min": 8000,
+          "max": 26000,
+          "step": 250
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "revenue",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=passengers * fare",
+          "format": "eur",
+          "prefix": "",
+          "suffix": "",
+          "label": "Ticket revenue",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 3,
+        "style": {}
+      },
+      {
+        "id": "profit",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=revenue - trainCost",
+          "format": "eur",
+          "prefix": "",
+          "suffix": "",
+          "label": "Operating profit",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 3,
+        "style": {}
+      },
+      {
+        "id": "breakEven",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=CEIL(trainCost / fare)",
+          "format": "integer",
+          "prefix": "",
+          "suffix": "",
+          "label": "Break-even riders",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 3,
+        "style": {}
+      },
+      {
+        "id": "occupancy",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=passengers / 300",
+          "format": "percent",
+          "prefix": "",
+          "suffix": "",
+          "label": "Berths sold",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 3,
+        "style": {}
+      },
+      {
+        "id": "sensitivity",
+        "type": "chart",
+        "parent": "",
+        "props": {
+          "kind": "bar",
+          "title": "Same passengers, three fares",
+          "labels": [
+            "€10 lower",
+            "Selected fare",
+            "€10 higher"
+          ],
+          "source": "",
+          "x": "",
+          "y": [],
+          "target": "",
+          "aggregate": "none",
+          "series": [
+            {
+              "name": "Revenue",
+              "color": "#74dfcf",
+              "values": [
+                "=revenue - 10 * passengers",
+                "=revenue",
+                "=revenue + 10 * passengers"
+              ]
+            },
+            {
+              "name": "Train cost",
+              "color": "#a9bdda",
+              "values": [
+                "=trainCost",
+                "=trainCost",
+                "=trainCost"
+              ]
+            },
+            {
+              "name": "Profit",
+              "color": "#ffbd75",
+              "values": [
+                "=profit - 10 * passengers",
+                "=profit",
+                "=profit + 10 * passengers"
+              ]
+            }
+          ],
+          "height": 218,
+          "unit": " €"
+        },
+        "span": 7,
+        "style": {}
+      },
+      {
+        "id": "explanation",
+        "type": "text",
+        "parent": "",
+        "props": {
+          "text": "## Reading tonight's train\n\nEach rider pays **€{{fare}}**. The train costs the same to run whether empty or full. Moving the fare by €10 changes profit by **€{{10 * passengers}}** at this passenger count.\n\n{{IF(breakEven > 300, 'Even a sold-out train loses money at this fare.', IF(profit < 0, 'More bookings could still cover the cost.', 'Ticket sales cover the departure.'))}} At full capacity, revenue would be **€{{300 * fare}}**."
+        },
+        "span": 5,
+        "style": {
+          "padding": "md"
+        }
+      },
+      {
+        "id": "fareCut",
+        "type": "heading",
+        "parent": "",
+        "props": {
+          "text": "Can a €{{fare - 10}} fare still earn €3,200?",
+          "level": 2,
+          "eyebrow": "€10 FARE CUT   /   FIXED PROFIT TARGET"
+        },
+        "span": 12,
+        "style": {
+          "font": "serif"
+        }
+      },
+      {
+        "id": "ridersNeeded",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=CEIL((trainCost + 3200) / (fare - 10))",
+          "format": "integer",
+          "prefix": "",
+          "suffix": "",
+          "label": "Minimum riders",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "extraRiders",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=MAX(0, ridersNeeded - passengers)",
+          "format": "integer",
+          "prefix": "",
+          "suffix": "",
+          "label": "Extra riders needed",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "soldOutProfit",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=300 * (fare - 10) - trainCost",
+          "format": "eur",
+          "prefix": "",
+          "suffix": "",
+          "label": "Profit if sold out",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "fareProof",
+        "type": "text",
+        "parent": "",
+        "props": {
+          "text": "**{{IF(ridersNeeded <= 300, 'Within capacity', 'Over capacity')}}.** With 300 berths, the train {{IF(ridersNeeded <= 300, 'would have', 'would need')}} **{{ABS(300 - ridersNeeded)}} {{IF(ABS(300 - ridersNeeded) == 1, 'berth', 'berths')}} {{IF(ridersNeeded <= 300, 'to spare', 'more')}}**. Profit at €{{fare - 10}} per ticket rises from €{{(ridersNeeded - 1) * (fare - 10) - trainCost}} with {{ridersNeeded - 1}} riders to **€{{ridersNeeded * (fare - 10) - trainCost}} with {{ridersNeeded}}**."
+        },
+        "span": 12,
+        "style": {}
+      }
+    ],
+    "threads": [
+      {
+        "id": "n_7d41323e503f",
+        "text": "If we cut the fare from €80 to €70 and keep train cost at €16,000, how many more than 240 riders do we need to preserve at least €3,200 profit? Could you show that minimum in the model and check it against the 300-berth limit?",
+        "target": "sensitivity",
+        "actor": "agent",
+        "at": 1797583408146,
+        "resolved": true,
+        "replies": [
+          {
+            "actor": "agent",
+            "text": "At €70, we need 275 riders, 35 more than 240. That leaves 25 of the 300 berths free. With a €16,000 departure cost, 274 riders earn €3,180 in profit and 275 earn €3,250. The section below the chart recalculates the minimum and capacity for a €10 fare cut as you adjust the sliders. I also checked the boundary. A €64 ticket requires all 300 berths and €63 would require 305.",
+            "at": 1797583589215
+          }
+        ]
+      }
+    ]
+  }
+}

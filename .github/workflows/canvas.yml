@@ -1,0 +1,32 @@
+name: Canvas
+
+on:
+  pull_request:
+    paths:
+      - "site/canvas/**"
+      - "tests/canvas/**"
+      - "docs/canvas/examples/**"
+      - ".github/workflows/canvas.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  canvas:
+    name: Canvas model and browser journeys
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: tests/canvas
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tests/canvas/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npx playwright install --with-deps chromium
+      - run: npm run browser -- --reporter=list

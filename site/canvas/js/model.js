@@ -2,10 +2,12 @@
 // Everything an agent sends passes through these functions before it touches
 // the page, so the renderer only ever sees clean, typed data.
 
-const ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
+import { VISUAL_TYPES } from "./visuals.js";
+
+export const ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
 
 export function newId(prefix = "b") {
-  return `${prefix}_${Math.random().toString(36).slice(2, 7)}${Date.now().toString(36).slice(-3)}`;
+  return `${prefix}_${crypto.randomUUID().slice(0, 13).replace("-", "")}`;
 }
 
 export const clone = (v) => (v === undefined ? undefined : structuredClone(v));
@@ -43,7 +45,9 @@ function strArr(v, name) {
 
 function numArr(v, name) {
   if (!Array.isArray(v)) throw new Error(`'${name}' must be an array of numbers.`);
+  if (v.length > 1000) throw Error("Chart series cannot exceed 1000 values.");
   return v.map((x, i) => {
+    if (typeof x === "string" && x.startsWith("=")) return x;
     const n = Number(x);
     if (!Number.isFinite(n)) throw new Error(`'${name}[${i}]' is not a number.`);
     return n;
@@ -57,15 +61,15 @@ export function safeUrl(v, { allowData = false, name = "url", allowSameOrigin = 
   if (allowData && /^data:image\/(png|jpe?g|gif|webp|svg\+xml)[;,]/i.test(s)) return s;
   let u;
   try {
-    u = new URL(s, location.href);
+    u = new URL(s);
   } catch {
     throw new Error(`'${name}' is not a valid URL.`);
   }
   const local = u.hostname === "localhost" || u.hostname === "127.0.0.1";
-  if (u.protocol !== "https:" && !(u.protocol === "http:" && local)) {
+  if (u.username || u.password || (u.protocol !== "https:" && !(u.protocol === "http:" && local))) {
     throw new Error(`'${name}' must be an https:// URL.`);
   }
-  if (!allowSameOrigin && u.origin === location.origin) {
+  if (!allowSameOrigin && u.origin === globalThis.location?.origin) {
     throw new Error(`'${name}' must not point at this site.`);
   }
   return u.href;
@@ -73,7 +77,9 @@ export function safeUrl(v, { allowData = false, name = "url", allowSameOrigin = 
 
 export function isColor(v) {
   const s = String(v);
-  return !/url\s*\(|[;{}<>]/i.test(s) && CSS.supports("color", s);
+  if (globalThis.CSS && s.length <= 256 && !/[;{}<>@\\]|(?:url|var|attr|env)\s*\(/i.test(s)) return CSS.supports("color",s);
+  if (s.length > 100 || !/^(?:#[\da-f]{3,8}|[a-z]+|(?:rgba?|hsla?|oklch|oklab)\([. +,%/\d-]+\))$/i.test(s)) return false;
+  return globalThis.CSS ? CSS.supports("color", s) : /^(?:#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})|transparent|white|black|red|blue|green|(?:rgba?|hsla?|oklch|oklab)\(.*\))$/i.test(s);
 }
 
 function color(v, name) {
@@ -87,6 +93,47 @@ function color(v, name) {
 // ---------------------------------------------------------------------------
 
 export const BLOCK_TYPES = {
+  ...VISUAL_TYPES,
+  group: {
+    summary: "A section or spatial board. Nest other blocks using their parent field. A top-level frame is a slide.",
+    props: { title: "optional visible heading", layout: "grid | board", frame: "boolean" },
+    example: { title: "New section", layout: "grid", frame: false },
+    normalize: (p) => ({ title: str(p.title), layout: oneOf(p.layout, ["grid", "board"], "grid", "layout"), frame: bool(p.frame) }),
+  },
+  control: {
+    summary: "Live input. Reference its id in a formula or filter.",
+    props: { label: "string", kind: "slider | number | select | toggle | date", value: "number, boolean, ISO date or selected string", min: "number", max: "number", step: "positive number", options: "string[] for select", unit: "suffix" },
+    example: { label: "Visitors", kind: "slider", value: 40, min: 0, max: 100, step: 1 },
+    normalize: (p) => {
+      const kind = oneOf(p.kind, ["slider", "number", "select", "toggle", "date"], "slider", "kind");
+      const out = { label: str(p.label), kind, unit: str(p.unit) };
+      if (kind === "select") {
+        out.options = strArr(p.options, "options");
+        out.value = str(p.value, out.options[0]);
+        if (!out.options.length || !out.options.includes(out.value)) throw Error("Choose a value from the list of options.");
+      } else if (kind === "toggle") {
+        if (p.value != null && ![true, false, "true", "false"].includes(p.value)) throw Error("Toggle value must be boolean.");
+        out.value = bool(p.value);
+      } else if (kind === "date") {
+        out.value = str(p.value);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(out.value) || !Number.isFinite(Date.parse(out.value)) || new Date(out.value).toISOString().slice(0,10) !== out.value) throw Error("Use a valid YYYY-MM-DD date.");
+      } else {
+        const slider = kind === "slider";
+        const min = num(p.min, slider ? 0 : -1e15, -1e15, 1e15, "min");
+        const max = num(p.max, slider ? 100 : 1e15, -1e15, 1e15, "max");
+        const step = num(p.step, 1, -1e15, 1e15, "step");
+        const value = Number(p.value ?? Math.max(min, Math.min(0, max)));
+        if (min >= max || step <= 0 || !Number.isFinite(value) || value < min || value > max) throw Error("Use min < max, positive step and a numeric value within range.");
+        if (slider) {
+          const steps = (value-min)/step;
+          if (!Number.isFinite(steps) || Math.abs(steps-Math.round(steps)) > 1e-8)
+            throw Error("Slider value must be min plus a whole number of steps. Adjust value or step.");
+        }
+        Object.assign(out, { value, min, max, step });
+      }
+      return out;
+    },
+  },
   heading: {
     summary: "Section heading.",
     props: { text: "string (required)", level: "1 | 2 | 3 (default 2)", eyebrow: "small label above the heading" },
@@ -103,7 +150,7 @@ export const BLOCK_TYPES = {
   image: {
     summary: "Image from an https:// or data:image/ URL.",
     props: { src: "URL (required)", alt: "string", caption: "string", height: "px, 40-1200 (default auto)", fit: "cover | contain" },
-    example: { src: "https://picsum.photos/960/400", alt: "Landscape", caption: "A caption" },
+    example: { src: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 640 160'%3E%3Cpath fill='%23d2e8fc' d='M0 0H640V160H0z'/%3E%3Ccircle fill='%23f8bd4f' cx='438' cy='73' r='45'/%3E%3Cpath fill='%232d5254' d='M0 47L330 140 640 56V160H0Z'/%3E%3C/svg%3E", alt: "A sun setting behind hills", caption: "" },
     normalize: (p) => ({
       src: safeUrl(required(p.src, "src"), { allowData: true, name: "src" }),
       alt: str(p.alt),
@@ -120,37 +167,47 @@ export const BLOCK_TYPES = {
   },
   table: {
     summary: "Data table.",
-    props: { columns: "string[]", rows: "string[][]", caption: "string", striped: "boolean (default true)" },
+    props: { columns: "string[]", rows: "scalar[][]", caption: "string", striped: "boolean", source: "optional table id for a linked view", filter: "row expression, e.g. Region == region", computed: "array of {name,formula}", collapsed: "boolean" },
     example: { columns: ["Name", "Score"], rows: [["Ada", "9"], ["Linus", "7"]] },
     normalize: (p) => {
       if (p.rows !== undefined && !Array.isArray(p.rows)) throw new Error("'rows' must be an array of arrays.");
       return {
         columns: strArr(p.columns, "columns"),
-        rows: (p.rows || []).map((r, i) => strArr(r, `rows[${i}]`)),
+        rows: (p.rows || []).map((r, i) => {
+          if (!Array.isArray(r) || r.length > 128 || r.some(v => !(v == null || typeof v === "string" || typeof v === "boolean" || Number.isFinite(v)))) throw Error("Invalid table row " + i + ". Expected at most 128 scalar cells.");
+          return r.slice();
+        }),
+        source: str(p.source), filter: str(p.filter), collapsed: bool(p.collapsed),
+        computed: (p.computed ?? []).map(c => ({ name: required(c.name, "name"), formula: required(c.formula, "formula") })),
         caption: str(p.caption),
         striped: bool(p.striped, true),
       };
     },
   },
   chart: {
-    summary: "Bar, line or pie chart rendered as SVG. For pie, only the first series is used.",
+    summary: "Chart from inline series or a linked table. For pie only the first series is used.",
     props: {
-      kind: "bar | line | pie (default bar)",
+      kind: "bar | line | pie | area | scatter | stacked",
+      source: "optional table id", x: "label column", y: "value column names, string[]", aggregate: "none | sum | mean | count", target: "optional select control id for click to filter",
       title: "string",
       labels: "string[] (x axis / slice labels)",
-      series: "[{ name: string, values: number[] }]",
+      series: "[{ name, values: (number or =formula)[], color? }]",
       height: "px, 160-600 (default 280)",
       unit: "string appended to values, e.g. '%'",
     },
     example: { kind: "bar", title: "Visitors", labels: ["Mon", "Tue", "Wed"], series: [{ name: "2026", values: [12, 19, 7] }] },
     normalize: (p) => {
-      if (p.series !== undefined && !Array.isArray(p.series)) throw new Error("'series' must be an array.");
+      if (p.series != null && (!Array.isArray(p.series) || p.series.length > 8)) throw Error("Use up to eight series.");
+      if (p.labels?.length > 1000 || p.y?.length > 8) throw Error("Use at most 1000 labels and eight value columns.");
       return {
-        kind: oneOf(p.kind, ["bar", "line", "pie"], "bar", "kind"),
+        kind: oneOf(p.kind, ["bar", "line", "pie", "area", "scatter", "stacked"], "bar", "kind"),
         title: str(p.title),
         labels: strArr(p.labels, "labels"),
+        source: str(p.source), x: str(p.x), y: strArr(p.y, "y"), target: str(p.target),
+        aggregate: oneOf(p.aggregate, ["none", "sum", "mean", "count"], "none", "aggregate"),
         series: (p.series || []).slice(0, 8).map((s, i) => ({
           name: str(s && s.name, `Series ${i + 1}`),
+          color: color(s?.color, "series color"),
           values: numArr(s && s.values, `series[${i}].values`),
         })),
         height: int(p.height, 280, 160, 600, "height"),
@@ -160,10 +217,12 @@ export const BLOCK_TYPES = {
   },
   stat: {
     summary: "Big number with a label, good for KPI rows (use span 3 or 4).",
-    props: { value: "string (required)", label: "string", delta: "string, e.g. '+12%'", trend: "up | down | flat" },
+    props: { value: "string or =expression", format: "plain | number | integer | percent | usd | eur", prefix: "string", suffix: "string", label: "string", delta: "string, e.g. '+12%'", trend: "up | down | flat" },
     example: { value: "42k", label: "Monthly users", delta: "+8%", trend: "up" },
     normalize: (p) => ({
       value: required(p.value, "value"),
+      format: oneOf(p.format, ["plain", "number", "integer", "percent", "usd", "eur"], "plain", "format"),
+      prefix: str(p.prefix), suffix: str(p.suffix),
       label: str(p.label),
       delta: str(p.delta),
       trend: oneOf(p.trend, ["up", "down", "flat"], "flat", "trend"),
@@ -222,6 +281,7 @@ export const BLOCK_TYPES = {
 };
 
 export const STYLE_DOC = {
+  size: "text size in px (10–120)", weight: "100–900", font: "sans | serif | mono | rounded",
   align: "left | center | right",
   background: "CSS color",
   color: "CSS color (text)",
@@ -233,6 +293,9 @@ export const STYLE_DOC = {
 function normalizeStyle(input) {
   const s = input && typeof input === "object" ? input : {};
   const out = {};
+  if (s.size != null) out.size = int(s.size, 16, 10, 120, "size");
+  if (s.weight != null) out.weight = int(s.weight, 400, 100, 900, "weight");
+  if (s.font) out.font = oneOf(s.font, ["sans", "serif", "mono", "rounded"], "sans", "font");
   if (s.align) out.align = oneOf(s.align, ["left", "center", "right"], "left", "style.align");
   if (s.background) out.background = color(s.background, "style.background");
   if (s.color) out.color = color(s.color, "style.color");
@@ -243,17 +306,23 @@ function normalizeStyle(input) {
 }
 
 /** Validate and clean a block. Throws a readable Error on bad input. */
+export function normalizeBox(box) {
+  return { x: int(box.x, 0, 0, 11, "x"), y: int(box.y, 0, 0, 200, "y"), h: int(box.h, 4, 1, 80, "h") };
+}
+
 export function normalizeBlock(input) {
   if (!input || typeof input !== "object") throw new Error("Block must be an object.");
   const def = BLOCK_TYPES[input.type];
-  if (!def) throw new Error(`Unknown block type '${input.type}'. Use one of: ${Object.keys(BLOCK_TYPES).join(", ")}.`);
+  if (typeof input.type !== "string" || !Object.hasOwn(BLOCK_TYPES, input.type)) throw new Error(`Unknown block type '${input.type}'. Use one of: ${Object.keys(BLOCK_TYPES).join(", ")}.`);
   const id = input.id === undefined || input.id === null || input.id === "" ? newId() : String(input.id);
   if (!ID_RE.test(id)) throw new Error("Block 'id' may only use letters, digits, '_' and '-' (max 40).");
   const props = input.props && typeof input.props === "object" ? input.props : {};
   return {
     id,
     type: input.type,
-    props: def.normalize(props),
+    parent: str(input.parent),
+    ...(input.box && { box: normalizeBox(input.box) }),
+    props: { ...def.normalize(props), ...(props.literal === true ? { literal: true } : {}) },
     span: int(input.span, 12, 1, 12, "span"),
     style: normalizeStyle(input.style),
   };
@@ -265,13 +334,13 @@ export function normalizeBlock(input) {
 
 export const DEFAULT_THEME = {
   mode: "light",
-  accent: "#4f46e5",
+  accent: "#3756dd",
   background: "",
   surface: "",
   text: "",
   font: "sans",
-  radius: 12,
-  maxWidth: 960,
+  radius: 10,
+  maxWidth: 1080,
   density: "normal",
 };
 
@@ -302,25 +371,32 @@ export function normalizeTheme(t) {
   };
 }
 
-/**
- * Agent CSS is wrapped in `@scope (#page)` so it can only style the canvas,
- * not the app chrome. We parse it once to make sure it cannot break out of
- * the scope block.
- */
+// Scoping alone doesn't exclude page overlays, global rules or remote URLs.
+const CUSTOM_STYLE = new Set("color background-color font-family font-weight font-style font-size letter-spacing line-height text-align text-transform text-decoration text-decoration-color text-wrap border border-color border-width border-style border-radius padding padding-inline padding-block margin margin-block margin-inline gap".split(" "));
+
 export function normalizeCss(css) {
-  const s = str(css);
-  if (s.length > 50000) throw new Error("CSS is too long (max 50,000 characters).");
-  if (/[<]|@import/i.test(s)) throw new Error("CSS must not contain '<' or @import.");
-  if (!s.trim()) return "";
+  const s = str(css).trim();
+  if (!s) return "";
+  if (s.length > 50000 || /[<>@\\]|\/\*|url\s*\(|var\s*\(|attr\s*\(|!important/i.test(s)) throw Error("Use simple scoped typography, spacing and color rules only.");
+  if (!globalThis.CSSStyleSheet) throw Error("CSS checking requires a browser.");
   const sheet = new CSSStyleSheet();
-  sheet.replaceSync(scopeCss(s));
-  const rules = sheet.cssRules;
-  const ok = rules.length === 1 && rules[0].cssText.trim().startsWith("@scope");
-  if (!ok) throw new Error("CSS has unbalanced braces. It must stay inside the canvas.");
-  return s;
+  sheet.replaceSync(s);
+  if (!sheet.cssRules.length || !s.endsWith("}")) throw Error("Invalid CSS rule.");
+  for (const rule of sheet.cssRules) {
+    if (!rule.selectorText || rule.cssRules?.length || !rule.style.length || /:has\(|::|:host|:scope/i.test(rule.selectorText)) throw Error("Use simple selectors inside the page.");
+    for (const key of rule.style) {
+      if (!CUSTOM_STYLE.has(key) || rule.style.getPropertyPriority(key)) throw Error("Unsupported CSS property " + key + ".");
+    }
+  }
+  return [...sheet.cssRules].map(rule => rule.cssText).join("\n");
 }
 
-export const scopeCss = (css) => (css ? `@scope (#page) {\n${css}\n}` : "");
+// Legacy files keep their original CSS for round-tripping, even if disabled.
+export function scopeCss(css) {
+  if (!css) return "";
+  try { return "@scope (#page) {\n" + normalizeCss(css) + "\n}"; }
+  catch { return ""; }
+}
 
 // ---------------------------------------------------------------------------
 // Documents and positions
@@ -329,6 +405,8 @@ export const scopeCss = (css) => (css ? `@scope (#page) {\n${css}\n}` : "");
 export function newDoc(title = "Untitled canvas") {
   const now = Date.now();
   return {
+    version: 2,
+    threads: [],
     id: newId("c"),
     title: String(title).slice(0, 200) || "Untitled canvas",
     theme: { ...DEFAULT_THEME },
@@ -343,6 +421,7 @@ export function newDoc(title = "Untitled canvas") {
 
 export const publicDoc = (d) => ({
   id: d.id,
+  threads: d.threads,
   title: d.title,
   theme: d.theme,
   css: d.css,
@@ -379,7 +458,7 @@ export function resolvePosition(doc, pos, movingId) {
   return ids.length;
 }
 
-const META_KEYS = ["title", "theme", "css"];
+const META_KEYS = ["title", "theme", "css", "threads"];
 
 /**
  * Apply one operation to `doc` in place and return its inverse.
@@ -419,8 +498,8 @@ export function applyOp(doc, op) {
       return { op: "meta", key: op.key, value: old };
     }
     case "replace": {
-      const old = { title: doc.title, theme: doc.theme, css: doc.css, blocks: doc.blocks };
-      Object.assign(doc, clone(op.value));
+      const old = contentOf(doc);
+      Object.assign(doc, { threads: [] }, clone(op.value));
       return { op: "replace", value: clone(old) };
     }
     default:
@@ -435,6 +514,20 @@ function mergeBack(current, before, after, label, conflicts) {
   const out = { ...current };
   for (const k of new Set([...Object.keys(before || {}), ...Object.keys(after || {})])) {
     if (same(before?.[k], after?.[k])) continue;
+    if (k === "rows" && before.rows?.length === after.rows?.length && current.rows?.length === after.rows?.length &&
+        same(current.columns,after.columns) && same(before.columns,after.columns) && !same(current.rows,after.rows)) {
+      // Row identity is positional. Never revert an edited or reordered row
+      // unless it still matches the complete value written by this change.
+      let kept = 0;
+      out.rows = current.rows.map((row,i)=>{
+        if (same(before.rows[i],after.rows[i])) return row;
+        if (same(row,after.rows[i])) return before.rows[i];
+        kept++;
+        return row;
+      });
+      if (kept) conflicts.push("Kept " + kept + " rows changed after this edit.");
+      continue;
+    }
     if (same(current?.[k], after?.[k])) {
       if (before?.[k] === undefined) delete out[k];
       else out[k] = clone(before[k]);
@@ -448,6 +541,21 @@ function mergeBack(current, before, after, label, conflicts) {
  * revert only undoes what that op changed. Returns null when nothing is left.
  */
 export function rebaseInverse(doc, fwd, inv, conflicts) {
+  if (fwd.op === "replace" && !same(contentOf(doc), fwd.value)) {
+    conflicts.push("The document has changed since replacement. Use a snapshot or make a copy.");
+    return null;
+  }
+  if (fwd.op === "insert") {
+    const cur = doc.blocks.find(b => b.id === inv.id);
+    if (!same(cur, fwd.block) || doc.blocks.some(b => b.parent === inv.id) || doc.threads.some(t => t.target === inv.id)) {
+      conflicts.push("Kept missing, changed or referenced element " + inv.id + ".");
+      return null;
+    }
+  }
+  if (fwd.op === "move" && doc.blocks[fwd.index]?.id !== fwd.id) {
+    conflicts.push("The position of " + fwd.id + " changed again.");
+    return null;
+  }
   if (fwd.op === "update" && inv.op === "update") {
     const cur = doc.blocks.find((b) => b.id === inv.block.id);
     if (!cur) {
@@ -457,14 +565,24 @@ export function rebaseInverse(doc, fwd, inv, conflicts) {
     const before = inv.block;
     const after = fwd.block;
     const block = clone(cur);
-    for (const k of ["type", "span"]) {
+    if (cur.type !== after.type || (before.type !== after.type && !same(cur.props, after.props))) {
+      conflicts.push("Kept changes to " + cur.id + " after type change.");
+      return null;
+    }
+    for (const k of ["type", "span", "parent", "box"]) {
       if (same(before[k], after[k])) continue;
       if (same(cur[k], after[k])) block[k] = before[k];
       else conflicts.push(`${cur.id}.${k} changed again later; kept the newer value.`);
     }
     block.props = mergeBack(cur.props, before.props, after.props, `${cur.id}.props`, conflicts);
     block.style = mergeBack(cur.style, before.style, after.style, `${cur.id}.style`, conflicts);
-    return same(block, cur) ? null : { op: "update", block };
+    if (same(block,cur)) return null;
+    try {
+      return { op:"update", block:normalizeBlock(block) };
+    } catch (error) {
+      conflicts.push("Kept " + cur.id + " because the earlier settings conflict with newer edits. " + error.message);
+      return null;
+    }
   }
   if (fwd.op === "meta" && inv.op === "meta") {
     const cur = doc[inv.key];
@@ -511,7 +629,8 @@ export class Tx {
 /** Compact one-line description of a block, for lists and change logs. */
 export function blockSummary(b) {
   const p = b.props || {};
-  const text = p.text || p.value || p.label || p.title || p.caption || p.alt || p.url || p.src || p.code || (p.items || []).join(", ") || (p.columns || []).join(" | ");
+  const text = p.text || p.label || p.title || p.caption || p.alt || (p.src?.startsWith("data:") ? "Embedded image" : p.src) || p.url || p.code ||
+    (p.items || []).map(x=>x.title || x.label || x).join(", ") || (p.columns || []).join(" | ") || (p.value == null ? "" : String(p.value));
   const s = String(text || "").replace(/\s+/g, " ").trim();
   return s.length > 60 ? `${s.slice(0, 57)}...` : s;
 }
@@ -540,38 +659,100 @@ export function summarize(ops) {
 
 export const EXPORT_FORMAT = "webmcp-canvas";
 
-export function toExport(doc) {
-  return { format: EXPORT_FORMAT, version: 1, exportedAt: new Date().toISOString(), canvas: { title: doc.title, theme: doc.theme, css: doc.css, blocks: doc.blocks } };
+export function contentOf({ title, theme, css, blocks, threads = [] }) {
+  return { title, theme, css, blocks, threads };
 }
 
-/** Validate an export (or a bare {title, blocks, ...} object) for import. */
+export function toExport(doc) {
+  return { format: EXPORT_FORMAT, version: 2, exportedAt: new Date().toISOString(), canvas: contentOf(doc) };
+}
+
+export function cleanThread(t) {
+  if (!ID_RE.test(t.id || "")) throw Error("A note needs a stable id.");
+  return {
+    id: String(t.id), text: required(t.text, "note").slice(0, 4000), target: str(t.target),
+    actor: ["agent","example"].includes(t.actor) ? t.actor : "user", at: Number(t.at) || 0, resolved: bool(t.resolved),
+    ...(!t.region ? {} : { region: { ...normalizeBox(t.region), w: int(t.region.w, 4, 1, 12, "region width") } }),
+    ...(t.quote ? { quote: str(t.quote).slice(0, 500) } : {}),
+    replies: (t.replies || []).map(r => ({
+      actor: r.actor === "agent" ? "agent" : "user", text: required(r.text, "reply").slice(0, 4000), at: Number(r.at) || 0,
+    })),
+  };
+}
+
+export function validateTree(doc) {
+  if (doc.blocks.length > 2000) throw Error("Use up to 2,000 elements per document.");
+  const byId = new Map(doc.blocks.map(b => [b.id, b]));
+  if (byId.size !== doc.blocks.length) throw Error("Every element needs a unique id.");
+  if (new Set(doc.threads.map(t => t.id)).size !== doc.threads.length) throw Error("Duplicate note id.");
+  let cells = 0;
+  for (const block of doc.blocks) {
+    let b = block;
+    for (let depth = 1; b.parent; depth++) {
+      if (depth > 8) throw Error("Circular group or nesting deeper than 8 levels at " + block.id + ".");
+      const parent = byId.get(b.parent);
+      if (parent?.type !== "group") throw Error("Missing group '" + b.parent + "' for " + b.id + ".");
+      if (parent.props.layout === "board" && b.box && b.box.x + b.span > 12) throw Error("Block " + b.id + " extends beyond the board. Use box.x + span ≤ 12.");
+      b = parent;
+    }
+    if (block.type === "table") {
+      const { columns, rows, computed = [] } = block.props;
+      if (rows.length > 10000 || columns.length + computed.length > 128) throw Error("Tables support 10,000 rows and 128 columns.");
+      for (const r of rows) cells += Math.max(r.length, columns.length) + computed.length;
+    }
+  }
+  if (cells > 150000) throw Error("Use up to 150,000 cells.");
+  if (new TextEncoder().encode(JSON.stringify(contentOf(doc))).length > 8 * 1024 * 1024) throw Error("Document exceeds 8 MiB.");
+  return doc;
+}
+
+function readBlock(b, version) {
+  const block = normalizeBlock(b);
+  if (version === 1 && (block.props.text?.includes("{{") || (b.type === "stat" && block.props.value.startsWith("=")))) {
+    block.props.literal = true;
+  }
+  return block;
+}
+
+// Upgrade only the old operations. Reinterpreting an entire mixed document
+// as v1 would turn independent, later v2 formulas into plain text on revert.
+export function migrateChange(c) {
+  if (c.version) return c;
+  function upgrade(op) {
+    if (op.block) return {...op,block:readBlock(op.block,1)};
+    if (op.op === "replace") return {...op,value:fromExport({version:1,canvas:op.value})};
+    return op;
+  }
+  return {...c,version:2,ops:c.ops.map(upgrade),inverse:c.inverse.map(upgrade)};
+}
+
 export function fromExport(data) {
   let obj = data;
   if (typeof obj === "string") {
-    try {
-      obj = JSON.parse(obj);
-    } catch {
-      throw new Error("Import is not valid JSON.");
-    }
+    if (obj.length > 16 * 1024 * 1024) throw Error("File too large.");
+    try { obj = JSON.parse(obj); } catch { throw Error("Import is not valid JSON."); }
   }
-  if (!obj || typeof obj !== "object") throw new Error("Import must be an object.");
-  const c = obj.canvas && typeof obj.canvas === "object" ? obj.canvas : obj;
-  if (!Array.isArray(c.blocks)) throw new Error("Import needs a 'blocks' array.");
-  const seen = new Set();
+  if (!obj || typeof obj !== "object") throw Error("Import must be an object.");
+  if (obj.format && obj.format !== EXPORT_FORMAT) throw Error("Unknown document format.");
+  if (obj.version != null && ![1, 2].includes(obj.version)) throw Error("Unsupported version. Try a newer Canvas.");
+  const c = obj.canvas ?? obj;
+  if (!Array.isArray(c.blocks)) throw Error("Import needs a 'blocks' array.");
   const blocks = c.blocks.map((b, i) => {
-    try {
-      const nb = normalizeBlock(b);
-      if (seen.has(nb.id)) nb.id = newId();
-      seen.add(nb.id);
-      return nb;
-    } catch (err) {
-      throw new Error(`blocks[${i}]: ${err.message}`);
-    }
+    try { return readBlock(b,obj.version); }
+    catch (err) { throw Error("blocks[" + i + "]: " + err.message); }
   });
-  return {
+  return validateTree({
     title: str(c.title, "Imported canvas").slice(0, 200),
     theme: normalizeTheme(c.theme),
-    css: normalizeCss(c.css),
+    css: str(c.css),
     blocks,
-  };
+    threads: (c.threads || []).map(cleanThread),
+  });
+}
+
+// Read migrations are non-destructive. The first successful edit writes v2
+// under the same id without rebuilding history, timestamps or snapshots.
+export function migrate(doc) {
+  if (!doc) return null;
+  return { ...doc, ...fromExport({ version: doc.version || 1, canvas: doc }), version: 2, undo: doc.undo || [], redo: doc.redo || [] };
 }

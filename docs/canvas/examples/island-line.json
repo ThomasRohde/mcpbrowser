@@ -1,0 +1,543 @@
+{
+  "format": "webmcp-canvas",
+  "version": 2,
+  "exportedAt": "2026-12-18T08:56:06.507Z",
+  "canvas": {
+    "title": "The island line · handoff",
+    "theme": {
+      "mode": "light",
+      "accent": "#00627c",
+      "background": "#fbfdfc",
+      "surface": "#e5f2f4",
+      "text": "#103749",
+      "font": "sans",
+      "radius": 8,
+      "maxWidth": 1050,
+      "density": "normal"
+    },
+    "css": "",
+    "blocks": [
+      {
+        "id": "intro",
+        "type": "group",
+        "parent": "",
+        "props": {
+          "title": "",
+          "layout": "grid",
+          "frame": false
+        },
+        "span": 7,
+        "style": {}
+      },
+      {
+        "id": "headline",
+        "type": "heading",
+        "parent": "intro",
+        "props": {
+          "text": "The island line",
+          "level": 1,
+          "eyebrow": "Kyst Ferries · Synthetic operating model"
+        },
+        "span": 12,
+        "style": {
+          "size": 48
+        }
+      },
+      {
+        "id": "brief",
+        "type": "text",
+        "parent": "intro",
+        "props": {
+          "text": "What does one extra euro on the fare earn?"
+        },
+        "span": 12,
+        "style": {
+          "size": 17
+        }
+      },
+      {
+        "id": "cover",
+        "type": "image",
+        "parent": "",
+        "props": {
+          "src": "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20720%20336%22%20width%3D%22720%22%20height%3D%22336%22%3E%3Cpath%20fill%3D%22%23b4dfec%22%20d%3D%22M0%200h720v336H0z%22%2F%3E%3Ccircle%20cx%3D%22550%22%20cy%3D%22127%22%20r%3D%2295%22%20fill%3D%22%23ffd561%22%2F%3E%3Cpath%20fill%3D%22%23f3fbfa%22%20d%3D%22M32%2080h189l-34-11h-61l-19-9H54zm293%2025h92l-32-8h-45z%22%2F%3E%3Cpath%20fill%3D%22%23558b9d%22%20d%3D%22M0%20161l78-20%2099%2023%20128%2011%2089-11%2045%208%2082-6%20146-24%2053%207v55H0z%22%2F%3E%3Cpath%20fill%3D%22%23075a76%22%20d%3D%22M0%20184h720v152H0z%22%2F%3E%3Cpath%20fill%3D%22%23fdf0be%22%20d%3D%22M450%20184h183l-38%207h-64l-16%205h72l-4%204h-63l-31%206h80l-14%205h-84l-44%207%2011%205h81l28%206h-89l-70-11%2072-20h43z%22%2F%3E%3Cg%20stroke%3D%22%23d4f7fc%22%20fill%3D%22none%22%3E%3Cpath%20d%3D%22M0%20210h25%22%20stroke-width%3D%221%22%2F%3E%3Cpath%20d%3D%22M197%20263h56%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M394%20316h87%22%20stroke-width%3D%223%22%2F%3E%3Cpath%20d%3D%22M591%20250h45%22%20stroke-width%3D%221%22%2F%3E%3Cpath%20d%3D%22M68%20303h76%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M265%20237h34%22%20stroke-width%3D%223%22%2F%3E%3Cpath%20d%3D%22M462%20290h65%22%20stroke-width%3D%221%22%2F%3E%3Cpath%20d%3D%22M659%20224h96%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M136%20277h54%22%20stroke-width%3D%223%22%2F%3E%3Cpath%20d%3D%22M333%20211h85%22%20stroke-width%3D%221%22%2F%3E%3Cpath%20d%3D%22M530%20264h43%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M7%20317h74%22%20stroke-width%3D%223%22%2F%3E%3Cpath%20d%3D%22M204%20251h32%22%20stroke-width%3D%221%22%2F%3E%3Cpath%20d%3D%22M401%20304h63%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M598%20238h94%22%20stroke-width%3D%223%22%2F%3E%3Cpath%20d%3D%22M75%20291h52%22%20stroke-width%3D%221%22%2F%3E%3Cpath%20d%3D%22M272%20225h83%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M469%20278h41%22%20stroke-width%3D%223%22%2F%3E%3Cpath%20d%3D%22M666%20212h72%22%20stroke-width%3D%221%22%2F%3E%3Cpath%20d%3D%22M143%20265h30%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M340%20318h61%22%20stroke-width%3D%223%22%2F%3E%3Cpath%20d%3D%22M537%20252h92%22%20stroke-width%3D%221%22%2F%3E%3Cpath%20d%3D%22M14%20305h50%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M211%20239h81%22%20stroke-width%3D%223%22%2F%3E%3Cpath%20d%3D%22M408%20292h39%22%20stroke-width%3D%221%22%2F%3E%3Cpath%20d%3D%22M605%20226h70%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M82%20279h28%22%20stroke-width%3D%223%22%2F%3E%3C%2Fg%3E%3Cpath%20fill%3D%22%23fcf5e5%22%20d%3D%22M0%20254l310-6%20120%2022-140%202-9-6-222-4%20155-4z%22%2F%3E%3Cg%20fill%3D%22%2309374a%22%3E%3Cpath%20d%3D%22M224%20227h370l-44%2036H261zm77-42v-42h34v42zm119-62h5V65h-5z%22%2F%3E%3Cpath%20fill%3D%22%23ef5132%22%20d%3D%22M301%20153h34v16h-34zm122-84%2034%209-34%207zM247%20243h327l-24%2021H261z%22%2F%3E%3Cpath%20fill%3D%22%23fffdf3%22%20d%3D%22M256%20184h259l19%2043H256zm98%200v-34h25v-26h104l11%2026h-13v34z%22%2F%3E%3Cpath%20d%3D%22M385%20131h21v12h-21zm27%200h21v12h-21zm27%200h21v12h-21zm27%200h13l6%2012h-19z%22%2F%3E%3Crect%20x%3D%22269%22%20y%3D%22198%22%20width%3D%2217%22%20height%3D%2214%22%20rx%3D%222%22%2F%3E%3Crect%20x%3D%22294%22%20y%3D%22198%22%20width%3D%2217%22%20height%3D%2214%22%20rx%3D%222%22%2F%3E%3Crect%20x%3D%22319%22%20y%3D%22198%22%20width%3D%2217%22%20height%3D%2214%22%20rx%3D%222%22%2F%3E%3Crect%20x%3D%22344%22%20y%3D%22198%22%20width%3D%2217%22%20height%3D%2214%22%20rx%3D%222%22%2F%3E%3Crect%20x%3D%22369%22%20y%3D%22198%22%20width%3D%2217%22%20height%3D%2214%22%20rx%3D%222%22%2F%3E%3Crect%20x%3D%22394%22%20y%3D%22198%22%20width%3D%2217%22%20height%3D%2214%22%20rx%3D%222%22%2F%3E%3Crect%20x%3D%22419%22%20y%3D%22198%22%20width%3D%2217%22%20height%3D%2214%22%20rx%3D%222%22%2F%3E%3Crect%20x%3D%22444%22%20y%3D%22198%22%20width%3D%2217%22%20height%3D%2214%22%20rx%3D%222%22%2F%3E%3Crect%20x%3D%22469%22%20y%3D%22198%22%20width%3D%2217%22%20height%3D%2214%22%20rx%3D%222%22%2F%3E%3Crect%20x%3D%22494%22%20y%3D%22198%22%20width%3D%2217%22%20height%3D%2214%22%20rx%3D%222%22%2F%3E%3Cpath%20d%3D%22M362%20160h108v13H362zM392%2087h57v4h-57zm25%2014h12v22h-12z%22%2F%3E%3C%2Fg%3E%3Cpath%20d%3D%22M590%2076q12-8%2022%203%206-14%2021-14m-39%2040q9-7%2016%201%204-10%2015-10%22%20fill%3D%22none%22%20stroke%3D%22%2309374a%22%20stroke-width%3D%224%22%2F%3E%3C%2Fsvg%3E",
+          "alt": "A small passenger ferry crossing a band of reflected sunlight.",
+          "caption": "",
+          "height": 0,
+          "fit": "cover"
+        },
+        "span": 5,
+        "style": {}
+      },
+      {
+        "id": "fare",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "One-way fare",
+          "kind": "slider",
+          "unit": " €",
+          "value": 11,
+          "min": 6,
+          "max": 20,
+          "step": 1
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "sailings",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "Crossings per day",
+          "kind": "slider",
+          "unit": "",
+          "value": 10,
+          "min": 6,
+          "max": 18,
+          "step": 2
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "market",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "Passenger demand",
+          "kind": "select",
+          "unit": "",
+          "options": [
+            "Down 20%",
+            "Expected",
+            "Up 25%"
+          ],
+          "value": "Expected"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "riders",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=SUM(plan.Sold)",
+          "format": "integer",
+          "prefix": "",
+          "suffix": "",
+          "label": "Passengers per year",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "profit",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=SUM(plan.Net)",
+          "format": "integer",
+          "prefix": "€",
+          "suffix": "",
+          "label": "Operating profit",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "margin",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=IF(revenue > 0, profit / revenue, 0)",
+          "format": "percent",
+          "prefix": "",
+          "suffix": "",
+          "label": "Operating margin",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "verdict",
+        "type": "text",
+        "parent": "",
+        "props": {
+          "text": "**{{IF(riders >= 150000, IF(margin >= 0.1, 'Both targets met.', 'Too little margin.'), IF(margin >= 0.1, 'Too few passengers.', 'Both targets missed.'))}}** {{IF(SUM(plan.Wanted) > riders, 'Some sailings sell out. Extra crossings serve more passengers but run through winter too.', 'Every passenger fits. Try fewer crossings and watch the winter costs.')}}"
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "cashflow",
+        "type": "chart",
+        "parent": "",
+        "props": {
+          "kind": "bar",
+          "title": "Monthly operating profit (€)",
+          "labels": [],
+          "source": "plan",
+          "x": "Month",
+          "y": [
+            "Net"
+          ],
+          "target": "",
+          "aggregate": "none",
+          "series": [
+            {
+              "name": "Series 1",
+              "color": "#00718a",
+              "values": []
+            }
+          ],
+          "height": 236,
+          "unit": ""
+        },
+        "span": 6,
+        "style": {}
+      },
+      {
+        "id": "season",
+        "type": "chart",
+        "parent": "",
+        "props": {
+          "kind": "line",
+          "title": "Seasonal demand and tickets sold",
+          "labels": [],
+          "source": "plan",
+          "x": "Month",
+          "y": [
+            "Wanted",
+            "Sold"
+          ],
+          "target": "",
+          "aggregate": "none",
+          "series": [
+            {
+              "name": "Series 1",
+              "color": "#be5629",
+              "values": []
+            },
+            {
+              "name": "Series 2",
+              "color": "#00718a",
+              "values": []
+            }
+          ],
+          "height": 236,
+          "unit": ""
+        },
+        "span": 6,
+        "style": {}
+      },
+      {
+        "id": "costs",
+        "type": "heading",
+        "parent": "",
+        "props": {
+          "text": "What if the port raises its fees?",
+          "level": 2,
+          "eyebrow": ""
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "overhead",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "Crew, lease and insurance per month",
+          "kind": "slider",
+          "unit": " €",
+          "value": 65000,
+          "min": 40000,
+          "max": 90000,
+          "step": 2500
+        },
+        "span": 5,
+        "style": {}
+      },
+      {
+        "id": "crossing",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "Energy and port fees per crossing",
+          "kind": "slider",
+          "unit": " €",
+          "value": 145,
+          "min": 90,
+          "max": 230,
+          "step": 5
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "surcharge",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "Add €35 per crossing",
+          "kind": "toggle",
+          "unit": "",
+          "value": false
+        },
+        "span": 3,
+        "style": {}
+      },
+      {
+        "id": "withoutPortFee",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=profit + IF(surcharge, portLoss, 0)",
+          "format": "integer",
+          "prefix": "€",
+          "suffix": "",
+          "label": "Annual profit without surcharge",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "withPortFee",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=withoutPortFee - portLoss",
+          "format": "integer",
+          "prefix": "€",
+          "suffix": "",
+          "label": "Annual profit with surcharge",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "portLoss",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=35 * sailings * SUM(plan.Days)",
+          "format": "integer",
+          "prefix": "€",
+          "suffix": "",
+          "label": "Annual profit lost to surcharge",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "revenue",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=SUM(plan.Sales)",
+          "format": "integer",
+          "prefix": "€",
+          "suffix": "",
+          "label": "Ticket sales",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "expenses",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=SUM(plan.Cost)",
+          "format": "integer",
+          "prefix": "€",
+          "suffix": "",
+          "label": "Operating expenses",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "occupancy",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=riders / (72 * sailings * SUM(plan.Days))",
+          "format": "percent",
+          "prefix": "",
+          "suffix": "",
+          "label": "Seats filled",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "method",
+        "type": "text",
+        "parent": "",
+        "props": {
+          "text": "The **Daily** column estimates passengers per day at €11. Each €1 above that price removes 6.5% of baseline demand, and each €1 below adds 6.5%. The market scenario scales that estimate. Sales stop at 72 passengers per crossing. Every ticket costs €1 to process.\n\nEdit a month’s daily estimate below to test a local event. The model assumes even demand across departures within that month."
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "plan",
+        "type": "table",
+        "parent": "",
+        "props": {
+          "columns": [
+            "Month",
+            "Days",
+            "Daily"
+          ],
+          "rows": [
+            [
+              "Jan",
+              31,
+              175
+            ],
+            [
+              "Feb",
+              28,
+              195
+            ],
+            [
+              "Mar",
+              31,
+              260
+            ],
+            [
+              "Apr",
+              30,
+              335
+            ],
+            [
+              "May",
+              31,
+              505
+            ],
+            [
+              "Jun",
+              30,
+              685
+            ],
+            [
+              "Jul",
+              31,
+              945
+            ],
+            [
+              "Aug",
+              31,
+              805
+            ],
+            [
+              "Sep",
+              30,
+              530
+            ],
+            [
+              "Oct",
+              31,
+              360
+            ],
+            [
+              "Nov",
+              30,
+              230
+            ],
+            [
+              "Dec",
+              31,
+              275
+            ]
+          ],
+          "source": "",
+          "filter": "",
+          "collapsed": false,
+          "computed": [
+            {
+              "name": "Wanted",
+              "formula": "ROUND(Days * Daily * (1 - (fare - 11) * 0.065) * IF(market == 'Down 20%', 0.8, IF(market == 'Up 25%', 1.25, 1)))"
+            },
+            {
+              "name": "Sold",
+              "formula": "MIN(Wanted, Days * sailings * 72)"
+            },
+            {
+              "name": "Sales",
+              "formula": "Sold * fare"
+            },
+            {
+              "name": "Cost",
+              "formula": "overhead + Days * sailings * (crossing + IF(surcharge, 35, 0)) + Sold"
+            },
+            {
+              "name": "Net",
+              "formula": "Sales - Cost"
+            }
+          ],
+          "caption": "Route budget · ticket sales, costs and net profit in euros",
+          "striped": true
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "gain",
+        "type": "stat",
+        "parent": "intro",
+        "props": {
+          "value": "=profit - 122110",
+          "format": "eur",
+          "prefix": "",
+          "suffix": "",
+          "label": "Change from the original budget",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 12,
+        "style": {}
+      }
+    ],
+    "threads": [
+      {
+        "id": "n_2592f42ba24a",
+        "text": "For the next editor: how much profit would we lose to the €35 port surcharge over a year? Add a live comparison that follows the timetable. Keep my current inputs, answer here and resolve this note.",
+        "target": "profit",
+        "actor": "user",
+        "at": 1797584041338,
+        "resolved": true,
+        "replies": [
+          {
+            "actor": "agent",
+            "text": "At 10 crossings a day for 365 days, the €35 surcharge would cut annual operating profit by €127,750, from €214,000 to €86,250. The comparison under the port fee controls follows the timetable and shows both outcomes whichever way the toggle is set.",
+            "at": 1797584111089
+          }
+        ]
+      }
+    ]
+  }
+}
