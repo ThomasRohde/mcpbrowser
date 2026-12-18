@@ -2157,7 +2157,22 @@ impl BrowserApp {
         }
     }
 
-    fn save_runner_draft(&mut self, cx: &App) {
+    fn release_runner_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // A saved draft keeps its editors alive outside the focus tree. Leaving
+        // focus on one of them also disconnects browser shortcuts from the root.
+        let focused = self.args_input.read(cx).focus_handle(cx).contains_focused(window, cx)
+            || self.form_fields.iter().any(|entry| match &entry.control {
+                FormControl::Input(editor) => editor.read(cx).focus_handle(cx).contains_focused(window, cx),
+                FormControl::Multiline(editor) => editor.read(cx).focus_handle(cx).contains_focused(window, cx),
+                _ => false,
+            });
+        if focused {
+            self.root_focus.focus(window, cx);
+        }
+    }
+
+    fn save_runner_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_runner_focus(window, cx);
         let Some(tool) = self.active_tab().and_then(|tab| {
             let name = tab.selected_tool.as_ref()?;
             tab.tools.iter().find(|tool| &tool.name == name).cloned()
@@ -2182,6 +2197,7 @@ impl BrowserApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.release_runner_focus(window, cx);
         self.runner_error = None;
         self.write_json_arguments(args, window, cx);
         let fields = tool_form::fields(&tool.input_schema, args);
@@ -2867,7 +2883,10 @@ impl BrowserApp {
         (input, subscription)
     }
 
-    fn leave_find_context(&mut self, next_private: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn leave_tab_context(&mut self, next_private: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.start_search_input.read(cx).focus_handle(cx).contains_focused(window, cx) {
+            self.root_focus.focus(window, cx);
+        }
         if self.find_bar_open {
             self.close_find_bar(window, cx);
         }
@@ -3325,9 +3344,10 @@ impl BrowserApp {
         let tab_id = self.active_tab_id;
         let is_nt = url == NEW_TAB_URL;
         if is_nt {
-            self.leave_find_context(false, window, cx);
+            self.leave_tab_context(false, window, cx);
+            self.release_runner_focus(window, cx);
         } else {
-            self.save_runner_draft(cx);
+            self.save_runner_draft(window, cx);
         }
         self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", is_nt, cx);
         let mut needs_create = false;
@@ -3407,8 +3427,8 @@ impl BrowserApp {
     }
 
     fn open_tab(&mut self, url: String, private: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_find_context(private, window, cx);
-        self.save_runner_draft(cx);
+        self.leave_tab_context(private, window, cx);
+        self.save_runner_draft(window, cx);
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let resolved = self.resolve_url(&url);
@@ -3473,8 +3493,8 @@ impl BrowserApp {
         if self.active_tab_id == tab_id || !self.tabs.iter().any(|tab| tab.id == tab_id) {
             return;
         }
-        self.leave_find_context(tab_is_inprivate(&self.tabs, tab_id) == Some(true), window, cx);
-        self.save_runner_draft(cx);
+        self.leave_tab_context(tab_is_inprivate(&self.tabs, tab_id) == Some(true), window, cx);
+        self.save_runner_draft(window, cx);
         self.active_tab_id = tab_id;
         if let Some(tab) = self.active_tab().cloned() {
             if !tab.is_new_tab() {
@@ -3502,7 +3522,8 @@ impl BrowserApp {
 
     fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab_id == tab_id {
-            self.leave_find_context(false, window, cx);
+            self.leave_tab_context(false, window, cx);
+            self.release_runner_focus(window, cx);
         }
         self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab was closed", true, cx);
         self.attached_tab_ids.retain(|id| *id != tab_id);
@@ -6245,7 +6266,7 @@ impl BrowserApp {
             }
             HostEvent::NavigationStarting { tab_id, url } => {
                 if tab_id == self.active_tab_id {
-                    self.save_runner_draft(cx);
+                    self.save_runner_draft(window, cx);
                 }
                 self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", false, cx);
                 if let Some(tab) = self.tab_mut(tab_id) {
@@ -9088,7 +9109,8 @@ impl BrowserApp {
                     d.text_color(theme.muted_foreground)
                         .hover(|s| s.text_color(theme.foreground))
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.release_runner_focus(window, cx);
                     if this.drawer_open && this.drawer_tab == tab {
                         this.drawer_open = false;
                     } else {
@@ -9149,7 +9171,8 @@ impl BrowserApp {
                                 IconName::ChevronRight
                             })
                             .tooltip(if open { "Collapse drawer" } else { "Expand drawer" })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.release_runner_focus(window, cx);
                                 this.drawer_open = !this.drawer_open;
                                 cx.notify();
                             })),
@@ -11191,6 +11214,7 @@ impl BrowserApp {
                 this.child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
