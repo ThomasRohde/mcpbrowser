@@ -17,12 +17,8 @@ try {
   const errors=[];
   for (const p of [page,reader]) p.on("pageerror",error=>errors.push(error.message));
   const click=name=>page.getByRole("button",{name,exact:true}).click();
-  async function action(name) {
-    if (await page.getByRole("button",{name:"Preview options"}).isVisible()) await click("Preview options");
-    await click(name);
-  }
   async function save(label,path) {
-    await action("Export");
+    await click("Export");
     const result=page.waitForEvent("download");
     await click(label);
     await (await result).saveAs(path);
@@ -33,7 +29,7 @@ try {
     const imported=typeof example==="string";
     const stem=imported ? example+"-handoff" : example.id;
     if (imported) {
-      await action("Canvases and files");
+      await click("Canvases and files");
       const choose=page.waitForEvent("filechooser");
       await click("Import canvas JSON");
       await (await choose).setFiles(resolve(import.meta.dirname,"../../docs/canvas/examples/"+example+".json"));
@@ -41,6 +37,7 @@ try {
     } else {
       await page.goto(base+"#example="+example.id);
       await expect(page.locator("#title")).toHaveValue(example.title);
+      await click("Exit presentation");
     }
     const source=resolve(dir,stem+".json"), path=resolve(dir,stem+".html");
     await save("Canvas JSON",source);

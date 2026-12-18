@@ -38,7 +38,6 @@ const icons = {
   copy: "M8 8h12v13H8ZM16 8V3H3v13h5",
   trash: "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
   edit: "m4 16 12-12 4 4L8 20H4ZM14 6l4 4",
-  preview: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
   gallery: "M3 4h8v7H3ZM15 4h6v7h-6ZM3 15h8v5H3Zm12 0h6v5h-6Z",
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6",
   grab: "M9 5h.2M15 5h.2M9 12h.2M15 12h.2M9 19h.2M15 19h.2",

@@ -24,11 +24,10 @@ try {
   const open = async id=>{
     await page.goto("about:blank");
     await page.goto(base + "#example=" + id);
-    await page.locator("#page .cv-block").first().waitFor({timeout:5000});
-    if (id==="ferry") await shot("link-preview");
-    await page.getByRole("button",{name:"Preview options",exact:true}).click();
-    await page.getByRole("button",{name:"Edit a copy",exact:true}).click();
-    await page.locator("body[data-mode=edit]").waitFor({timeout:5000});
+    await page.getByRole("button",{name:"Exit presentation"}).waitFor({timeout:5000});
+    if (id==="ferry") await shot("link-presentation");
+    await page.keyboard.press("Escape");
+    await page.locator("#top").waitFor({timeout:5000});
   };
   for (const {id} of GALLERY) {
     await page.emulateMedia({colorScheme:id==="waves"?"dark":"light",reducedMotion:"reduce"});

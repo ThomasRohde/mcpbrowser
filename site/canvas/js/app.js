@@ -4,7 +4,7 @@ import { BLOCK_TYPES, contentOf, scopeCss, EXPORT_FORMAT } from "./model.js";
 import { download, fileName } from "./export.js";
 import { blockAt } from "./commands.js";
 import { renderDoc } from "./render.js";
-import { bindEditing, hasDraft, positionTools } from "./editor.js";
+import { bindEditing, positionTools } from "./editor.js";
 import { bindPanels } from "./panels.js";
 import { exportMenu, files, gallery, help, palette, pickFile, welcome } from "./library.js";
 import { buildTools, registerTools } from "./tools.js";
@@ -21,11 +21,6 @@ const ui = {
 
 function saveStatus() {
   const status = $("#save");
-  if (ui.mode === "preview") {
-    status.removeAttribute("data-draft");
-    status.textContent = s.trial ? "Preview · Temporary inputs" : "Preview";
-    return;
-  }
   const draft = ui.inline?.dirty || ui.formDrafts.size || ui.noteDrafts.size || (document.activeElement===title && title.value!==s.doc?.title);
   status.toggleAttribute("data-draft",!!draft);
   status.textContent = draft ? (ui.inline?.backedUp ? "Draft in this tab" : "Unsaved draft") : "Saved locally";
@@ -36,13 +31,8 @@ function setupChrome() {
     button("agent","Agent access","agent","WebMCP","host"),
     button("history","History and proposals","history"),
     button("note","Notes","notes"),
-    sep(),button("preview","Preview","preview"),
-    button("present","Presentation (Ctrl+Enter)","present","Present"),
+    sep(),button("present","Presentation (Ctrl+Enter)","present","Present"),
     button("export","Export","export","Export","primary"),button("more","More commands","palette"));
-  const options = button("more","Preview options",readerMenu,"","chrome");
-  options.id = "reader-options";
-  options.setAttribute("aria-haspopup","dialog");
-  $("#workspace").before(options);
   $("#dock").append(
     button("plus","Insert a block (/)","insert","","primary"),
     button("text","Add text","text"), button("board","Sketch a layout (R)","draw"),
@@ -59,34 +49,15 @@ function setupChrome() {
   welcome(ui);
 }
 
-function readerMenu() {
-  const d = modal(s.doc.title);
-  d.classList.add("reader-menu");
-  d.append(el("p",{class:"hint",text:$("#save").textContent}));
-  const item = (icon,label,action,text=label) => d.append(button(icon,label,()=>{
-    d.close();
-    return command(action);
-  },text));
-  item("edit",s.temporary ? "Edit a copy" : "Edit","author");
-  if (s.trial) item("undo","Reset preview inputs","reset-inputs","Reset inputs");
-  if (s.pending.length && !s.trial) item("check","Review agent proposals","proposals","Review " + s.pending.length);
-  item("present","Presentation (Ctrl+Enter)","present","Present");
-  item("export","Export","export");
-  item("files","Canvases and files","files");
-}
-
 function sync() {
   const d = s.doc;
   if (!d) return;
   const btn = ui.toolsButtons;
-  title.disabled = ui.mode === "preview";
-  btn.preview.disabled = !d.blocks.length;
   btn.undo.disabled = !d.undo.length;
   btn.redo.disabled = !d.redo.length;
   btn.present.disabled = !d.blocks.length;
   for (const k of ["history","notes","agent","inspect","layers"]) btn[k].classList.toggle("active",ui.panel === k);
   const pending = s.pending.length;
-  $("#reader-options").toggleAttribute("data-pending",pending > 0 && !s.trial);
   let review = $("#pending");
   if (pending && !review) {
     review = button("check","Review agent proposals","proposals","Review","proposal");
@@ -94,7 +65,7 @@ function sync() {
     $("#actions").prepend(review);
   }
   if (review) {
-    review.hidden = !pending || !!s.trial;
+    review.hidden = !pending;
     $("span",review).textContent = "Review " + pending;
   }
   const count = d.threads.filter(t=>!t.resolved).length;
@@ -167,7 +138,6 @@ function inputChanged(id,props) {
   }
   guard(async()=>{
     try {
-      if (ui.mode === "preview" || ui.returnMode === "preview") return await s.tryInput(id,props);
       await s.edit([{action:"update",id,props}],{summary:"Changed " + (blockAt(s.doc,id).props.label || id)});
     } catch (e) { render(); throw e; }
   });
@@ -177,8 +147,8 @@ function paint(doc,preserve) {
     editable:ui.mode==="edit" && !ui.preview, tables:ui.tables, preserve:preserve || ui.inline?.id,
     onInput:trial, onChange:inputChanged, onError:toast,
     onPoint:(b,detail)=>{
-      if (ui.preview || !["edit","preview"].includes(ui.mode)) return;
-      if (ui.mode === "edit") ui.select([b.id]);
+      if (ui.mode !== "edit" || ui.preview) return;
+      ui.select([b.id]);
       ui.point = { ...detail, id:b.id };
     },
   });
@@ -192,18 +162,12 @@ function render(event = {}) {
   const was = ui.committed;
   const doc = ui.preview?.draft || s.doc;
   const empty = !doc.blocks.length;
-  if (empty && !ui.preview) {
-    ui.mode = "edit";
-    ui.returnMode = null;
-    $("#present").hidden = true;
-  }
   $("#welcome").hidden = !empty;
   $("#sheet").hidden = empty;
   $("#sheet").style.maxWidth = doc.theme.maxWidth+"px";
   $("#sheet").style.zoom = ui.mode === "present" ? 1 : ui.zoom;
   $("#append").hidden = empty;
   paint(doc);
-  if (ui.mode === "preview") stage.style.setProperty("--reader-paper",getComputedStyle(page).backgroundColor);
   if (event.previous && ui.point && JSON.stringify(was?.resolved[ui.point.id]) !== JSON.stringify(ui.committed.resolved[ui.point.id])) ui.point = null;
   if (ui.mode === "edit" && !ui.preview) ui.select([...ui.selection],{keepPoint:true});
   if (ui.mode !== "edit" || ui.preview) $("#toolbar").hidden = $("#resize").hidden = true;
@@ -222,12 +186,8 @@ function render(event = {}) {
 }
 
 function onChange(event) {
-  if (event.opened || event.remote) $("dialog.reader-menu[open]")?.close();
   if (event.opened) {
-    if (!s.example) {
-      const edit = new URLSearchParams(location.hash.slice(1)).get("mode")==="edit";
-      history.replaceState(null,"","#doc="+encodeURIComponent(s.doc.id)+(edit ? "&mode=edit" : ""));
-    }
+    history.replaceState(null,"","#doc="+encodeURIComponent(s.doc.id));
     ui.selection.clear();
     ui.savedDrafts ??= new Map();
     let drafts = ui.savedDrafts.get(s.doc.id);
@@ -236,8 +196,7 @@ function onChange(event) {
       ui.savedDrafts.set(s.doc.id,drafts);
     }
     Object.assign(ui,drafts);
-    const reading = event.preview && s.doc.blocks.length && !hasDraft(s.doc.id) && !ui.formDrafts.size && !ui.noteDrafts.size;
-    Object.assign(ui,{ focused:null,region:null,highlight:null,point:null,inline:null,mode:reading?"preview":"edit",returnMode:null,frame:0,zoom:1,beforeDrawing:null,tables:Object.create(null),preview:null });
+    Object.assign(ui,{ focused:null,region:null,highlight:null,point:null,inline:null,mode:"edit",frame:0,zoom:1,beforeDrawing:null,tables:Object.create(null),preview:null });
     page.replaceChildren();
     ui.closePanel();
     ui.setDrawing(false);
@@ -257,7 +216,7 @@ function onChange(event) {
     ui.refreshPanel();
   } else {
     render(event);
-    if (event.opened && ui.mode === "edit") ui.recover();
+    if (event.opened) ui.recover();
   }
 }
 
@@ -308,30 +267,17 @@ function applyFrame() {
   }
 }
 function mode(name) {
-  if (name !== "edit" && !s.doc.blocks.length) return;
   ui.closePanel();
   ui.setDrawing(false);
   ui.select([]);
-  ui.returnMode = name==="present" ? ui.mode : null;
   ui.mode=name;
   for (const n of $(".cv-root").children) n.hidden=false;
   ui.frame=0;
-  $("#present").hidden = name!=="present" && name!=="focus";
+  $("#present").hidden = name==="edit";
   if (name==="focus") $("#present").replaceChildren(button("focus","Exit focus","exit","Exit focus"));
   render();
   if (name==="present") stage.scrollTop=0;
   stage.focus();
-}
-
-async function author() {
-  if (!s.temporary) return mode("edit");
-  const id = s.doc.id, top = stage.scrollTop;
-  await s.run(()=>{
-    if (s.doc.id !== id) return;
-    return s.editCopyNow();
-  });
-  stage.scrollTop = top;
-  stage.focus({preventScroll:true});
 }
 
 async function draw() {
@@ -387,8 +333,7 @@ function command(k) {
       help,export:()=>exportMenu(ui),data:()=>pickFile(ui,"data"),"image-file":()=>pickFile(ui,"image"),
       undo:()=>s.step("undo"),redo:()=>s.step("redo"), draw,
       in:()=>zoom(ui.zoom+.1),out:()=>zoom(ui.zoom-.1),reset:()=>zoom(1),
-      author, "reset-inputs":()=>s.resetInputs(), preview:()=>mode("preview"),
-      focus:()=>mode("focus"),present:()=>mode("present"),exit:()=>mode(ui.returnMode || "edit"),
+      focus:()=>mode("focus"),present:()=>mode("present"),exit:()=>mode("edit"),
       previous:()=>{ ui.frame--;applyFrame();stage.scrollTop=0; }, next:()=>{ui.frame++;applyFrame();stage.scrollTop=0;},
       accept:()=>review(true),reject:()=>review(false),dismiss,
       note:async()=>{await ui.openPanel("notes");$("#panelBody textarea")?.focus();},
@@ -402,7 +347,6 @@ function command(k) {
     };
     if (Object.hasOwn(actions,k)) return actions[k]();
     if (["history","snapshots","notes","proposals","agent","layers","inspect"].includes(k)) {
-      if (ui.mode === "preview") mode("edit");
       if (ui.panel === k) return ui.closePanel();
       return ui.openPanel(k);
     }
@@ -411,7 +355,6 @@ function command(k) {
 }
 
 function wire() {
-  // Keep the document or example fragment intact for copying and reload.
   $(".skip").onclick = e=>{ e.preventDefault(); stage.focus(); };
   document.addEventListener("click",e=>{
     const action = e.target.closest("[data-action]")?.dataset.action;
@@ -466,16 +409,23 @@ async function openLink(initial) {
   const params = new URLSearchParams(location.hash.slice(1));
   const example = GALLERY.find(g=>g.id === params.get("example"));
   const id = params.get("doc");
-  const preview = (params.get("mode") ?? new URLSearchParams(location.search).get("mode")) !== "edit";
   if (!initial && !params.has("example") && !id && location.hash) return;
   if (!initial) await ui.finish();
   try {
-    if (!example && params.has("example")) throw Error("Unknown example.");
-    await s.openLink({id,example,preview});
+    if (example) await s.create(null,example);
+    else if (params.has("example")) throw Error("Unknown example.");
+    else if (id) await s.open(id);
+    else await s.start();
   } catch (error) {
     if (!s.doc) await s.create();
-    else history.replaceState(null,"","#" + (s.example ? "example="+s.example : "doc="+encodeURIComponent(s.doc.id)));
+    else history.replaceState(null,"","#doc="+encodeURIComponent(s.doc.id));
     toast(error);
+    return;
+  }
+  // Use the existing Present command. Blank pages and recovered drafts need the editor.
+  const requested = params.get("mode") ?? new URLSearchParams(location.search).get("mode");
+  if (requested !== "edit" && s.doc.blocks.length && !ui.inline && !ui.formDrafts.size && !ui.noteDrafts.size && !$("dialog[open]")) {
+    mode("present");
   }
 }
 

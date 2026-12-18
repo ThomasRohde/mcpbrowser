@@ -23,9 +23,9 @@ const block = (page,id) => page.locator('[data-id="'+id+'"]');
 const click = (page,name) => page.getByRole("button",{name,exact:true}).click();
 const text = (id,copy) => ({action:"add",type:"text",id,props:{text:copy}});
 const change = (id,text) => ({action:"update",id,props:{text}});
-async function open(page,expected = "Saved locally") {
+async function open(page) {
   await page.goto("./");
-  await expect(page.locator("#save")).toHaveText(expected);
+  await expect(page.locator("#save")).toHaveText("Saved locally");
 }
 async function setText(page,id,value) {
   await block(page,id).dblclick();
@@ -92,7 +92,7 @@ test.describe("contract and human handoff",()=>{
     expect(task.changed).toBe(true);
     const html = await call(second,"export",{format:"html"});
     expect(html.html).not.toContain("Check capacity next.");
-    await click(second,"Preview options");
+    await click(second,"Exit presentation");
     await click(second,"Export");
     const saved = second.waitForEvent("download");
     await click(second,"Interactive HTML");
@@ -140,7 +140,7 @@ test.describe("contract and human handoff",()=>{
     const p = await edit(page,[{action:"delete",id:"one"}]);
     expect(p.proposal).toBeTruthy();
     await page.reload();
-    await click(page,"Preview options");
+    await click(page,"Exit presentation");
     await click(page,"Review agent proposals");
     await click(page,"Reject");
     await expect(block(page,"one")).toBeVisible();
@@ -357,15 +357,14 @@ const stored=(page,id)=>page.evaluate(async id=>(await import("./js/store.js")).
 test("upgrade in place with unchanged source until first write, old undo and later formulas intact",async({page,context})=>{
   await install(context);
   await legacy(page);
-  await open(page,"Preview");
+  await open(page);
   await expect(block(page,"old")).toContainText("{{Customer}}");
   await expect(block(page,"rate")).toContainText("=account");
   await expect(page.locator("#custom")).toHaveText("");
   expect((await stored(page,"c_old")).version).toBeUndefined();
   const files=await call(page,"files");
   expect(files).toMatchObject({open:"c_old",revision:"c_old:123",snapshots:[{id:"s_old",name:"Version one"}]});
-  await click(page,"Preview options");
-  await click(page,"Edit");
+  await click(page,"Exit presentation");
   await click(page,"Undo (Ctrl+Z)");
   await expect(block(page,"old")).toContainText("Before");
   expect(await stored(page,"c_old")).toMatchObject({version:2,createdAt:100,redo:[1]});
@@ -388,7 +387,7 @@ test("upgrade in place with unchanged source until first write, old undo and lat
 
 test("incompatible legacy content stays downloadable without blocking the other documents",async({page})=>{
   await legacy(page,true);
-  await open(page,"Preview");
+  await open(page);
   await expect(page.getByRole("dialog",{name:"Original canvas kept"})).toContainText("Long series");
   const wait=page.waitForEvent("download");
   await click(page,"Download original JSON");
@@ -493,58 +492,4 @@ test("the selected point survives cross-filtering and the agent can fill a human
   const bounds=(await call(page,"inspect",{ids:["comparison"],include:["geometry"]})).items[0].bounds;
   expect(Math.abs(bounds.x-a.x-a.width/3)).toBeLessThan(6);
   expect(bounds.issues).toEqual([]);
-});
-
-test("agents can inspect, validate and keep a linked preview without polluting the library",async({context,page})=>{
-  await install(context);
-  await page.goto("./#example=signal");
-  await expect(page.locator("body")).toHaveAttribute("data-mode","preview");
-  const start = await read(page);
-  expect(start).toMatchObject({temporary:true,mode:"preview",example:"signal"});
-  expect((await call(page,"files")).canvases).toEqual([]);
-  const chart = page.getByRole("button",{name:/Opens per 100 views/});
-  await chart.press("ArrowRight");
-  await chart.press("Enter");
-  await expect(block(page,"inkRate")).toContainText("6%");
-  const trial = await read(page);
-  expect(trial.point).toMatchObject({source:"sample",sourceRows:[1],label:"Search"});
-  expect(trial.revision).not.toBe(start.revision);
-  const inspect = await call(page,"inspect",{ids:["inkRate"],include:["model"]});
-  expect(inspect.items[0].value).toBe(0.06);
-  const ops = [{action:"cells",id:"sample",cells:[{row:1,column:"Ink opens",value:150}]}];
-  expect((await edit(page,ops,"validate",start.revision)).code).toBe("stale");
-  const plan=await call(page,"edit",{revision:trial.revision,mode:"validate",operations:ops,observe:["inkRate","sunRate"]});
-  expect(plan.values).toEqual({inkRate:0.1,sunRate:0.07});
-  expect(await edit(page,ops,"apply",trial.revision)).toMatchObject({ok:false,code:"preview",recover:expect.stringContaining("canvas_open")});
-  expect((await call(page,"files")).canvases).toEqual([]);
-  const saved=await call(page,"open",{id:trial.id});
-  expect(saved.ok).toBe(true);
-  expect(saved.id).not.toBe(trial.id);
-  expect((await read(page)).mode).toBe("edit");
-  await expect(block(page,"inkRate")).toContainText("6%");
-  expect((await edit(page,ops,"apply",saved.revision)).changed).toBe(true);
-  await expect(block(page,"inkRate")).toContainText("10%");
-});
-
-test("temporary URL inputs stay out of history and yield to newer saved changes",async({context,page})=>{
-  await install(context);
-  await open(page);
-  const doc = await call(page,"create",{example:"ferry"});
-  const other = await context.newPage();
-  await other.goto(page.url());
-  await expect(other.locator("#save")).toHaveText("Preview");
-  const fare=other.getByRole("slider",{name:"One-way fare"});
-  await fare.press("ArrowRight");
-  await expect(block(other,"profit")).toContainText("€214,000");
-  expect((await read(other)).recent).toEqual([]);
-  expect((await stored(other,doc.id)).blocks.find(b=>b.id==="fare").props.value).toBe(10);
-  expect((await read(page)).revision).toBe(doc.revision);
-  const kept = await edit(page,[{action:"update",id:"fare",props:{value:12}}]);
-  await expect(fare).toHaveValue("12");
-  await expect(other.locator("#save")).toHaveText("Preview");
-  expect((await read(other)).revision).toBe(kept.revision);
-  await click(other,"Preview options");
-  await click(other,"Edit");
-  await expect(other.locator("#dock")).toBeVisible();
-  expect((await read(other)).id).toBe(doc.id);
 });

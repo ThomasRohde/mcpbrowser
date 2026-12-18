@@ -89,7 +89,6 @@ function context(ui, recent) {
     mode: ui.mode, reviewOnly: s.reviewOnly, viewport: viewport(ui),
     selected: selected.slice(0,50).map(b => ({ id:b.id, type:b.type, summary:blockSummary(b) })),
     focused: ui.focused, editing: s.editing(), highlight: ui.inline?.dirty ? null : ui.highlight, point: ui.point, region: ui.region,
-    ...(s.temporary && {example:s.example,temporary:true,reading:"Preview inputs are temporary. Inspect, validate or export here. Use canvas_open with this id to edit a local copy."}),
     notes: open.slice(0,10).map(t => ({id:t.id,target:t.target,text:t.text.slice(0,300),quote:t.quote,region:t.region})), openNotes: open.length,
     pending: s.pending.map(p => ({id:p.id,summary:p.summary,stale:p.base !== doc.updatedAt})),
     errors: Object.entries(ui.committed.errors).slice(0,10), recent: recent.map(shortChange),
@@ -189,7 +188,7 @@ export function buildTools(ui, ready) {
           return { ok:true, ...result };
         } catch (e) {
           return { ok:false, code:e?.code || "invalid", error:String(e?.message || e || "Operation interrupted").slice(0,600), revision:s.doc && s.revision,
-            recover:e?.recover ?? (e?.code === "stale" ? "Read canvas_context, then inspect the affected ids and re-plan." : "Check canvas_guide for fields and examples.") };
+            recover:e?.code === "stale" ? "Read canvas_context, then inspect the affected ids and re-plan." : "Check canvas_guide for fields and examples." };
         }
       },
     };
@@ -232,9 +231,9 @@ export function buildTools(ui, ready) {
         if (a.example && !content) throw Error("Unknown example id. Call canvas_files.");
         return switchCanvas(()=>s.createNow(a.title,content));
       }),
-    tool("canvas_open", "Open a saved canvas for editing. With the current temporary preview id, save and edit a copy including trial inputs. Switches the human's view.",
+    tool("canvas_open", "Open a saved canvas by id from canvas_files. Switches the human's view.",
       { id:string("Canvas id") }, ["id"], false, a => {
-        return switchCanvas(()=>s.temporary && a.id === s.doc.id ? s.editCopyNow() : s.openNow(a.id));
+        return switchCanvas(()=>s.openNow(a.id));
       }),
     tool("canvas_snapshot", "Save a named checkpoint, branch the current document or fork a saved snapshot as a new independent canvas.",
       { revision:rev,action:choice("save","fork"),name:string("Name"),snapshot:string("Optional snapshot id for fork") }, ["revision","action","name"],false,

@@ -42,7 +42,7 @@ export async function files(ui) {
     items,
     hint("Saved on this device in this browser. Export JSON to move a canvas or keep a backup."),
     row(button("copy","Make a copy",async()=>{await ui.s.create(null,{...active,title:active.title+" copy"});d.close();},"Make a copy"),
-      !ui.s.temporary && button("trash","Delete canvas",async()=>{
+      button("trash","Delete canvas",async()=>{
         const rev = active.id + ":" + active.updatedAt;
         if (await confirmAction("Permanently remove “"+active.title+"”, its history, snapshots and proposals from this browser?","Delete canvas")) {
           await ui.s.remove(rev); d.close();
@@ -112,7 +112,7 @@ const actions = [
   ["New canvas","new","files"],["Canvases and files","files","files"],["Import CSV, TSV or JSON","data","table"],["Insert image file","image-file","image"],
   ["Sketch a layout","draw","board","R"],["Open examples","gallery","gallery"],["Find a block","layers","layers"],
   ["Page design","theme","control"],["Toggle dark interface","dark","dark"],["Focus mode","focus","focus","F"],
-  ["Preview","preview","preview"],["Present","present","present","Ctrl+Enter"],["Notes","note","note","C"],["Review history","history","history"],
+  ["Present","present","present","Ctrl+Enter"],["Notes","note","note","C"],["Review history","history","history"],
   ["Save snapshot","snapshot","save","Ctrl+S"],["Export","export","export"],["WebMCP tools","agent","agent"],
   ["Keyboard shortcuts","help","help","?"],["Duplicate selection","duplicate","copy","Ctrl+D"],["Group selection","group","group","Ctrl+G"],
   ["Ungroup selection","ungroup","group","Ctrl+Shift+G"],["Properties","inspect","inspect","P"],

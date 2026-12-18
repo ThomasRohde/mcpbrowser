@@ -173,26 +173,6 @@ kbd { font:500 12px/1.3 "Instrument Sans",sans-serif; border-radius:4px; border:
 .previewing #toast { bottom:90px; }
 body:not([data-mode=edit]) :is(#dock,#zoom,#append,#top) { display:none; }
 body:not([data-mode=edit]) #stage { padding:24px 12px 94px; }
-body[data-mode=preview] #stage { padding:0; background:var(--reader-paper); scroll-padding-block:20px 70px; }
-body[data-mode=preview] #sheet { box-shadow:none; }
-body[data-mode=preview] #page { min-height:100dvh; padding-bottom:max(64px,var(--edge)); }
-body:not([data-mode=preview]) #reader-options { display:none; }
-#reader-options {
-  position:fixed; right:max(14px,env(safe-area-inset-right)); bottom:max(14px,env(safe-area-inset-bottom));
-  width:38px; height:38px; border-radius:50%; box-shadow:var(--float); z-index:5;
-  border:1px solid var(--ui-line); color:var(--ui-muted);
-}
-#reader-options:is(:hover,:focus-visible) { color:var(--ui-ink); background:var(--ui-fill); }
-#reader-options[data-pending]::after { content:""; position:absolute; top:0; right:0; width:9px; height:9px; border-radius:50%; background:var(--plum); }
-.modal.reader-menu {
-  position:fixed; inset:auto max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) auto;
-  width:min(268px,calc(100vw - 24px)); margin:0; padding:10px;
-}
-.reader-menu::backdrop { background:transparent; }
-.reader-menu header { margin:0 0 0 8px; }
-.reader-menu header h2 { font-size:15px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.reader-menu .hint { margin:0 8px 8px; }
-.reader-menu > .btn { display:flex; justify-content:flex-start; width:100%; min-height:38px; gap:10px; }
 body[data-mode=present] #stage { padding:0; box-shadow:none; }
 body[data-mode=present] #sheet { box-shadow:none; max-width:none !important; }
 body[data-mode=present] #page { min-height:calc(100dvh - 70px); display:grid; align-content:center; grid-template-columns:minmax(0,1fr); }
@@ -206,7 +186,6 @@ body[data-mode=present] #page { min-height:calc(100dvh - 70px); display:grid; al
   .gallery { gap:18px; }
 }
 @media(max-width:860px) {
-  #actions [data-action=preview] { display:none; }
   #panel { position:absolute; right:0; bottom:0; top:0; box-shadow:-10px 2px 40px #0f244614; max-width:94vw; z-index:8; }
   .gallery { grid-template-columns:repeat(2,minmax(0,1fr)); }
   #top { padding:0 9px; gap:3px; }
