@@ -25,6 +25,11 @@ pub use browsers::{
     firefox_rows_to_bookmarks, import_browser_bookmarks, import_firefox_bookmarks,
     parse_bookmarks_html, parse_chromium_bookmarks_json,
 };
+mod favicons;
+pub use favicons::{
+    MAX_FAVICON_BYTES, find_local_favicons, find_local_favicons_in, is_png_favicon,
+    read_chromium_favicons, read_favicons_from_connection,
+};
 
 /// Number of seconds between Windows FILETIME/Chromium epoch (1601-01-01) and Unix epoch (1970-01-01).
 const CHROMIUM_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;

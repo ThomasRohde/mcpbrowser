@@ -4,6 +4,11 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-18
+
+### Added
+- Favicons on the Favorites bar and the Favorites page. A favorite shows the icon of its site when the site has one. mcpbrowser saves the icon when you open the site, and for imported favorites it also reads the icons that Edge, Chrome, Brave, Vivaldi or Chromium on this PC already have. Favorites with no icon keep the star (bar) or the letter (page). InPrivate tabs never save icons.
+
 ## [1.8.0] - 2026-12-18
 
 ### Added
