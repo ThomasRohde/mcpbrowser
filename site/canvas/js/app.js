@@ -184,13 +184,16 @@ function createSnapshot(name) {
   });
 }
 
-async function restoreSnapshot(id, actor = "user") {
-  const s = await store.getSnapshot(id);
-  if (!s) throw new Error(`No snapshot '${id}'.`);
-  return commit({ tool: "restore_snapshot", actor, summary: `restored snapshot '${s.name}'` }, (tx) => {
-    // Checked in the queue: another canvas may have been opened meanwhile.
-    if (s.docId !== tx.doc.id) throw new Error(`Snapshot '${id}' belongs to another canvas.`);
-    tx.apply({ op: "replace", value: s.canvas });
+function restoreSnapshot(id, actor = "user") {
+  // Lookup and write share one queue slot, so later edits land after the restore.
+  return serial(async () => {
+    const s = await store.getSnapshot(id);
+    if (!s) throw new Error(`No snapshot '${id}'.`);
+    if (s.docId !== doc.id) throw new Error(`Snapshot '${id}' belongs to another canvas.`);
+    return commitNow({ tool: "restore_snapshot", actor, summary: `restored snapshot '${s.name}'` }, (tx) => {
+      if (s.docId !== tx.doc.id) throw new Error(`Snapshot '${id}' belongs to another canvas.`);
+      tx.apply({ op: "replace", value: s.canvas });
+    });
   });
 }
 
