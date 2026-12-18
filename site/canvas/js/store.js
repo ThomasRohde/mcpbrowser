@@ -1,7 +1,7 @@
 // IndexedDB persistence: canvases, an append-only change log, and snapshots.
 
 const DB_NAME = "webmcp-canvas";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 let dbPromise = null;
 
@@ -18,8 +18,15 @@ function open() {
       if (!db.objectStoreNames.contains("snapshots")) {
         db.createObjectStore("snapshots", { keyPath: "id" }).createIndex("docId", "docId");
       }
+      if (!db.objectStoreNames.contains("proposals")) {
+        db.createObjectStore("proposals", { keyPath: "id" }).createIndex("docId", "docId");
+      }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onblocked = () => window.dispatchEvent(new Event("canvas-upgrade-blocked"));
+    req.onsuccess = () => {
+      req.result.onversionchange = () => { req.result.close(); dbPromise = null; };
+      resolve(req.result);
+    };
     req.onerror = () => reject(req.error);
   });
   return dbPromise;
@@ -52,7 +59,7 @@ export async function getDoc(id) {
 }
 
 export async function putDoc(doc) {
-  await run(["docs"], "readwrite", (tx) => tx.objectStore("docs").put(doc));
+  await run(["docs"], "readwrite", (tx) => tx.objectStore("docs").add(doc));
 }
 
 export async function listDocs() {
@@ -77,9 +84,9 @@ export class StaleError extends Error {
  * is no longer `baseUpdatedAt`. `onSeq(seq, doc)` runs once the change has its sequence
  * number, before the doc is written, so undo/redo stacks can reference it.
  */
-export async function commit(doc, change, baseUpdatedAt, onSeq) {
+export async function commit(doc, change, baseUpdatedAt, onSeq, proposalId) {
   const db = await open();
-  const tx = db.transaction(["docs", "changes"], "readwrite");
+  const tx = db.transaction(["docs", "changes", "proposals"], "readwrite");
   let seq = null;
   let stale = false;
   const check = tx.objectStore("docs").get(doc.id);
@@ -90,6 +97,15 @@ export async function commit(doc, change, baseUpdatedAt, onSeq) {
       stale = true;
       tx.abort();
       return;
+    }
+    if (proposalId) {
+      const pending = tx.objectStore("proposals").get(proposalId);
+      pending.onsuccess = () => {
+        if (pending.result?.docId !== doc.id || pending.result.base !== baseUpdatedAt) {
+          stale = true;
+          tx.abort();
+        } else tx.objectStore("proposals").delete(proposalId);
+      };
     }
     const req = tx.objectStore("changes").add(change);
     req.onsuccess = () => {
@@ -128,8 +144,28 @@ export async function listChanges(docId, limit = 50) {
   });
 }
 
-export async function addSnapshot(snap) {
-  await run(["snapshots"], "readwrite", (tx) => tx.objectStore("snapshots").put(snap));
+async function addAtRevision(store, record, updatedAt) {
+  const db = await open();
+  const tx = db.transaction(["docs", store], "readwrite");
+  const req = tx.objectStore("docs").get(record.docId);
+  let stale = false;
+  req.onsuccess = () => {
+    if (!req.result || req.result.updatedAt !== updatedAt) {
+      stale = true;
+      tx.abort();
+    } else tx.objectStore(store).add(record);
+  };
+  try { await done(tx); }
+  catch (err) { if (stale) throw new StaleError(); throw err; }
+}
+
+export const addSnapshot = (snap, base) => addAtRevision("snapshots", snap, base);
+export const addProposal = (item) => addAtRevision("proposals", item, item.base);
+export const rejectProposal = (id) => run(["proposals"], "readwrite", tx => tx.objectStore("proposals").delete(id));
+
+export async function listProposals(docId) {
+  const db = await open();
+  return result(db.transaction("proposals").objectStore("proposals").index("docId").getAll(IDBKeyRange.only(docId)));
 }
 
 export async function getSnapshot(id) {
@@ -148,10 +184,18 @@ export async function deleteSnapshot(id) {
 }
 
 /** Delete a canvas with all of its changes and snapshots. */
-export async function deleteDoc(id) {
-  await run(["docs", "changes", "snapshots"], "readwrite", (tx) => {
+export async function deleteDoc(id, base) {
+  const db = await open();
+  const tx = db.transaction(["docs", "changes", "snapshots", "proposals"], "readwrite");
+  const check = tx.objectStore("docs").get(id);
+  let stale = false;
+  check.onsuccess = () => {
+    if (check.result?.updatedAt !== base) {
+      stale = true;
+      return tx.abort();
+    }
     tx.objectStore("docs").delete(id);
-    for (const name of ["changes", "snapshots"]) {
+    for (const name of ["changes", "snapshots", "proposals"]) {
       const req = tx.objectStore(name).index("docId").openKeyCursor(IDBKeyRange.only(id));
       req.onsuccess = () => {
         const cur = req.result;
@@ -160,5 +204,7 @@ export async function deleteDoc(id) {
         cur.continue();
       };
     }
-  });
+  };
+  try { await done(tx); }
+  catch (err) { if (stale) throw new StaleError(); throw err; }
 }

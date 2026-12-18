@@ -1,0 +1,257 @@
+// The only writer. A revision combines the document id and its monotonically
+// increasing timestamp. Compare it before planning and again inside IndexedDB.
+import * as store from "./store.js";
+import {
+  Tx, clone, contentOf, fromExport, migrate, newDoc, newId, rebaseInverse,
+  summarize, touchedIds, validateTree,
+} from "./model.js";
+import { changeDiff, prepare, revision } from "./commands.js";
+import { calculate } from "./calc.js";
+
+const conflict = () => Object.assign(Error("The canvas changed. Read the current context and retry against its revision."), { code: "stale" });
+const summary = tx => summarize(tx.ops).slice(0, 180);
+const stackLimit = 200;
+
+export class Session {
+  doc = null;
+  pending = [];
+  queue = Promise.resolve();
+  onChange = () => {};
+  onMessage = () => {};
+  editing = () => null;
+  reviewOnly = false;
+
+  constructor() {
+    this.channel = globalThis.BroadcastChannel && new BroadcastChannel("webmcp-canvas");
+    this.channel?.addEventListener("message", e => this.run(async () => {
+      if (e.data?.docId === this.doc?.id) await this.refresh();
+      else this.onChange({ library: true });
+    }).catch(this.report));
+  }
+
+  report = err => this.onMessage(err.message);
+
+  run(fn) {
+    const next = this.queue.then(fn, fn);
+    this.queue = next.catch(() => {});
+    return next;
+  }
+
+  announce(id = this.doc.id) { this.channel?.postMessage({ docId: id }); }
+  get revision() { return revision(this.doc); }
+  check(expected) { if (expected !== this.revision) throw conflict(); }
+
+  async guard(fn) {
+    try { return await fn(); }
+    catch (err) {
+      if (!(err instanceof store.StaleError)) throw err;
+      await this.refresh();
+      throw conflict();
+    }
+  }
+
+  async refresh() {
+    const latest = await store.getDoc(this.doc.id);
+    if (!latest) {
+      this.onMessage("This canvas was deleted in another tab.");
+      return this.startNow();
+    }
+    const old = this.doc;
+    this.pending = await store.listProposals(latest.id);
+    if (latest.updatedAt !== old.updatedAt) {
+      this.doc = migrate(latest);
+      this.onChange({ remote: true, previous: old });
+    } else this.onChange({ library: true });
+  }
+
+  start(id) { return this.run(() => this.startNow(id)); }
+  async startNow(id) {
+    const list = await store.listDocs();
+    if (list.length) return this.openNow(list.find(d => d.id === id)?.id ?? list[0].id);
+    return this.createNow();
+  }
+
+  async openNow(id) {
+    const d = migrate(await store.getDoc(id));
+    if (!d) throw Error("No saved canvas with that id in this browser.");
+    this.pending = await store.listProposals(id);
+    this.doc = d;
+    this.onChange({ opened: true });
+    return { id, title: d.title, revision: this.revision, elements: d.blocks.length };
+  }
+
+  open(id) { return this.run(() => this.openNow(id)); }
+
+  async createNow(title = "Untitled canvas", content = null) {
+    const doc = newDoc(title);
+    if (content) Object.assign(doc, fromExport(content));
+    await store.putDoc(doc);
+    this.announce(doc.id);
+    return this.openNow(doc.id);
+  }
+
+  create(title, content) { return this.run(() => this.createNow(title, content)); }
+
+  remove(expected) {
+    return this.run(() => this.guard(async () => {
+      this.check(expected);
+      await store.deleteDoc(this.doc.id, this.doc.updatedAt);
+      this.announce();
+      return this.startNow();
+    }));
+  }
+
+  // The host can cancel up to the durable commit boundary. Once a transaction
+  // has started, report its real outcome even if the request was cancelled.
+  async save(tx, meta) {
+    const base = this.doc;
+    const { doc: draft, ops, skipped } = tx;
+    const { actor, tool, kind = "edit", ref = null, proposalId, signal } = meta;
+    if (!ops.length) return { changed: false, revision: this.revision, skipped };
+    if (actor === "agent") {
+      const locked = this.editing();
+      if (locked && ops.some(op => op.op === "replace" || op.block?.id === locked || op.id === locked || op.key === locked)) {
+        throw Error("An author is editing this element. Propose the change or wait for them to finish.");
+      }
+    }
+    validateTree(draft);
+    draft.updatedAt = Math.max(Date.now(), base.updatedAt + 1);
+    const change = {
+      version: 2, docId: draft.id, at: draft.updatedAt, actor, tool, kind, ref,
+      summary: String(meta.summary || summary(tx)).slice(0, 200),
+      ops, inverse: tx.inverse(),
+      ...(proposalId && { proposalId, approvedBy: "user" }),
+    };
+    signal?.throwIfAborted?.();
+    const seq = await store.commit(draft, change, base.updatedAt, s => {
+      if (kind === "undo") {
+        draft.undo.pop();
+        draft.redo.push(ref);
+      } else if (kind === "redo") {
+        draft.redo.pop();
+        draft.undo.push(ref);
+      } else {
+        draft.undo = [...draft.undo, s].slice(-stackLimit);
+        draft.redo = [];
+      }
+    }, proposalId);
+    this.doc = draft;
+    if (proposalId) this.pending = this.pending.filter(p => p.id !== proposalId);
+    this.announce();
+    this.onChange({ change: { ...change, seq }, ids: new Set(ops.flatMap(touchedIds)), previous: base });
+    return { changed: true, seq, revision: this.revision, summary: change.summary, ...(skipped.length && { skipped }) };
+  }
+
+  edit(operations, options = {}) {
+    const { actor = "user", mode = "apply", signal } = options;
+    const docId = this.doc.id;
+    return this.run(() => this.guard(async () => {
+      if (docId !== this.doc.id) throw conflict();
+      if (actor === "agent" || options.revision) this.check(options.revision);
+      const tx = prepare(this.doc, operations, actor);
+      const label = String(options.summary || summary(tx)).slice(0, 180);
+      const meta = { actor, tool: options.tool || "edit", summary: label, signal };
+      const result = { ids: tx.ids, revision: this.revision };
+      if (actor === "agent" || mode !== "apply") result.errors = calculate(tx.doc).errors;
+      if (mode === "validate") return { ...result, valid: true, diff: changeDiff({ ops: tx.ops, inverse: tx.inverse() }) };
+      const deletes = tx.ops.some(op => op.op === "delete");
+      if (mode === "propose" || (actor === "agent" && (this.reviewOnly || deletes))) {
+        if (!tx.ops.length) return { ...result, changed: false };
+        if (this.pending.length >= 20) throw Error("Review existing proposals before adding another.");
+        const item = { id: newId("p"), docId, base: this.doc.updatedAt, summary: label, ops: tx.ops, at: Date.now() };
+        signal?.throwIfAborted?.();
+        await store.addProposal(item);
+        this.pending.push(item);
+        this.announce();
+        this.onChange({ proposal: item, library: true });
+        return { ...result, changed: false, proposal: item.id, status: "Awaiting human review. No document changes yet." };
+      }
+      if (mode !== "apply") throw Error("Mode must be apply, validate or propose.");
+      return { ...result, ...await this.save(tx, meta) };
+    }));
+  }
+
+  preview(id) {
+    const item = this.pending.find(p => p.id === id);
+    if (!item) throw Error("This proposal is no longer pending.");
+    if (item.docId !== this.doc.id || item.base !== this.doc.updatedAt) throw conflict();
+    const tx = new Tx(clone(this.doc));
+    for (const op of item.ops) tx.apply(op);
+    validateTree(tx.doc);
+    return { tx, item, diff: changeDiff({ ops: tx.ops, inverse: tx.inverse() }) };
+  }
+
+  review(id, accept) {
+    return this.run(() => this.guard(async () => {
+      if (accept) {
+        const { item, tx } = this.preview(id);
+        return this.save(tx, { actor: "agent", tool: "proposal", proposalId: id, summary: item.summary });
+      }
+      if (!this.pending.some(p => p.id === id)) throw Error("No such proposal.");
+      await store.rejectProposal(id);
+      this.pending = this.pending.filter(p => p.id !== id);
+      this.announce();
+      this.onChange({ library: true });
+    }));
+  }
+
+  history(limit = 50) { return store.listChanges(this.doc.id, limit); }
+  snapshots() { return store.listSnapshots(this.doc.id); }
+  list() { return store.listDocs(); }
+
+  step(kind, { seq, actor = "user", revision: expected, signal } = {}) {
+    const id = this.doc.id;
+    return this.run(() => this.guard(async () => {
+      if (id !== this.doc.id) throw conflict();
+      if (actor === "agent" || expected) this.check(expected);
+      if (actor === "agent" && this.reviewOnly) throw Error("The author has restricted changes to proposals. Ask them to change history.");
+      if (!["undo", "redo", "revert"].includes(kind)) throw Error("Choose undo, redo or revert.");
+      const ref = kind === "revert" ? seq : this.doc[kind].at(-1);
+      if (!Number.isInteger(ref)) throw Error("No change to " + kind + ".");
+      const c = await store.getChange(ref);
+      if (!c || c.docId !== id) throw Error("No such change on this canvas.");
+      const tx = new Tx(clone(this.doc));
+      for (const [i, raw] of (kind === "redo" ? c.ops : c.inverse).entries()) {
+        const op = kind === "revert" ? rebaseInverse(tx.doc, c.ops.at(-1 - i), raw, tx.skipped) : raw;
+        if (!op) continue;
+        if (kind === "revert" && op.op === "insert" && tx.doc.blocks.some(b => b.id === op.block.id)) {
+          tx.skipped.push("An element with that id already exists.");
+          continue;
+        }
+        tx.apply(op);
+      }
+      if (!c.version) Object.assign(tx.doc, fromExport({ version: 1, canvas: tx.doc }));
+      return this.save(tx, { actor, signal, tool: kind, kind, ref, summary: kind + " #" + ref + " · " + c.summary });
+    }));
+  }
+
+  snapshot(name, expected = this.revision) {
+    return this.run(() => this.guard(async () => {
+      this.check(expected);
+      const s = {
+        version: 2, id: newId("s"), docId: this.doc.id,
+        at: Date.now(), name: String(name || "").trim().slice(0, 120) || new Date().toLocaleString(),
+        canvas: contentOf(this.doc),
+      };
+      await store.addSnapshot(s, this.doc.updatedAt);
+      this.announce();
+      this.onChange({ library: true });
+      return { id: s.id, name: s.name, revision: this.revision };
+    }));
+  }
+
+  async snapshotContent(id) {
+    const s = await store.getSnapshot(id);
+    if (!s || s.docId !== this.doc.id) throw Error("Snapshot not found on this canvas.");
+    return fromExport({ version: s.version || 1, canvas: s.canvas });
+  }
+
+  restore(id, expected) {
+    return this.run(() => this.guard(async () => {
+      this.check(expected);
+      const tx = new Tx(clone(this.doc));
+      tx.apply({ op: "replace", value: await this.snapshotContent(id) });
+      return this.save(tx, { actor: "user", tool: "restore", summary: "Restored snapshot" });
+    }));
+  }
+}
