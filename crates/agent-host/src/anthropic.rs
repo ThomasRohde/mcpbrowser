@@ -559,7 +559,16 @@ async fn run_step(
                     }
                     continue;
                 }
-                let raw = r.text().await.unwrap_or_default();
+                let mut raw = Vec::new();
+                let mut response = r;
+                loop {
+                    match next_chunk_or_cmd(&mut response, cmd_rx).await {
+                        Ok(Some(bytes)) => raw.extend_from_slice(&bytes),
+                        Ok(None) => break,
+                        Err(end) => return end,
+                    }
+                }
+                let raw = String::from_utf8_lossy(&raw);
                 return StepEnd::Failed(api_error_text(status, &raw));
             }
             Err(err) => {
@@ -675,6 +684,7 @@ pub(crate) fn spawn_claude_api_session(
                 }
                 continue;
             };
+            let turn_start = messages.len();
             messages.push(json!({ "role": "user", "content": text }));
 
             let mut stop_reason = "MaxSteps".to_string();
@@ -721,8 +731,6 @@ pub(crate) fn spawn_claude_api_session(
 
                 match reason.as_str() {
                     "refusal" => {
-                        // The refused output is not kept; the history still ends on a user
-                        // message, so the next prompt continues the conversation.
                         let _ = ev_tx.send(AgentEvent::Error(refusal_message(
                             msg.stop_details.as_ref(),
                         )));
@@ -861,6 +869,10 @@ pub(crate) fn spawn_claude_api_session(
                 }
             }
 
+            // Do not resend a failed, refused or stopped prompt in the next request.
+            if stop_reason.is_empty() || stop_reason == "Cancelled" {
+                messages.truncate(turn_start);
+            }
             if !stop_reason.is_empty() {
                 let _ = ev_tx.send(AgentEvent::TurnCompleted { stop_reason });
             }
