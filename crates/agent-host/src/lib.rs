@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 mod codex;
+mod preferences;
+pub use preferences::AgentPreferences;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -93,6 +95,10 @@ impl AgentKind {
             _ => resolve_cli_command(self.binary_name()).is_some(),
         }
     }
+
+    pub fn uses_claude_cli(self) -> bool {
+        self == Self::ClaudeCode && resolve_cli_command("claude-agent-acp").is_none()
+    }
 }
 
 /// Configuration for the built-in Direct API tool-calling loop.
@@ -164,6 +170,10 @@ impl Default for ClaudeCliOptions {
 }
 
 impl ClaudeCliOptions {
+    pub fn selectors(&self) -> Vec<SessionSelector> {
+        claude_cli_selectors(&self.model, &self.effort)
+    }
+
     /// True when `config_id` is one of the Claude Code CLI pickers.
     pub fn is_cli_config(config_id: &str) -> bool {
         config_id == CLI_MODEL_CONFIG || config_id == CLI_EFFORT_CONFIG
@@ -235,14 +245,14 @@ impl CustomAgentProfile {
 }
 
 /// A selectable choice for an ACP session mode or configuration option (e.g., Model, Mode).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionOptionChoice {
     pub id: String,
     pub name: String,
 }
 
 /// Semantic role of an ACP session selector so the UI can group Model, Thinking, and Mode cleanly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionSelectorRole {
     Model,
     ThinkingLevel,
@@ -251,7 +261,8 @@ pub enum SessionSelectorRole {
 }
 
 /// Live session selector surfaced by an ACP agent (e.g., Mode, Model, or Thinking Level).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionSelector {
     /// `"mode"` for `session/set_mode`, or the ACP `config_id` for `session/set_config_option`.
     pub config_id: String,
@@ -393,6 +404,21 @@ pub fn spawn_agent_session(
     direct_api: Option<DirectApiConfig>,
     claude_cli: Option<ClaudeCliOptions>,
 ) -> Result<(AgentSessionHandle, mpsc::UnboundedReceiver<AgentEvent>)> {
+    spawn_agent_session_with_preferences(
+        kind, mcp_hub, cwd, custom_profile, direct_api, claude_cli, AgentPreferences::default(),
+    )
+}
+
+/// Restore the selected model and effort before the UI can send the first prompt.
+pub fn spawn_agent_session_with_preferences(
+    kind: AgentKind,
+    mcp_hub: mcp_hub::McpHubHandle,
+    cwd: PathBuf,
+    custom_profile: Option<CustomAgentProfile>,
+    direct_api: Option<DirectApiConfig>,
+    claude_cli: Option<ClaudeCliOptions>,
+    preferences: AgentPreferences,
+) -> Result<(AgentSessionHandle, mpsc::UnboundedReceiver<AgentEvent>)> {
     if kind == AgentKind::DirectApi {
         let config = direct_api.unwrap_or_default();
         if config.is_claude() {
@@ -405,7 +431,7 @@ pub fn spawn_agent_session(
     let mcp_stdio_bridge_addr = mcp_hub.stdio_bridge_addr().to_string();
 
     // Claude Code: prefer `claude-agent-acp` if installed, else direct CLI stream-json runner.
-    if kind == AgentKind::ClaudeCode && resolve_cli_command("claude-agent-acp").is_none() {
+    if kind.uses_claude_cli() {
         return claude_cli::spawn_claude_cli_session(
             mcp_endpoint_url,
             cwd,
@@ -415,7 +441,7 @@ pub fn spawn_agent_session(
 
     // OpenAI Codex: prefer `codex-acp` if installed, else direct `codex exec --json` runner.
     if kind == AgentKind::OpenAiCodex && resolve_cli_command("codex-acp").is_none() {
-        return spawn_codex_cli_session(mcp_endpoint_url, cwd);
+        return spawn_codex_cli_session(mcp_endpoint_url, cwd, preferences);
     }
 
     let config = build_acp_config(kind, &mcp_endpoint_url, custom_profile.as_ref())?;
@@ -533,6 +559,31 @@ pub fn spawn_agent_session(
                         session_resp.modes.as_ref(),
                         session_resp.config_options.as_deref(),
                     );
+                    while let Ok(options) = selector_rx.try_recv() {
+                        update_selectors(&mut live_selectors, &options);
+                    }
+
+                    // Set model first, then validate effort against its updated menu.
+                    // A queued first turn is released only after SessionReady.
+                    let restored = preferences.restore(&mut live_selectors, |id, value| {
+                        let req = SetSessionConfigOptionRequest::new(
+                            session_id.clone(), id, value.as_str(),
+                        );
+                        let connection = &connection;
+                        async move {
+                            let response = connection.send_request(req).block_task().await?;
+                            Ok(response.config_options)
+                        }
+                    }).await;
+                    if let Ok(true) = restored {
+                        // The reply contains the full, confirmed catalog. Don't replay
+                        // intermediate notifications from the previous switch over it.
+                        while selector_rx.try_recv().is_ok() {}
+                    } else if let Err(error) = restored {
+                        let _ = ev_tx.send(AgentEvent::Error(format!(
+                            "Could not restore the agent settings. {error} Check the model and effort before sending."
+                        )));
+                    }
 
                     let _ = ev_tx.send(AgentEvent::SessionReady {
                         agent: kind,
@@ -590,6 +641,7 @@ pub fn spawn_agent_session(
                                 );
                                 match connection.send_request(req).block_task().await {
                                     Ok(resp) => {
+                                        while selector_rx.try_recv().is_ok() {}
                                         update_selectors(&mut live_selectors, &resp.config_options);
                                         let _ = ev_tx.send(AgentEvent::SelectorsUpdated(
                                             live_selectors.clone(),
@@ -891,6 +943,7 @@ fn parse_claude_stream_event(
 fn spawn_codex_cli_session(
     mcp_endpoint_url: String,
     cwd: PathBuf,
+    preferences: AgentPreferences,
 ) -> Result<(AgentSessionHandle, mpsc::UnboundedReceiver<AgentEvent>)> {
     let bin = codex::binary().context("Could not find 'codex' in PATH")?;
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
@@ -911,10 +964,18 @@ fn spawn_codex_cli_session(
         .flatten()
         .into_iter()
         .collect();
-        if selectors.is_empty() {
-            let _ = ev_tx.send(AgentEvent::Warning(
-                "Codex model catalog unavailable. Using the CLI configuration.".into(),
-            ));
+        match codex::restore_model(&mut selectors, &preferences) {
+            Err(error) => {
+                let _ = ev_tx.send(AgentEvent::Error(format!(
+                    "{error} Check the Codex settings before sending."
+                )));
+            }
+            Ok(()) if selectors.is_empty() => {
+                let _ = ev_tx.send(AgentEvent::Warning(
+                    "Codex model catalog unavailable. Using the CLI configuration.".into(),
+                ));
+            }
+            Ok(()) => {}
         }
         let _ = ev_tx.send(AgentEvent::SessionReady {
             agent: AgentKind::OpenAiCodex,
@@ -1606,15 +1667,24 @@ fn classify_config_role(opt: &SessionConfigOption) -> SessionSelectorRole {
     }
     let id_lower = opt.id.0.to_lowercase();
     let name_lower = opt.name.to_lowercase();
-    if id_lower == "model" || name_lower == "model" {
-        SessionSelectorRole::Model
-    } else if id_lower.contains("mode") || name_lower == "mode" {
+    // Older adapters omit category. Don't turn a permission or mode into a
+    // replayable choice just because its label mentions reasoning or a model.
+    if id_lower.ends_with("mode") || name_lower.ends_with("mode") {
         SessionSelectorRole::Mode
+    } else if ["permission", "approval", "sandbox", "access"]
+        .iter()
+        .any(|token| id_lower.contains(token) || name_lower.contains(token))
+    {
+        SessionSelectorRole::Other
+    } else if id_lower == "model" || name_lower == "model" {
+        SessionSelectorRole::Model
     } else if id_lower.contains("thought")
         || id_lower.contains("think")
         || id_lower.contains("reason")
+        || id_lower.contains("effort")
         || name_lower.contains("think")
         || name_lower.contains("reason")
+        || name_lower.contains("effort")
     {
         SessionSelectorRole::ThinkingLevel
     } else {

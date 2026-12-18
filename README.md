@@ -99,6 +99,11 @@ The website is static and needs no account or build. Documents, revisions, snaps
 [Authoring and gallery](docs/canvas/README.md) · [11 public tools](docs/canvas/webmcp.md) · [How to test](docs/canvas/verification.md) · [Design decisions](docs/canvas/decisions.md)
 
 ### Universal AI Browsing & Embedded Multi-Agent Workspace (`agent-host` + `mcp-hub`)
+
+Each browser profile remembers the last agent you used and keeps its model and effort choices separately for each agent. You can pick from the saved menu while offline. For a new agent, open the model menu in the composer and choose **Connect to load models**. You can also choose **Refresh models** to update a saved menu. Neither action sends a chat message.
+
+When you start a chat, MCP Browser checks the saved model against the agent’s current options, then checks the available effort levels for that model. If the agent rejects a choice, your message stays unsent so you can review the new options and retry. The cache excludes permission settings and session modes. The available controls depend on the agent.
+
 | Agent Backend | Transport | Notes |
 |---|---|---|
 | **Antigravity** | Native ACP (`agy acp --stdio`) + `--mcp-stdio-bridge` | Live Model, Thinking Level & Mode dropdowns inside the composer |

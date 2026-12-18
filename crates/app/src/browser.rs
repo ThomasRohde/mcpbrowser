@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use chrono::Timelike as _;
 
 use agent_host::{
-    AgentEvent, AgentKind, AgentSessionHandle, SessionSelector, SessionSelectorRole,
+    AgentEvent, AgentKind, AgentPreferences, AgentSessionHandle, SessionSelector, SessionSelectorRole,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::bubble::{Bubble, BubbleVariant};
@@ -687,9 +687,11 @@ pub struct BrowserApp {
     agent_status: String,
     agent_connected_name: Option<String>,
     agent_selectors: Vec<SessionSelector>,
+    /// False for an unsaved or replaced custom adapter.
+    remember_session_pickers: bool,
     agent_permissions: Vec<(Uuid, String, oneshot::Sender<bool>)>,
     agent_busy: bool,
-    queued_prompt: Option<String>,
+    queued_prompt: Option<(usize, String)>,
     last_user_prompt: Option<String>,
     chat_entries: Vec<ChatEntry>,
     chat_history: Vec<SavedChatSession>,
@@ -1079,6 +1081,7 @@ impl BrowserApp {
         })
         .detach();
 
+        let agent_selectors = settings.cached_agent_selectors();
         let mut app = Self {
             playground_url,
             favorites_base_url,
@@ -1173,7 +1176,8 @@ impl BrowserApp {
             agent_session_gen: 0,
             agent_status: "Offline".to_string(),
             agent_connected_name: None,
-            agent_selectors: Vec::new(),
+            agent_selectors,
+            remember_session_pickers: true,
             agent_permissions: Vec::new(),
             agent_busy: false,
             queued_prompt: None,
@@ -1769,6 +1773,7 @@ impl BrowserApp {
             let was_connected = self.agent_session.is_some();
             self.teardown_agent_session("Cancelled because you restored a chat from another agent");
             self.settings.selected_agent = restored.agent;
+            self.agent_selectors = self.settings.cached_agent_selectors();
             self.save_settings();
             if was_connected {
                 self.connect_agent(window, cx);
@@ -1921,6 +1926,15 @@ impl BrowserApp {
         }
     }
 
+    fn remember_agent_selectors(&mut self) {
+        if self.agent_session.is_some() && !self.remember_session_pickers {
+            return;
+        }
+        if self.settings.remember_agent_selectors(&self.agent_selectors) {
+            self.save_settings();
+        }
+    }
+
     fn apply_agent_selector(
         &mut self,
         is_mode: bool,
@@ -1933,20 +1947,29 @@ impl BrowserApp {
             self.set_status_toast("Wait for the current turn to finish", false, cx);
             return;
         }
+        let Some(selector) = self.agent_selectors.iter_mut().find(|selector| {
+            selector.is_mode == is_mode && selector.config_id == config_id
+                && selector.choices.iter().any(|choice| choice.id == choice_id)
+        }) else {
+            return;
+        };
         if let Some(handle) = &self.agent_session {
-            // Remember Claude Code CLI picks for the next session.
-            if !is_mode
-                && self.settings.selected_agent == AgentKind::ClaudeCode
-                && self.settings.claude_cli.apply(&config_id, &choice_id)
-            {
-                self.save_settings();
+            if self.agent_connected_name.is_none() {
+                self.set_status_toast("Wait for the agent to connect", false, cx);
+                return;
             }
+            // Persist the adapter's confirmed result, never an attempted switch.
             if is_mode {
                 handle.set_mode(choice_id);
             } else {
                 handle.set_config_option(config_id, choice_id);
             }
             self.set_status_toast(format!("Requesting {choice_name}"), false, cx);
+        } else {
+            // The offline menu contains only remembered models and effort levels.
+            selector.current_id = choice_id;
+            self.remember_agent_selectors();
+            cx.notify();
         }
     }
 
@@ -3405,15 +3428,34 @@ impl BrowserApp {
         self.save_custom_profile_from_inputs(cx);
     }
 
+    fn custom_profile_from_inputs(&self, cx: &Context<Self>) -> agent_host::CustomAgentProfile {
+        agent_host::CustomAgentProfile {
+            name: self.settings.custom_agent.name.clone(),
+            command: self.custom_cmd_input.read(cx).value().to_string(),
+            args: self.custom_args_input.read(cx).value().to_string(),
+            env_lines: self.custom_env_input.read(cx).value().to_string(),
+            system_context: self.system_ctx_input.read(cx).value().to_string(),
+        }
+    }
+
+    fn direct_api_from_inputs(&self, cx: &Context<Self>) -> agent_host::DirectApiConfig {
+        agent_host::DirectApiConfig {
+            base_url: self.direct_url_input.read(cx).value().to_string(),
+            model: self.direct_model_input.read(cx).value().to_string(),
+            api_key: self.direct_key_input.read(cx).value().to_string(),
+        }
+    }
+
     fn save_custom_profile_from_inputs(&mut self, cx: &mut Context<Self>) {
-        self.settings.custom_agent.command = self.custom_cmd_input.read(cx).value().to_string();
-        self.settings.custom_agent.args = self.custom_args_input.read(cx).value().to_string();
-        self.settings.custom_agent.env_lines = self.custom_env_input.read(cx).value().to_string();
-        self.settings.custom_agent.system_context =
-            self.system_ctx_input.read(cx).value().to_string();
-        self.settings.direct_api.base_url = self.direct_url_input.read(cx).value().to_string();
-        self.settings.direct_api.model = self.direct_model_input.read(cx).value().to_string();
-        self.settings.direct_api.api_key = self.direct_key_input.read(cx).value().to_string();
+        let profile = self.custom_profile_from_inputs(cx);
+        if self.settings.set_custom_agent(profile) && self.settings.selected_agent == AgentKind::CustomAcp {
+            if self.agent_session.is_some() {
+                self.remember_session_pickers = false;
+            } else {
+                self.agent_selectors.clear();
+            }
+        }
+        self.settings.direct_api = self.direct_api_from_inputs(cx);
         self.save_settings();
         self.settings_saved_notice = Some("Settings saved".to_string());
         self.set_status_toast("Settings saved", false, cx);
@@ -5200,7 +5242,7 @@ impl BrowserApp {
         }
         self.cancel_all_pending_approvals(cancel_reason);
         self.agent_connected_name = None;
-        self.agent_selectors.clear();
+        self.agent_selectors = self.settings.cached_agent_selectors();
         self.agent_permissions.clear();
         self.agent_busy = false;
         self.queued_prompt = None;
@@ -5231,6 +5273,7 @@ impl BrowserApp {
 
         self.teardown_agent_session("Cancelled because you switched agents");
         self.settings.selected_agent = kind;
+        self.agent_selectors = self.settings.cached_agent_selectors();
         self.save_settings();
 
         if was_connected {
@@ -5257,32 +5300,31 @@ impl BrowserApp {
             existing.shutdown();
         }
         self.agent_connected_name = None;
-        self.agent_selectors.clear();
+        self.agent_selectors = self.settings.cached_agent_selectors();
         self.agent_permissions.clear();
-        self.agent_busy = false;
+        self.agent_busy = self.queued_prompt.is_some();
 
-        self.settings.custom_agent.command = self.custom_cmd_input.read(cx).value().to_string();
-        self.settings.custom_agent.args = self.custom_args_input.read(cx).value().to_string();
-        self.settings.custom_agent.env_lines = self.custom_env_input.read(cx).value().to_string();
-        self.settings.custom_agent.system_context =
-            self.system_ctx_input.read(cx).value().to_string();
-        self.settings.direct_api.base_url = self.direct_url_input.read(cx).value().to_string();
-        self.settings.direct_api.model = self.direct_model_input.read(cx).value().to_string();
-        self.settings.direct_api.api_key = self.direct_key_input.read(cx).value().to_string();
-
+        // Connecting can use edited fields. Saving a picker must never implicitly
+        // persist an unsaved API key or a custom agent's environment.
         let kind = self.settings.selected_agent;
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let custom_prof = Some(self.settings.custom_agent.clone());
-        let direct_api = Some(self.settings.direct_api.clone());
+        let custom_prof = self.custom_profile_from_inputs(cx);
+        let direct_api = self.direct_api_from_inputs(cx);
+        self.remember_session_pickers =
+            kind != AgentKind::CustomAcp || self.settings.matches_custom_agent(&custom_prof);
+        if !self.remember_session_pickers {
+            self.agent_selectors.clear();
+        }
 
         let _guard = self.runtime.enter();
-        match agent_host::spawn_agent_session(
+        match agent_host::spawn_agent_session_with_preferences(
             kind,
             self.mcp_hub.clone(),
             cwd,
-            custom_prof,
-            direct_api,
+            Some(custom_prof),
+            Some(direct_api),
             Some(self.settings.claude_cli.clone()),
+            AgentPreferences::from_selectors(&self.agent_selectors),
         ) {
             Ok((handle, mut ev_rx)) => {
                 self.agent_session = Some(handle);
@@ -5291,8 +5333,8 @@ impl BrowserApp {
                 cx.spawn_in(window, async move |this, cx| {
                     while let Some(ev) = ev_rx.recv().await {
                         let keep_going = this
-                            .update_in(cx, |app, _window, cx| {
-                                app.handle_agent_event(session_gen, ev, cx);
+                            .update_in(cx, |app, window, cx| {
+                                app.handle_agent_event(session_gen, ev, window, cx);
                             })
                             .is_ok();
                         if !keep_going {
@@ -5305,10 +5347,11 @@ impl BrowserApp {
             Err(err) => {
                 self.agent_status = "Failed".to_string();
                 self.agent_busy = false;
-                self.queued_prompt = None;
+                let message = format!("Failed to launch {}: {err}", kind.display_name());
+                let text = self.recover_queued_prompt(message, window, cx);
                 self.push_chat_entry(
                     ChatEntry::Notice {
-                        text: format!("Failed to launch {}: {err}", kind.display_name()),
+                        text,
                         is_error: true,
                     },
                     cx,
@@ -5323,9 +5366,10 @@ impl BrowserApp {
         cx.notify();
     }
 
-    fn build_agent_prompt_payload(&self, trimmed: &str) -> String {
+    fn build_agent_prompt_payload(&self, trimmed: &str, cx: &Context<Self>) -> String {
         let mut prefix = String::new();
-        let extra_ctx = self.settings.custom_agent.system_context.trim();
+        let context = self.system_ctx_input.read(cx).value();
+        let extra_ctx = context.trim();
         if !extra_ctx.is_empty() {
             prefix.push_str("[Instructions: ");
             prefix.push_str(extra_ctx);
@@ -5405,38 +5449,45 @@ impl BrowserApp {
             cx,
         );
 
-        // Zero-friction auto-connect: if offline, connect and dispatch on SessionReady
-        if self.agent_session.is_none() {
-            self.queued_prompt = Some(trimmed);
-            self.agent_busy = true;
-        self.unseen_agent_completion = false;
-        self.sync_taskbar_attention(false);
-            self.connect_agent(window, cx);
-            if self.agent_session.is_some() {
-                self.agent_busy = true;
-        self.unseen_agent_completion = false;
-        self.sync_taskbar_attention(false);
-            }
-            cx.notify();
-            return;
-        }
-
-        // If connecting (session spawned but not yet SessionReady), queue it cleanly
+        // Wait for the agent to confirm its model and effort before the first turn.
         if self.agent_connected_name.is_none() {
-            self.queued_prompt = Some(trimmed);
+            self.queued_prompt = Some((id, trimmed));
             self.agent_busy = true;
-        self.unseen_agent_completion = false;
-        self.sync_taskbar_attention(false);
-            cx.notify();
-            return;
+            self.unseen_agent_completion = false;
+            self.sync_taskbar_attention(false);
+            if self.agent_session.is_none() {
+                self.connect_agent(window, cx);
+            }
+        } else {
+            self.dispatch_prompt_now(&trimmed, cx);
         }
-
-        self.dispatch_prompt_now(&trimmed, cx);
         cx.notify();
     }
 
+    /// Keep a newer draft intact. Otherwise return the unsent message to the
+    /// composer and remove its temporary transcript entry so a retry appears once.
+    fn recover_queued_prompt(
+        &mut self,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let Some((queued_id, prompt)) = self.queued_prompt.take() else {
+            return message;
+        };
+        if self.prompt_input.read(cx).value().is_empty() {
+            self.prompt_input.update(cx, |input, cx| input.set_value(prompt, window, cx));
+            self.chat_entries.retain(|entry| {
+                !matches!(entry, ChatEntry::User { id, .. } if *id == queued_id)
+            });
+            let len = self.chat_entries.len();
+            self.chat_scroller.update(cx, |scroller, cx| scroller.reset(len, cx));
+        }
+        format!("Your message was not sent. {message}")
+    }
+
     fn dispatch_prompt_now(&mut self, trimmed: &str, cx: &mut Context<Self>) {
-        let payload = self.build_agent_prompt_payload(trimmed);
+        let payload = self.build_agent_prompt_payload(trimmed, cx);
         let Some(handle) = &self.agent_session else {
             self.agent_busy = false;
             return;
@@ -5461,6 +5512,7 @@ impl BrowserApp {
         &mut self,
         session_gen: u64,
         event: AgentEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if session_gen != self.agent_session_gen {
@@ -5486,13 +5538,15 @@ impl BrowserApp {
             } => {
                 self.agent_connected_name = Some(agent_name.clone());
                 self.agent_selectors = selectors;
+                self.remember_agent_selectors();
                 self.agent_status = format!("Connected · {agent_name}");
-                if let Some(pending) = self.queued_prompt.take() {
+                if let Some((_, pending)) = self.queued_prompt.take() {
                     self.dispatch_prompt_now(&pending, cx);
                 }
             }
             AgentEvent::SelectorsUpdated(selectors) => {
                 self.agent_selectors = selectors;
+                self.remember_agent_selectors();
             }
             AgentEvent::TextDelta(delta) => {
                 if let Some(ChatEntry::Assistant { text, .. }) = self.chat_entries.last_mut() {
@@ -5601,11 +5655,11 @@ impl BrowserApp {
                 self.agent_permissions.clear();
                 self.prune_abandoned_approvals();
                 self.agent_busy = false;
-                self.queued_prompt = None;
+                let text = self.recover_queued_prompt(err, window, cx);
                 self.agent_status = "Error".to_string();
                 self.push_chat_entry(
                     ChatEntry::Notice {
-                        text: err,
+                        text,
                         is_error: true,
                     },
                     cx,
@@ -5624,9 +5678,12 @@ impl BrowserApp {
                 self.sync_taskbar_attention(false);
                 self.agent_session = None;
                 self.agent_connected_name = None;
-                self.agent_selectors.clear();
+                self.agent_selectors = self.settings.cached_agent_selectors();
                 self.agent_busy = false;
-                self.queued_prompt = None;
+                if self.queued_prompt.is_some() {
+                    let text = self.recover_queued_prompt("Agent disconnected.".into(), window, cx);
+                    self.push_chat_entry(ChatEntry::Notice { text, is_error: true }, cx);
+                }
                 self.agent_status = "Offline".to_string();
             }
         }
@@ -8577,7 +8634,22 @@ impl BrowserApp {
         let model_primary_label = model_sel
             .as_ref()
             .map(|s| s.current_name().unwrap_or("Choose model").to_string())
-            .unwrap_or_else(|| selected.short_label().to_string());
+            .unwrap_or_else(|| {
+                if selected == AgentKind::DirectApi {
+                    let model = self.direct_model_input.read(cx).value();
+                    if model.is_empty() {
+                        selected.short_label().to_string()
+                    } else {
+                        model.to_string()
+                    }
+                } else if !is_connected {
+                    "Choose model".to_string()
+                } else if !is_ready {
+                    "Loading models…".to_string()
+                } else {
+                    selected.short_label().to_string()
+                }
+            });
         let thinking_sub_label = thinking_sel
             .as_ref()
             .and_then(|s| s.current_name().map(String::from));
@@ -9906,6 +9978,13 @@ impl BrowserApp {
                                                 Button::new("composer-model-menu")
                                                     .xsmall()
                                                     .ghost()
+                                                    .tooltip(if selected == AgentKind::DirectApi {
+                                                        "Change the API model in Settings"
+                                                    } else if is_connected {
+                                                        "Choose model and effort"
+                                                    } else {
+                                                        "Choose saved settings or load models without sending a message"
+                                                    })
                                                     .dropdown_caret(true)
                                                     .child(
                                                         div()
@@ -9954,6 +10033,33 @@ impl BrowserApp {
                                                                 let mut m = menu
                                                                     .min_w(px(230.0))
                                                                     .max_h(px(380.0));
+                                                                if selected == AgentKind::DirectApi {
+                                                                    let e = entity.clone();
+                                                                    m = m.item(PopupMenuItem::new("Edit model in Settings")
+                                                                        .on_click(move |_, _, cx| {
+                                                                            e.update(cx, |this, cx| {
+                                                                                this.open_settings_section(SettingsSection::AgentsAndBridge, cx);
+                                                                            });
+                                                                        }));
+                                                                } else if !is_connected {
+                                                                    let e = entity.clone();
+                                                                    let label = if model_s.is_some() {
+                                                                        "Refresh models"
+                                                                    } else {
+                                                                        "Connect to load models"
+                                                                    };
+                                                                    m = m.item(PopupMenuItem::new(label)
+                                                                        .icon(IconName::Plug)
+                                                                        .on_click(move |_, window, cx| {
+                                                                            e.update(cx, |this, cx| {
+                                                                                if this.agent_session.is_none()
+                                                                                    && this.settings.selected_agent == selected
+                                                                                {
+                                                                                    this.connect_agent(window, cx);
+                                                                                }
+                                                                            });
+                                                                        }));
+                                                                }
                                                                 if let Some(sel) = &model_s {
                                                                     m = m.label(sel.label.clone());
                                                                     for ch in &sel.choices {
