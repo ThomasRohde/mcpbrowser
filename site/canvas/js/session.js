@@ -12,6 +12,18 @@ const conflict = () => Object.assign(Error("The canvas changed. Read the current
 const summary = tx => summarize(tx.ops).slice(0, 180);
 const stackLimit = 200;
 
+function observations(model, requested) {
+  const ids = requested ?? Object.keys(model.values).slice(0,30);
+  if (!Array.isArray(ids) || ids.length > 30) throw Error("Observe up to 30 element ids.");
+  return Object.fromEntries(ids.map(id => {
+    if (typeof id !== "string" || !Object.hasOwn(model.resolved,id)) throw Error("Unknown observation id '" + id + "'.");
+    const value = model.errors[id] ? { error:model.errors[id] } :
+      model.tables[id] ? { rows:model.tables[id].rows.length } :
+      Object.hasOwn(model.values,id) ? model.values[id] : model.resolved[id].text ?? null;
+    return [id, typeof value === "string" && value.length > 400 ? value.slice(0,399)+"…" : value];
+  }));
+}
+
 export class Session {
   doc = null;
   pending = [];
@@ -148,11 +160,16 @@ export class Session {
     return this.run(() => this.guard(async () => {
       if (docId !== this.doc.id) throw conflict();
       if (actor === "agent" || options.revision) this.check(options.revision);
+      if (!["validate","propose","apply"].includes(mode)) throw Error("Mode must be apply, validate or propose.");
       const tx = prepare(this.doc, operations, actor);
       const label = String(options.summary || summary(tx)).slice(0, 180);
       const meta = { actor, tool: options.tool || "edit", summary: label, signal };
       const result = { ids: tx.ids, revision: this.revision };
-      if (actor === "agent" || mode !== "apply") result.errors = calculate(tx.doc).errors;
+      if (actor === "agent" || mode !== "apply") {
+        const model = calculate(tx.doc);
+        result.errors = model.errors;
+        if (mode === "validate" || options.observe) result.values = observations(model,options.observe);
+      }
       if (mode === "validate") return { ...result, valid: true, diff: changeDiff({ ops: tx.ops, inverse: tx.inverse() }) };
       const deletes = tx.ops.some(op => op.op === "delete");
       if (mode === "propose" || (actor === "agent" && (this.reviewOnly || deletes))) {
@@ -166,7 +183,6 @@ export class Session {
         this.onChange({ proposal: item, library: true });
         return { ...result, changed: false, proposal: item.id, status: "Awaiting human review. No document changes yet." };
       }
-      if (mode !== "apply") throw Error("Mode must be apply, validate or propose.");
       return { ...result, ...await this.save(tx, meta) };
     }));
   }

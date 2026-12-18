@@ -1,526 +1,365 @@
-// App shell: loads the open canvas, runs transactions, keeps the change log,
-// draws the side panel, and registers the WebMCP tools.
-
-import * as store from "./store.js";
-import {
-  Tx, newDoc, newId, clone, summarize, touchedIds, toExport, fromExport, scopeCss, rebaseInverse,
-} from "./model.js";
+import { $, $$, el, button, guard, toast, sep, modal } from "./ui.js";
+import { Session } from "./session.js";
+import { BLOCK_TYPES, clone, scopeCss } from "./model.js";
+import { blockAt } from "./commands.js";
 import { renderDoc } from "./render.js";
-import { buildTools } from "./tools.js";
+import { bindEditing, positionTools } from "./editor.js";
+import { bindPanels } from "./panels.js";
+import { exportMenu, files, gallery, help, palette, pickFile, welcome } from "./library.js";
+import { buildTools, registerTools } from "./tools.js";
+import { GALLERY } from "./gallery.js";
 
-const $ = (sel) => document.querySelector(sel);
-const page = $("#page");
-const userCss = $("#user-css");
-const channel = "BroadcastChannel" in window ? new BroadcastChannel("webmcp-canvas") : null;
-const UNDO_LIMIT = 200;
-
-let doc = null;
-let queue = Promise.resolve();
-let pageCssText = "";
-let tools = [];
-let mcpApi = null;
-
-// ---------------------------------------------------------------------------
-// Transactions
-// ---------------------------------------------------------------------------
-
-/** Run one change at a time, so concurrent tool calls never interleave. */
-function serial(fn) {
-  const next = queue.then(fn, fn);
-  queue = next.catch(() => {});
-  return next;
-}
-
-/**
- * Build a change on a copy of the doc with `build(tx)`, then save the doc and
- * its change record together. Throws (and changes nothing) if `build` throws.
- * Must run inside `serial`. If another tab saved the same canvas first, the
- * doc is reloaded and `build` runs again on the fresh copy.
- */
-async function commitNow({ tool, summary = null, actor = "agent", kind = "edit", ref = null, lenient = false }, build) {
-  for (let attempt = 0; ; attempt++) {
-    const draft = clone(doc);
-    const base = doc.updatedAt;
-    const tx = new Tx(draft, lenient);
-    await build(tx);
-    const stackOnly = kind === "undo" || kind === "redo";
-    if (!tx.ops.length && !stackOnly) {
-      return { changed: false, message: tx.skipped.length ? "Nothing could be applied." : "No change.", skipped: tx.skipped };
-    }
-    draft.updatedAt = Math.max(Date.now(), base + 1);
-    const change = {
-      docId: draft.id,
-      at: draft.updatedAt,
-      actor,
-      tool,
-      kind,
-      ref,
-      summary: summary || summarize(tx.ops),
-      ops: tx.ops,
-      inverse: tx.inverse(),
-    };
-    let seq;
-    try {
-      seq = await store.commit(draft, change, base, (s, d) => {
-        if (kind === "undo") {
-          d.undo.pop();
-          d.redo.push(ref);
-        } else if (kind === "redo") {
-          d.redo.pop();
-          d.undo.push(ref);
-        } else {
-          d.undo.push(s);
-          d.undo = d.undo.slice(-UNDO_LIMIT);
-          d.redo = [];
-        }
-      });
-    } catch (err) {
-      if (!(err instanceof store.StaleError) || attempt >= 2) throw err;
-      const fresh = await store.getDoc(doc.id);
-      if (!fresh) throw new Error("This canvas was deleted in another tab.");
-      doc = fresh;
-      render();
-      continue;
-    }
-    doc = draft;
-    render(new Set(tx.ops.flatMap(touchedIds)));
-    announce();
-    return { changed: true, seq, summary: change.summary, ...(tx.skipped.length ? { skipped: tx.skipped } : {}) };
-  }
-}
-
-const commit = (meta, build) => serial(() => commitNow(meta, build));
-
-/** Undo or redo the top of a stack. Target lookup and write run as one serial step. */
-function step(kind, actor) {
-  return serial(async () => {
-    const stack = kind === "undo" ? "undo" : "redo";
-    const ref = doc[stack].at(-1);
-    if (ref === undefined) return { changed: false, message: `Nothing to ${kind}.` };
-    const c = await store.getChange(ref);
-    const ops = kind === "undo" ? c.inverse : c.ops;
-    return commitNow({ tool: kind, actor, kind, ref, lenient: true, summary: `${kind} #${ref}: ${c.summary}` }, (tx) => {
-      if (tx.doc[stack].at(-1) !== ref) throw new Error("History changed in another tab. Try again.");
-      ops.forEach((op) => tx.apply(op));
-    });
-  });
-}
-
-const undo = (actor = "agent") => step("undo", actor);
-const redo = (actor = "agent") => step("redo", actor);
-
-/**
- * Revert one earlier change without undoing later ones. Updates are undone
- * field by field: a field that changed again later is kept and reported.
- */
-function revert(seq, actor = "user") {
-  return serial(async () => {
-    const c = await store.getChange(seq);
-    if (!c || c.docId !== doc.id) throw new Error(`No change #${seq} on this canvas.`);
-    const n = c.ops.length;
-    return commitNow({ tool: "revert_change", actor, kind: "revert", ref: seq, lenient: true, summary: `revert #${seq}: ${c.summary}` }, (tx) => {
-      c.inverse.forEach((inv, i) => {
-        const op = rebaseInverse(tx.doc, c.ops[n - 1 - i], inv, tx.skipped);
-        if (op) tx.apply(op);
-      });
-    });
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Canvases, snapshots, import/export
-// ---------------------------------------------------------------------------
-
-function setHash(id) {
-  history.replaceState(null, "", `#doc=${encodeURIComponent(id)}`);
-}
-
-const hashId = () => new URLSearchParams(location.hash.slice(1)).get("doc");
-
-async function open(id) {
-  const d = await store.getDoc(id);
-  if (!d) throw new Error(`No canvas with id '${id}'.`);
-  doc = d;
-  setHash(d.id);
-  render();
-  await refreshPanel();
-  return { opened: d.id, title: d.title, elements: d.blocks.length };
-}
-
-/** Create and open a canvas. Must run inside `serial`. */
-async function createCanvasNow(title) {
-  const d = newDoc(title && String(title).trim() ? String(title).trim() : "Untitled canvas");
-  await store.putDoc(d);
-  announce(d.id);
-  return open(d.id);
-}
-
-// Canvas-level operations take their place in the queue before any await, so
-// a later edit or snapshot always lands on the canvas they leave open.
-const createCanvas = (title) => serial(() => createCanvasNow(title));
-
-function deleteCanvas(id) {
-  return serial(async () => {
-    const list = await store.listDocs();
-    if (!list.some((c) => c.id === id)) throw new Error(`No canvas with id '${id}'.`);
-    await store.deleteDoc(id);
-    announce(id);
-    if (doc.id === id) {
-      const rest = list.filter((c) => c.id !== id);
-      if (rest.length) await open(rest[0].id);
-      else await createCanvasNow();
-    } else await refreshPanel();
-    return { deleted: true, id, openId: doc.id };
-  });
-}
-
-/** Runs in the queue, so it captures the doc after any pending edit or switch. */
-function createSnapshot(name) {
-  return serial(async () => {
-    const snap = { id: newId("s"), docId: doc.id, name: String(name || "").trim().slice(0, 120) || new Date().toLocaleString(), at: Date.now(), canvas: clone({ title: doc.title, theme: doc.theme, css: doc.css, blocks: doc.blocks }) };
-    await store.addSnapshot(snap);
-    queueMicrotask(refreshPanel);
-    return { id: snap.id, name: snap.name, elements: snap.canvas.blocks.length };
-  });
-}
-
-function restoreSnapshot(id, actor = "user") {
-  // Lookup and write share one queue slot, so later edits land after the restore.
-  return serial(async () => {
-    const s = await store.getSnapshot(id);
-    if (!s) throw new Error(`No snapshot '${id}'.`);
-    if (s.docId !== doc.id) throw new Error(`Snapshot '${id}' belongs to another canvas.`);
-    return commitNow({ tool: "restore_snapshot", actor, summary: `restored snapshot '${s.name}'` }, (tx) => {
-      if (s.docId !== tx.doc.id) throw new Error(`Snapshot '${id}' belongs to another canvas.`);
-      tx.apply({ op: "replace", value: s.canvas });
-    });
-  });
-}
-
-function importJson(data, actor = "user") {
-  const value = fromExport(data);
-  return commit({ tool: "import_json", actor, summary: `imported '${value.title}' (${value.blocks.length} elements)` }, (tx) => tx.apply({ op: "replace", value }));
-}
-
-const fileName = (ext) => `${(doc.title || "canvas").replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "").toLowerCase() || "canvas"}.${ext}`;
-
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-}
-
-async function exportHtml() {
-  if (!pageCssText) pageCssText = await (await fetch(new URL("../page.css", import.meta.url))).text();
-  const copy = page.cloneNode(true);
-  copy.querySelectorAll(".cv-flash").forEach((n) => n.classList.remove("cv-flash"));
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(doc.title)}</title>
-<style>
-html, body { margin: 0; min-height: 100%; }
-${pageCssText}
-${scopeCss(doc.css)}
-</style>
-</head>
-<body>
-${copy.outerHTML}
-</body>
-</html>
-`;
-}
-
-function download(name, text, type) {
-  const url = URL.createObjectURL(new Blob([text], { type }));
-  const a = Object.assign(document.createElement("a"), { href: url, download: name });
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-// ---------------------------------------------------------------------------
-// Rendering and side panel
-// ---------------------------------------------------------------------------
-
-function render(flash) {
-  renderDoc(page, userCss, doc, flash);
-  document.title = `${doc.title} · WebMCP Canvas`;
-  $("#title").value = doc.title;
-  $("#empty").hidden = doc.blocks.length > 0;
-  $("#undo").disabled = !doc.undo.length;
-  $("#redo").disabled = !doc.redo.length;
-  $("#stage").dataset.mode = doc.theme.mode;
-  queueMicrotask(refreshPanel);
-}
-
-function node(tag, attrs = {}, ...kids) {
-  const n = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k === "text") n.textContent = v;
-    else if (k === "class") n.className = v;
-    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
-    else n.setAttribute(k, v === true ? "" : v);
-  }
-  for (const c of kids.flat()) if (c) n.append(c);
-  return n;
-}
-
-const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-
-let panelBusy = false;
-let panelDirty = false;
-async function refreshPanel() {
-  if (!doc) return;
-  if (panelBusy) {
-    panelDirty = true;
-    return;
-  }
-  panelBusy = true;
-  panelDirty = false;
-  try {
-    const [canvases, changes, snaps] = await Promise.all([store.listDocs(), store.listChanges(doc.id, 100), store.listSnapshots(doc.id)]);
-
-    $("#canvas-select").replaceChildren(...canvases.map((c) => node("option", { value: c.id, selected: c.id === doc.id, text: c.title })));
-
-    const reverted = new Set(changes.filter((c) => c.kind === "revert" || c.kind === "undo").map((c) => c.ref));
-    $("#changes").replaceChildren(
-      ...(changes.length
-        ? changes.map((c) =>
-            node("li", { class: `change ${c.actor} ${reverted.has(c.seq) ? "reverted" : ""}` },
-              node("div", { class: "change-head" },
-                node("span", { class: "seq", text: `#${c.seq}` }),
-                node("span", { class: `actor ${c.actor}`, text: c.actor }),
-                node("span", { class: "tool", text: c.tool }),
-                node("time", { datetime: new Date(c.at).toISOString(), title: dateFmt.format(c.at), text: timeFmt.format(c.at) })),
-              node("div", { class: "change-summary", text: c.summary }),
-              node("button", { class: "link", title: "Undo just this change", text: "Revert", onclick: () => revert(c.seq, "user").catch(toast) })))
-        : [node("li", { class: "muted", text: "No changes yet." })]),
-    );
-
-    $("#snapshots").replaceChildren(
-      ...(snaps.length
-        ? snaps.map((s) =>
-            node("li", { class: "snap" },
-              node("div", {}, node("strong", { text: s.name }), node("div", { class: "muted", text: `${dateFmt.format(s.at)} · ${s.canvas.blocks.length} elements` })),
-              node("div", { class: "row" },
-                node("button", { class: "link", text: "Restore", onclick: () => restoreSnapshot(s.id, "user").catch(toast) }),
-                node("button", { class: "link danger", text: "Delete", onclick: async () => { await store.deleteSnapshot(s.id); refreshPanel(); } }))))
-        : [node("li", { class: "muted", text: "No snapshots yet." })]),
-    );
-  } finally {
-    panelBusy = false;
-    if (panelDirty) refreshPanel();
-  }
-}
-
-function drawToolList() {
-  $("#tool-count").textContent = String(tools.length);
-  $("#tools").replaceChildren(
-    ...tools.map((t) =>
-      node("li", {},
-        node("details", {},
-          node("summary", {}, node("code", { text: t.name }), t.annotations?.readOnlyHint ? node("span", { class: "badge", text: "read" }) : null),
-          node("p", { text: t.description })))),
-  );
-}
-
-function setStatus() {
-  const pill = $("#mcp-status");
-  if (mcpApi) {
-    pill.textContent = `WebMCP · ${tools.length} tools`;
-    pill.className = "pill ok";
-    pill.title = `Tools registered with ${mcpApi}.`;
-  } else {
-    pill.textContent = "WebMCP not found";
-    pill.className = "pill warn";
-    pill.title = "Open this page in MCP Browser (or another WebMCP-enabled browser) so an agent can use its tools.";
-  }
-}
-
-let toastTimer = null;
-function toast(err) {
-  const t = $("#toast");
-  t.textContent = err instanceof Error ? err.message : String(err);
-  t.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.hidden = true), 4000);
-}
-
-function confirmDialog(message) {
-  return new Promise((resolve) => {
-    const dlg = $("#confirm");
-    $("#confirm-text").textContent = message;
-    dlg.returnValue = "";
-    dlg.addEventListener("close", () => resolve(dlg.returnValue === "yes"), { once: true });
-    dlg.showModal();
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Cross-tab sync
-// ---------------------------------------------------------------------------
-
-function announce(id = doc.id) {
-  channel?.postMessage({ docId: id });
-}
-
-channel?.addEventListener("message", (e) => {
-  serial(async () => {
-    if (doc && e.data?.docId === doc.id) {
-      const d = await store.getDoc(doc.id);
-      if (d) {
-        doc = d;
-        render();
-      } else {
-        // Deleted in another tab: move to another canvas, or start a new one.
-        const rest = await store.listDocs();
-        if (rest.length) await open(rest[0].id);
-        else {
-          const fresh = newDoc("Untitled canvas");
-          await store.putDoc(fresh);
-          await open(fresh.id);
-        }
-        toast("That canvas was deleted in another tab.");
-      }
-    }
-    await refreshPanel();
-  });
-});
-
-// ---------------------------------------------------------------------------
-// WebMCP registration
-// ---------------------------------------------------------------------------
-
-function registerTools() {
-  if (mcpApi) return true;
-  const docMc = document.modelContext;
-  const navMc = navigator.modelContext;
-  try {
-    if (docMc && typeof docMc.registerTool === "function") {
-      tools.forEach((t) => docMc.registerTool(t));
-      mcpApi = "document.modelContext";
-    } else if (navMc && typeof navMc.registerTool === "function") {
-      tools.forEach((t) => navMc.registerTool(t));
-      mcpApi = "navigator.modelContext";
-    } else if (navMc && typeof navMc.provideContext === "function") {
-      navMc.provideContext({ tools });
-      mcpApi = "navigator.modelContext";
-    }
-  } catch (err) {
-    console.error("WebMCP registration failed", err);
-  }
-  setStatus();
-  return !!mcpApi;
-}
-
-// ---------------------------------------------------------------------------
-// Boot
-// ---------------------------------------------------------------------------
-
-const api = {
-  doc: () => doc,
-  commit,
-  undo: () => undo("agent"),
-  redo: () => redo("agent"),
-  revert,
-  history: (limit) => store.listChanges(doc.id, Math.min(200, Math.max(1, Number(limit) || 20))),
-  createSnapshot,
-  snapshots: () => store.listSnapshots(doc.id),
-  restoreSnapshot,
-  exportJson: async () => toExport(doc),
-  importJson,
-  exportHtml,
-  fileName,
-  listCanvases: () => store.listDocs(),
-  createCanvas,
-  openCanvas: (id) => serial(() => open(String(id))),
-  deleteCanvas,
-  confirm: confirmDialog,
+const s = new Session();
+const stage = $("#stage"), page = $("#page"), title = $("#title");
+const ui = {
+  s, stage, page, nodes:new Map(), selection:new Set(), focused:null, mode:"edit",
+  point:null, highlight:null, region:null, panel:null, inline:null, zoom:1,
+  preview:null, tables:Object.create(null), host:null, tools:[], frame:0,
 };
 
-function wireUi() {
-  $("#undo").addEventListener("click", () => undo("user").catch(toast));
-  $("#redo").addEventListener("click", () => redo("user").catch(toast));
-  $("#canvas-select").addEventListener("change", (e) => serial(() => open(e.target.value)).catch(toast));
-  $("#new-canvas").addEventListener("click", () => createCanvas().catch(toast));
-  $("#title").addEventListener("change", (e) => {
-    const t = e.target.value.trim().slice(0, 200);
-    if (!t || t === doc.title) return void (e.target.value = doc.title);
-    commit({ tool: "set_title", actor: "user" }, (tx) => tx.apply({ op: "meta", key: "title", value: t })).catch(toast);
-  });
-  $("#toggle-panel").addEventListener("click", () => document.body.classList.toggle("panel-hidden"));
-  for (const tab of document.querySelectorAll("[data-tab]")) {
-    tab.addEventListener("click", () => {
-      document.querySelectorAll("[data-tab]").forEach((t) => t.setAttribute("aria-selected", String(t === tab)));
-      document.querySelectorAll("[data-pane]").forEach((p) => (p.hidden = p.dataset.pane !== tab.dataset.tab));
-    });
+function setupChrome() {
+  $("#actions").append(
+    button("agent","Agent access","agent","WebMCP","host"),
+    button("history","History and proposals","history"),
+    button("note","Notes","notes"),
+    sep(),button("present","Presentation (Ctrl+Enter)","present","Present"),
+    button("export","Export","export","Export","primary"),button("more","More commands","palette"));
+  $("#dock").append(
+    button("plus","Insert a block (/)","insert","","primary"),
+    button("text","Add text","text"), button("board","Sketch a layout (R)","draw"),
+    button("table","Import CSV, TSV or JSON","data"),sep(),
+    button("layers","Outline","layers"),button("inspect","Properties (P)","inspect"),sep(),
+    button("undo","Undo (Ctrl+Z)","undo"),button("redo","Redo (Ctrl+Y)","redo"));
+  $("#zoom").append(
+    button("minus","Zoom out","out"),button(null,"Reset zoom","reset","100%"),button("plus","Zoom in","in"),sep(),
+    button("focus","Focus mode (F)","focus"),button("help","Keyboard shortcuts (?)","help"));
+  ui.toolsButtons = Object.fromEntries($$("[data-action]").map(n=>[n.dataset.action,n]));
+  ui.toolsButtons.notes.append(el("small",{hidden:true}));
+  document.documentElement.dataset.appearance = localStorage.getItem("canvas-ui") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  s.reviewOnly = localStorage.getItem("canvas-review") === "yes";
+  welcome(ui);
+}
+
+function sync() {
+  const d = s.doc;
+  if (!d) return;
+  const btn = ui.toolsButtons;
+  btn.undo.disabled = !d.undo.length;
+  btn.redo.disabled = !d.redo.length;
+  btn.present.disabled = !d.blocks.length;
+  for (const k of ["history","notes","agent","inspect","layers"]) btn[k].classList.toggle("active",ui.panel === k);
+  const pending = s.pending.length;
+  let review = $("#pending");
+  if (pending && !review) {
+    review = button("check","Review agent proposals","proposals","Review","proposal");
+    review.id = "pending";
+    $("#actions").prepend(review);
   }
-  $("#snapshot-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const input = $("#snapshot-name");
-    createSnapshot(input.value).then(() => (input.value = "")).catch(toast);
+  if (review) {
+    review.hidden = !pending;
+    $("span",review).textContent = "Review " + pending;
+  }
+  const count = d.threads.filter(t=>!t.resolved).length;
+  const bubble = $("small",btn.notes);
+  bubble.textContent = count;
+  bubble.hidden = !count;
+  btn.agent.classList.toggle("available", !!ui.host);
+  btn.agent.title = ui.host ? ui.tools.length + " WebMCP tools registered" : "Agent access · No host detected";
+  btn.reset.querySelector("span").textContent = Math.round(ui.zoom*100)+"%";
+  document.body.dataset.mode = ui.mode;
+  document.body.classList.toggle("previewing",!!ui.preview);
+  $("#save").textContent = "Saved locally";
+  if (document.activeElement !== title) title.value = d.title;
+  document.title = d.title + " · WebMCP Canvas";
+  requestAnimationFrame(()=>{positionTools(ui); renderPins();});
+}
+
+function renderPins() {
+  const pins = $("#pins");
+  pins.replaceChildren();
+  if (ui.mode !== "edit" || ui.preview || !s.doc) return;
+  const origin = $("#sheet").getBoundingClientRect();
+  const used = new Map();
+  for (const [i,t] of s.doc.threads.filter(t=>!t.resolved).entries()) {
+    const n = ui.nodes.get(t.target);
+    if (!n) continue;
+    const rect = n.getBoundingClientRect();
+    const pin = button("note","Show note " + (i+1),async()=>{
+      ui.select([t.target]);
+      ui.region = t.region ? {...t.region,parent:t.target} : null;
+      ui.renderPins();
+      await ui.openPanel("notes");
+      $('[data-thread="' + t.id + '"]')?.scrollIntoView({block:"center"});
+    },"","pin");
+    pin.title = t.text;
+    const offset = used.get(t.target)||0;
+    pin.style.top = (rect.top-origin.top)/ui.zoom + offset + "px";
+    pin.style.left = Math.min(origin.width/ui.zoom-30,(rect.right-origin.left)/ui.zoom-8)+"px";
+    used.set(t.target,offset+30);
+    pins.append(pin);
+  }
+  if (ui.region) {
+    const g = ui.region;
+    const board = ui.nodes.get(g.parent)?.querySelector(".cv-board");
+    if (!board) return;
+    const rect = board.getBoundingClientRect();
+    const mark = el("div",{class:"region"});
+    Object.assign(mark.style,{
+      left:(rect.left-origin.left+rect.width*g.x/12)/ui.zoom+"px", top:(rect.top-origin.top)/ui.zoom+32*g.y+"px",
+      width:rect.width*g.w/(12*ui.zoom)+"px",height:32*g.h+"px",
+    });
+    pins.append(mark);
+  }
+}
+
+function trial(id, props) {
+  const doc = ui.preview?.draft || s.doc;
+  const draft = { ...doc, blocks:doc.blocks.map(b=>b.id===id?{...b,props:{...b.props,...props}}:b) };
+  paint(draft,id);
+}
+function inputChanged(id,props) {
+  if (ui.preview) {
+    Object.assign(blockAt(ui.preview.draft,id).props,props);
+    return paint(ui.preview.draft);
+  }
+  guard(async()=>{
+    try {
+      await s.edit([{action:"update",id,props}],{summary:"Changed " + (blockAt(s.doc,id).props.label || id)});
+    } catch (e) { render(); throw e; }
   });
-  $("#export-json").addEventListener("click", () => download(fileName("json"), JSON.stringify(toExport(doc), null, 2), "application/json"));
-  $("#export-html").addEventListener("click", async () => download(fileName("html"), await exportHtml(), "text/html"));
-  $("#import-file").addEventListener("change", async (e) => {
-    const f = e.target.files[0];
-    e.target.value = "";
-    if (f) importJson(await f.text(), "user").catch(toast);
+}
+function paint(doc,preserve) {
+  const view = renderDoc(page,$("#custom"),doc,{
+    editable:ui.mode==="edit" && !ui.preview, tables:ui.tables, preserve:preserve || ui.inline?.id,
+    onInput:trial, onChange:inputChanged, onError:toast,
+    onPoint:(b,detail)=>{
+      if (ui.mode !== "edit" || ui.preview) return;
+      ui.select([b.id]);
+      ui.point = { ...detail, id:b.id };
+    },
   });
-  $("#delete-canvas").addEventListener("click", async () => {
-    const { id, title } = doc; // capture now: another canvas may open while the dialog is up
-    if (await confirmDialog(`Delete '${title}' with its history and snapshots? This cannot be undone.`)) deleteCanvas(id).catch(toast);
-  });
-  document.addEventListener("keydown", (e) => {
-    if (!(e.ctrlKey || e.metaKey) || e.target.matches("input, textarea")) return;
-    const k = e.key.toLowerCase();
-    if (k === "z" && !e.shiftKey) { e.preventDefault(); undo("user").catch(toast); }
-    else if (k === "y" || (k === "z" && e.shiftKey)) { e.preventDefault(); redo("user").catch(toast); }
-  });
-  window.addEventListener("hashchange", () => {
-    const id = hashId();
-    if (id && id !== doc?.id) serial(() => open(id)).catch(toast);
+  ui.nodes = view.nodes;
+  ui.model = view.model;
+  if (doc === s.doc) ui.committed = view.model;
+  if (ui.mode === "present") applyFrame();
+}
+
+function render(event = {}) {
+  const was = ui.committed;
+  const doc = ui.preview?.draft || s.doc;
+  const empty = !doc.blocks.length;
+  $("#welcome").hidden = !empty;
+  $("#sheet").hidden = empty;
+  $("#sheet").style.maxWidth = doc.theme.maxWidth+"px";
+  $("#sheet").style.zoom = ui.mode === "present" ? 1 : ui.zoom;
+  $("#append").hidden = empty;
+  paint(doc);
+  if (event.previous && ui.point && JSON.stringify(was?.resolved[ui.point.id]) !== JSON.stringify(ui.committed.resolved[ui.point.id])) ui.point = null;
+  if (ui.mode === "edit" && !ui.preview) ui.select([...ui.selection],{keepPoint:true});
+  if (ui.mode !== "edit" || ui.preview) $("#toolbar").hidden = $("#resize").hidden = true;
+  if (event.change?.actor === "agent") {
+    const ids = [...event.ids];
+    for (const id of ids) {
+      const n = ui.nodes.get(id);
+      if (!n) continue;
+      n.classList.add("agent-edit");
+      setTimeout(()=>n.classList.remove("agent-edit"),2000);
+    }
+    toast("Agent · " + event.change.summary);
+  }
+  sync();
+  ui.refreshPanel();
+}
+
+function onChange(event) {
+  if (event.opened) {
+    history.replaceState(null,"","#doc="+encodeURIComponent(s.doc.id));
+    ui.selection.clear();
+    ui.noteDrafts = new Map();
+    Object.assign(ui,{ focused:null,region:null,highlight:null,point:null,inline:null,mode:"edit",frame:0,zoom:1,tables:Object.create(null),preview:null });
+    page.replaceChildren();
+    ui.closePanel();
+    ui.setDrawing(false);
+    $("#review").hidden = $("#present").hidden = true;
+    stage.scrollTop=stage.scrollLeft=0;
+    if (s.doc.css && !scopeCss(s.doc.css)) toast("Custom CSS was preserved but is disabled. Check Page design.");
+  }
+  if (ui.preview && ui.preview.revision !== s.revision) {
+    ui.preview = null;
+    $("#review").hidden = true;
+    toast("Page changed. Review the latest version.");
+  }
+  if (event.proposal) toast("New proposal · " + event.proposal.summary);
+  if (event.library) {
+    if (ui.preview && !s.pending.some(p=>p.id === ui.preview.id)) dismiss();
+    sync();
+    ui.refreshPanel();
+  } else render(event);
+}
+
+function showPreview(id) {
+  const {item,tx} = s.preview(id);
+  $("#toast").hidden = true;
+  ui.preview = { id, revision:s.revision, draft:tx.doc };
+  const b = $("#review");
+  b.hidden = false;
+  b.replaceChildren(el("strong",{text:"Preview"}),el("span",{text:item.summary}),
+    button("close","Close preview","dismiss"),button(null,"Reject proposal","reject","Reject"),
+    button("check","Accept proposal","accept","Accept","primary"));
+  render();
+  const first = item.ops.find(op=>op.block)?.block.id;
+  ui.nodes.get(first)?.scrollIntoView({block:"center"});
+}
+
+function dismiss() {
+  ui.preview = null;
+  $("#review").hidden = true;
+  render();
+}
+
+function frames() {
+  return s.doc.blocks.filter(b=>!b.parent && b.type==="group" && b.props.frame);
+}
+
+function applyFrame() {
+  const list = frames();
+  ui.frame = Math.max(0,Math.min(list.length-1,ui.frame));
+  for (const n of $(".cv-root").children) n.hidden = !!list.length && n.dataset.id !== list[ui.frame].id;
+  const bar = $("#present");
+  bar.hidden = false;
+  bar.replaceChildren(
+    ...(list.length ? [button("left","Previous frame","previous"),el("span",{text:(ui.frame+1)+" / "+list.length}),button("right","Next frame","next"),sep()] : []),
+    button("close","Exit presentation","exit","Exit"));
+  if (list.length) {
+    $('[data-action="previous"]',bar).disabled = ui.frame === 0;
+    $('[data-action="next"]',bar).disabled = ui.frame === list.length-1;
+  }
+}
+function mode(name) {
+  ui.closePanel();
+  ui.setDrawing(false);
+  ui.select([]);
+  ui.mode=name;
+  for (const n of $(".cv-root").children) n.hidden=false;
+  ui.frame=0;
+  $("#present").hidden = name==="edit";
+  if (name==="focus") $("#present").replaceChildren(button("focus","Exit focus","exit","Exit focus"));
+  render();
+  if (name==="present") stage.scrollTop=0;
+  stage.focus();
+}
+
+async function draw() {
+  if (ui.drawing) return ui.setDrawing(false);
+  let b = ui.current();
+  while (b && b.props.layout !== "board") b = b.parent && blockAt(s.doc,b.parent);
+  if (!b) {
+    ui.append=true;
+    await ui.insert("group",{props:{layout:"board",title:"Storyboard"}});
+  }
+  ui.setDrawing(true);
+}
+
+function zoom(factor) {
+  ui.zoom = Math.max(.5,Math.min(2,factor));
+  $("#sheet").style.zoom=ui.zoom;
+  sync();
+}
+
+async function review(accept) {
+  if (!ui.preview) return;
+  const id = ui.preview.id;
+  await s.review(id,accept);
+  dismiss();
+  ui.closePanel();
+  toast(accept?"Proposal accepted":"Proposal rejected");
+}
+
+function command(k) {
+  return guard(async()=>{
+    if (!s.doc) return;
+    if (ui.preview && !["accept","reject","dismiss","proposals"].includes(k)) return toast("Close the preview to edit the page.");
+    const actions = {
+      ...ui.editActions,
+      insert:()=>{ui.append=false; palette(ui,true);}, append:()=>{ui.append=true; palette(ui,true);},
+      palette:()=>palette(ui,false),files:()=>files(ui),gallery:()=>{
+        const d = modal("Examples");
+        d.classList.add("gallery-modal"); d.append(gallery(ui,()=>d.close()));
+      },
+      help,export:()=>exportMenu(ui),data:()=>pickFile(ui,"data"),"image-file":()=>pickFile(ui,"image"),
+      undo:()=>s.step("undo"),redo:()=>s.step("redo"), draw,
+      in:()=>zoom(ui.zoom+.1),out:()=>zoom(ui.zoom-.1),reset:()=>zoom(1),
+      focus:()=>mode("focus"),present:()=>mode("present"),exit:()=>mode("edit"),
+      previous:()=>{ ui.frame--;applyFrame();stage.scrollTop=0; }, next:()=>{ui.frame++;applyFrame();stage.scrollTop=0;},
+      accept:()=>review(true),reject:()=>review(false),dismiss,
+      note:async()=>{await ui.openPanel("notes");$("#panelBody textarea")?.focus();},
+      snapshot:async()=>{await ui.openPanel("snapshots");$("#panelBody input")?.focus();},
+      theme:()=>{ui.select([]);return ui.openPanel("inspect");},
+      dark:()=>{
+        const root = document.documentElement;
+        root.dataset.appearance = root.dataset.appearance==="dark"?"light":"dark";
+        localStorage.setItem("canvas-ui",root.dataset.appearance);
+      },
+    };
+    if (Object.hasOwn(actions,k)) return actions[k]();
+    if (["history","snapshots","notes","proposals","agent","layers","inspect"].includes(k)) {
+      if (ui.panel === k) return ui.closePanel();
+      return ui.openPanel(k);
+    }
+    if (Object.hasOwn(BLOCK_TYPES,k)) return ui.insert(k);
   });
 }
 
-let markReady;
-const ready = new Promise((r) => (markReady = r));
+function wire() {
+  document.addEventListener("click",e=>{
+    const action = e.target.closest("[data-action]")?.dataset.action;
+    if (action) command(action);
+  });
+  title.onkeydown = e=>{
+    if (e.key==="Escape") {title.value=s.doc.title;title.blur();}
+    if (e.key==="Enter") title.blur();
+  };
+  title.onchange = ()=>guard(async()=>{
+    if (title.value.trim() && title.value.trim() !== s.doc.title && !ui.preview)
+      await s.edit([{ action:"title",value:title.value }]);
+    title.value=s.doc.title;
+  });
+  s.editing = ()=>ui.inline?.id || (document.activeElement === title?"title":null);
+  s.onChange = onChange;
+  s.onMessage = toast;
+  window.addEventListener("hashchange",()=>guard(async()=>{
+    const params = new URLSearchParams(location.hash.slice(1));
+    const example = GALLERY.find(g=>g.id === params.get("example"));
+    if (example) {await ui.finish();await s.create(null,example);return;}
+    const id = params.get("doc");
+    if (id && id !== s.doc?.id) {await ui.finish();await s.open(id);}
+  }));
+  window.addEventListener("canvas-upgrade-blocked",()=>{ $("#save").textContent="Close older Canvas tabs to finish upgrading"; });
+  new ResizeObserver(()=>{renderPins();positionTools(ui);}).observe(stage);
+}
 
 async function boot() {
-  wireUi();
-  // Tool calls that arrive before the first canvas is loaded wait for it.
-  tools = buildTools(api).map((t) => ({ ...t, execute: (args, client) => ready.then(() => t.execute(args || {}, client)) }));
-  drawToolList();
-  // Exposed for the browser console and for automated tests.
-  window.canvasTools = Object.fromEntries(tools.map((t) => [t.name, (args = {}) => t.execute(args, null)]));
-
-  // Register before the first await, so agents see the tools as soon as the
-  // page loads. Tools that need a doc wait on the boot queue below.
-  if (!registerTools()) {
-    for (const ms of [300, 1000, 3000]) setTimeout(registerTools, ms);
-  }
-
-  await serial(async () => {
-    const want = hashId();
-    let d = want ? await store.getDoc(want) : null;
-    if (!d) {
-      const list = await store.listDocs();
-      d = list.length ? await store.getDoc(list[0].id) : null;
-    }
-    if (!d) {
-      d = newDoc("My first canvas");
-      await store.putDoc(d);
-    }
-    await open(d.id);
-  });
-  markReady();
+  Object.assign(ui,{command,render,sync,renderPins,showPreview,dismiss});
+  setupChrome();
+  bindPanels(ui);
+  bindEditing(ui);
+  wire();
+  const params = new URLSearchParams(location.hash.slice(1));
+  const example = GALLERY.find(g=>g.id === params.get("example"));
+  const ready = example ? s.create(null,example) : s.start(params.get("doc"));
+  ui.tools = buildTools(ui,ready);
+  const register = async () => {
+    if (ui.host) return;
+    ui.host = await registerTools(ui.tools);
+    if (ui.host) sync();
+  };
+  guard(register);
+  for (const delay of [500,1800,4000]) setTimeout(()=>guard(register),delay);
+  await ready;
 }
 
-boot().catch((err) => {
+boot().catch(err=>{
   console.error(err);
+  $("#save").textContent = "Could not open";
   toast(err);
 });

@@ -1,11 +1,10 @@
-// Renders a canvas document to DOM. Builds nodes with textContent and
-// setAttribute only: agent text is never parsed as HTML.
+// Shared by the editor and the portable reader. Only DOM text nodes, never
+// arbitrary HTML, are produced from the document or calculated values.
+import { scopeCss, safeUrl, blockSummary } from "./model.js";
+import { visual } from "./visuals.js";
+import { calculate } from "./calc.js";
 
-import { scopeCss, safeUrl } from "./model.js";
-
-const SVG_NS = "http://www.w3.org/2000/svg";
-
-function el(tag, attrs = {}, ...children) {
+export function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (v === undefined || v === null || v === false) continue;
@@ -13,17 +12,7 @@ function el(tag, attrs = {}, ...children) {
     else if (k === "text") node.textContent = v;
     else node.setAttribute(k, v === true ? "" : String(v));
   }
-  for (const c of children.flat()) if (c) node.append(c);
-  return node;
-}
-
-function svg(tag, attrs = {}, ...children) {
-  const node = document.createElementNS(SVG_NS, tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k === "text") node.textContent = v;
-    else node.setAttribute(k, String(v));
-  }
-  for (const c of children.flat()) if (c) node.append(c);
+  for (const c of children.flat()) if (c || c === 0) node.append(c);
   return node;
 }
 
@@ -79,111 +68,11 @@ export function markdown(text) {
   return frag;
 }
 
-// --- Charts ----------------------------------------------------------------
-
-const fmt = (n, unit) => `${Number.isInteger(n) ? n : n.toFixed(1)}${unit || ""}`;
-
-function niceStep(raw) {
-  if (raw <= 0) return 1;
-  const p = 10 ** Math.floor(Math.log10(raw));
-  return [1, 2, 2.5, 5, 10].map((m) => m * p).find((m) => m >= raw - 1e-9);
-}
-
-function chart(p) {
-  const W = 640;
-  const H = p.height;
-  const wrap = el("figure", { class: "cv-chart" });
-  if (p.title) wrap.append(el("figcaption", { text: p.title }));
-  const series = p.series.filter((s) => s.values.length);
-  if (!series.length) {
-    wrap.append(el("div", { class: "cv-empty-note", text: "No data yet." }));
-    return wrap;
-  }
-  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": p.title || `${p.kind} chart` });
-
-  if (p.kind === "pie") {
-    const vals = series[0].values.map((v) => Math.max(0, v));
-    const total = vals.reduce((a, b) => a + b, 0) || 1;
-    const r = H / 2 - 12;
-    const cx = W / 2;
-    const cy = H / 2;
-    let a0 = -Math.PI / 2;
-    vals.forEach((v, i) => {
-      const a1 = a0 + (v / total) * Math.PI * 2;
-      const large = a1 - a0 > Math.PI ? 1 : 0;
-      const d = vals.filter((x) => x > 0).length === 1 && v > 0
-        ? `M ${cx - r} ${cy} a ${r} ${r} 0 1 0 ${2 * r} 0 a ${r} ${r} 0 1 0 ${-2 * r} 0`
-        : `M ${cx} ${cy} L ${cx + r * Math.cos(a0)} ${cy + r * Math.sin(a0)} A ${r} ${r} 0 ${large} 1 ${cx + r * Math.cos(a1)} ${cy + r * Math.sin(a1)} Z`;
-      root.append(svg("path", { d, class: `cv-c${i % 8}`, stroke: "var(--cv-surface)", "stroke-width": 2 }, svg("title", { text: `${p.labels[i] ?? i + 1}: ${fmt(v, p.unit)}` })));
-      a0 = a1;
-    });
-    wrap.append(root, legend(vals.map((_, i) => p.labels[i] ?? `#${i + 1}`)));
-    return wrap;
-  }
-
-  const L = 44, R = 12, T = 12, B = 28;
-  const all = series.flatMap((s) => s.values);
-  const lo = Math.min(0, ...all);
-  const hi = Math.max(0, ...all);
-  const step = niceStep((hi - lo) / 4);
-  const min = Math.floor(lo / step) * step;
-  const max = Math.max(min + step, Math.ceil(hi / step) * step);
-  const ticks = Math.round((max - min) / step);
-  const n = Math.max(p.labels.length, ...series.map((s) => s.values.length));
-  const y = (v) => T + (H - T - B) * (1 - (v - min) / (max - min));
-  const band = (W - L - R) / n;
-
-  for (let k = 0; k <= ticks; k++) {
-    const v = min + step * k;
-    root.append(svg("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), class: "cv-grid" }));
-    root.append(svg("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end", class: "cv-axis", text: fmt(v, p.unit) }));
-  }
-  for (let i = 0; i < n; i++) {
-    if (p.labels[i] === undefined) continue;
-    root.append(svg("text", { x: L + band * (i + 0.5), y: H - 8, "text-anchor": "middle", class: "cv-axis", text: p.labels[i] }));
-  }
-
-  if (p.kind === "bar") {
-    const bw = (band * 0.7) / series.length;
-    series.forEach((s, si) =>
-      s.values.forEach((v, i) => {
-        const x = L + band * i + band * 0.15 + bw * si;
-        root.append(svg("rect", { x, y: Math.min(y(v), y(0)), width: Math.max(1, bw - 2), height: Math.abs(y(v) - y(0)), rx: 3, class: `cv-c${si % 8}` }, svg("title", { text: `${s.name} · ${p.labels[i] ?? i + 1}: ${fmt(v, p.unit)}` })));
-      }),
-    );
-  } else {
-    series.forEach((s, si) => {
-      const pts = s.values.map((v, i) => [L + band * (i + 0.5), y(v)]);
-      root.append(svg("polyline", { points: pts.map((q) => q.join(",")).join(" "), fill: "none", "stroke-width": 2.5, class: `cv-s${si % 8}` }));
-      pts.forEach(([px, py], i) => root.append(svg("circle", { cx: px, cy: py, r: 3.5, class: `cv-c${si % 8}` }, svg("title", { text: `${s.name} · ${p.labels[i] ?? i + 1}: ${fmt(s.values[i], p.unit)}` }))));
-    });
-  }
-  wrap.append(root);
-  if (series.length > 1) wrap.append(legend(series.map((s) => s.name)));
-  return wrap;
-}
-
-function legend(names) {
-  return el("div", { class: "cv-legend" }, names.map((n, i) => el("span", {}, el("i", { class: `cv-c${i % 8}` }), n)));
-}
-
-// --- Blocks ----------------------------------------------------------------
-
 const RENDERERS = {
   heading: (p) => el("header", { class: "cv-heading" }, p.eyebrow && el("div", { class: "cv-eyebrow", text: p.eyebrow }), el(`h${p.level}`, {}, inline(p.text))),
   text: (p) => el("div", { class: "cv-text" }, markdown(p.text)),
-  image: (p) =>
-    el("figure", { class: "cv-image" },
-      el("img", { src: p.src, alt: p.alt, loading: "lazy", referrerpolicy: "no-referrer", style: p.height ? `height:${p.height}px;object-fit:${p.fit}` : null }),
-      p.caption && el("figcaption", { text: p.caption })),
+  image: p => external(p, true),
   list: (p) => el(p.ordered ? "ol" : "ul", { class: "cv-list" }, p.items.map((i) => el("li", {}, inline(i)))),
-  table: (p) =>
-    el("div", { class: "cv-table-wrap" },
-      el("table", { class: p.striped ? "cv-table striped" : "cv-table" },
-        p.caption && el("caption", { text: p.caption }),
-        p.columns.length && el("thead", {}, el("tr", {}, p.columns.map((c) => el("th", {}, inline(c))))),
-        el("tbody", {}, p.rows.map((r) => el("tr", {}, r.map((c) => el("td", {}, inline(c)))))))),
-  chart,
   stat: (p) =>
     el("div", { class: "cv-stat" },
       el("div", { class: "cv-stat-value", text: p.value }),
@@ -193,64 +82,214 @@ const RENDERERS = {
   quote: (p) => el("blockquote", { class: "cv-quote" }, el("p", {}, inline(p.text)), p.cite && el("cite", { text: p.cite })),
   code: (p) => el("pre", { class: "cv-code", "data-lang": p.language || null }, el("code", { text: p.code })),
   button: (p) => el("a", { class: `cv-button ${p.variant}`, href: p.href, target: "_blank", rel: "noopener noreferrer", text: p.label }),
-  embed: (p) =>
-    el("iframe", {
-      class: "cv-embed",
-      src: p.url,
-      title: p.title || "Embedded page",
-      height: p.height,
-      loading: "lazy",
-      referrerpolicy: "no-referrer",
-      // Cross-origin only (same-origin URLs are refused in the model), so
-      // allow-same-origin keeps the embed working without reaching this page.
-      sandbox: "allow-scripts allow-same-origin allow-popups allow-forms",
-    }),
+  embed: p => external(p, false),
   divider: () => el("hr", { class: "cv-divider" }),
   spacer: (p) => el("div", { class: "cv-spacer", style: `height:${p.height}px` }),
 };
 
-function blockNode(b) {
-  const s = b.style || {};
-  const classes = ["cv-block", `cv-${b.type}-block`];
-  if (s.padding) classes.push(`pad-${s.padding}`);
-  if (s.border) classes.push("bordered");
-  if (s.shadow) classes.push("shadowed");
-  if (s.background) classes.push("filled");
-  const style = [`--span:${b.span}`];
-  if (s.align) style.push(`text-align:${s.align}`);
-  if (s.background) style.push(`background:${s.background}`);
-  if (s.color) style.push(`color:${s.color}`);
-  return el("section", { class: classes.join(" "), "data-id": b.id, "data-type": b.type, style: style.join(";") }, RENDERERS[b.type](b.props));
-}
 
-const FONTS = {
-  sans: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
-  serif: 'Georgia, "Iowan Old Style", "Times New Roman", serif',
+const fonts = {
+  sans: '"Instrument Sans", system-ui, sans-serif',
+  serif: 'Newsreader, Georgia, serif',
   mono: '"Cascadia Code", ui-monospace, Consolas, monospace',
-  rounded: '"Segoe UI Variable Display", ui-rounded, "Nunito", system-ui, sans-serif',
+  rounded: '"Segoe UI Variable Display", ui-rounded, system-ui, sans-serif',
 };
 
-export function themeStyle(t) {
-  const v = [`--cv-accent:${t.accent}`, `--cv-font:${FONTS[t.font]}`, `--cv-radius:${t.radius}px`, `--cv-maxw:${t.maxWidth}px`];
-  if (t.background) v.push(`--cv-bg:${t.background}`);
-  if (t.surface) v.push(`--cv-surface:${t.surface}`);
-  if (t.text) v.push(`--cv-text:${t.text}`);
-  return v.join(";");
+function external(p, image) {
+  const src = image ? p.src : p.url;
+  const figure = el("figure", { class: "cv-image" });
+  const load = () => {
+    const media = image ? el("img", { alt: p.alt, src, referrerpolicy: "no-referrer" })
+      : el("iframe", { title: p.title || "Embedded page", src, sandbox: "allow-scripts", referrerpolicy: "no-referrer" });
+    if (p.height) media.style.height = p.height + "px";
+    if (image) media.style.objectFit = p.fit;
+    figure.replaceChildren(media);
+    if (p.caption) figure.append(el("figcaption", { text: p.caption }));
+  };
+  if (image && src.startsWith("data:")) load();
+  else {
+    const launch = el("button", { class: "cv-load", text: "Load " + (image ? "image" : "embed") + " from " + new URL(src).hostname });
+    launch.addEventListener("click", e => { if (e.isTrusted) load(); });
+    figure.append(launch);
+  }
+  return figure;
 }
 
-/** Render `doc` into `page`. Ids in `flash` get a short highlight. */
-export function renderDoc(page, styleEl, doc, flash = new Set()) {
-  page.setAttribute("style", themeStyle(doc.theme));
-  page.dataset.mode = doc.theme.mode;
-  page.dataset.density = doc.theme.density;
+function control({ id, props: p }, ctx) {
+  const out = el("span", { class: "cv-output", "aria-hidden": true });
+  const input = p.kind === "select" ? el("select", {}, p.options.map(v => el("option", { value: v, text: v })))
+    : el("input", { type: ({ slider: "range", toggle: "checkbox" })[p.kind] || p.kind, min: p.min, max: p.max, step: p.step });
+  input.setAttribute("aria-label", p.label || id);
+  input.value = p.value;
+  input.checked = !!p.value;
+  const value = () => p.kind === "toggle" ? input.checked : ["slider", "number"].includes(p.kind) ? input.valueAsNumber : input.value;
+  const update = () => {
+    if (p.kind === "slider") {
+      out.textContent = value() + p.unit;
+      input.setAttribute("aria-valuetext", out.textContent);
+      input.style.setProperty("--progress", 100 * (value() - p.min) / (p.max - p.min) + "%");
+    }
+  };
+  update();
+  input.addEventListener("input", () => {
+    update();
+    if (p.kind === "slider") ctx.onInput?.(id, { value: value() });
+  });
+  input.addEventListener("change", () => {
+    if (!input.validity.valid || (p.kind !== "toggle" && input.value === "")) {
+      input.value = p.value;
+      ctx.onError?.("Enter a value within the control's range.");
+      return;
+    }
+    ctx.onChange?.(id, { value: value() });
+  });
+  return el("label", { class: "cv-control cv-" + p.kind },
+    el("span", { class: "cv-label", text: p.label || id }), out, input, p.kind === "number" && p.unit);
+}
+
+function table(block, ctx) {
+  const p = block.props;
+  const state = ctx.tables[block.id] ??= { page: 0, sort: -1, asc: true, open: !p.collapsed };
+  const perPage = 20;
+  const indices = ctx.model.tables[block.id]?.indices;
+  const rows = p.rows.map((cells, i) => ({ cells, index: indices?.[i] ?? i }));
+  const pages = Math.ceil(rows.length / perPage) || 1;
+  state.page = Math.min(state.page, pages - 1);
+  const title = p.caption || "Data";
+  const container = el("details", { class: "cv-table-area", open: state.open });
+  container.ontoggle = () => { if (container.isConnected) state.open = container.open; };
+  const scope = el("div", { class: "cv-table-wrap", tabindex: "0", role: "region", "aria-label": title });
+  const grid = el("table", { "aria-label": title, class: p.striped ? "striped" : "" });
+  const prev = el("button", { text: "‹", "aria-label": "Previous rows" });
+  const more = el("button", { text: "›", "aria-label": "Next rows" });
+  const label = el("span");
+  function paint() {
+    const { page, sort, asc } = state;
+    if (sort >= 0) rows.sort((a, b) => String(a.cells[sort] ?? "").localeCompare(String(b.cells[sort] ?? ""), "en", { numeric: true }) * (asc ? 1 : -1));
+    const head = el("tr", {}, p.columns.map((c, i) => {
+      const btn = el("button", { text: c + (sort === i ? asc ? " ↑" : " ↓" : ""), title: "Sort " + c });
+      btn.onclick = () => {
+        Object.assign(state, { sort: i, asc: sort === i ? !asc : true, page: 0 });
+        paint();
+        grid.querySelectorAll("th button")[i].focus();
+      };
+      return el("th", { scope: "col", "aria-sort": sort === i ? asc ? "ascending" : "descending" : "none" }, btn);
+    }));
+    const cells = rows.slice(page * perPage, (page + 1) * perPage).map(({ cells, index }) =>
+      el("tr", {}, cells.map((v, col) => {
+        const td = el("td", { "data-row": index, "data-col": col, class: typeof v === "number" ? "numeric" : "" },
+          typeof v === "number" ? String(+v.toFixed(5)) : inline(String(v ?? "")));
+        td.onclick = () => ctx.onPoint?.(block, { row: index, column: p.columns[col], value: v });
+        return td;
+      })));
+    grid.replaceChildren(el("thead", {}, head), el("tbody", {}, cells));
+    if (!rows.length) grid.append(el("caption", { text: "No matching rows" }));
+    prev.disabled = page === 0;
+    more.disabled = page === pages - 1;
+    label.textContent = (page + 1) + " / " + pages;
+  }
+  prev.onclick = () => { state.page--; paint(); };
+  more.onclick = () => { state.page++; paint(); };
+  paint();
+  scope.append(grid);
+  container.append(el("summary", {}, title, el("span", { text: rows.length + (rows.length === 1 ? " row" : " rows") })), scope);
+  if (pages > 1) container.append(el("nav", { class: "cv-page-buttons" }, prev, label, more));
+  return container;
+}
+
+function body(block, ctx) {
+  const { id, type, props: p } = block;
+  const error = ctx.model.errors[id];
+  if (error) return el("div", { class: "cv-error" }, el("strong", { text: p.label || p.title || id }), el("span", { text: error }));
+  if (type === "group") return el("div", { class: "cv-section" },
+    p.title && el("h2", { class: "cv-section-title", text: p.title }),
+    el("div", { class: "cv-grid cv-" + p.layout, "data-group": id }));
+  if (type === "control") return control(block, ctx);
+  if (type === "table") return table(block, ctx);
+  if (["chart", "diagram", "timeline"].includes(type)) return visual(block, ctx);
+  return RENDERERS[type](p);
+}
+
+function styleBlock(node, b) {
+  const s = b.style;
+  node.className = ["cv-block", "cv-" + b.type + "-block", "pad-" + (s.padding || (s.background || s.border ? "md" : "none")),
+    s.border && "bordered", s.shadow && "shadowed", s.background && "filled", b.box && "placed", b.props.frame && "cv-frame"].filter(Boolean).join(" ");
+  node.style.cssText = "";
+  node.style.setProperty("--span", b.span);
+  if (b.box) {
+    node.style.setProperty("--x", b.box.x + 1);
+    node.style.setProperty("--y", b.box.y + 1);
+    node.style.setProperty("--h", b.box.h);
+  }
+  if (s.align) node.style.textAlign = s.align;
+  if (s.font) node.style.fontFamily = fonts[s.font];
+  if (s.size) node.style.setProperty("--size", "clamp(" + Math.min(s.size, 26) + "px, " + (s.size / 6.4) + "cqi, " + s.size + "px)");
+  if (s.weight) node.style.setProperty("--weight", s.weight);
+  if (s.background) node.style.backgroundColor = s.background;
+  if (s.color) {
+    node.style.setProperty("--ink", s.color);
+    node.style.color = s.color;
+  }
+}
+
+export function themeStyle(page, t) {
+  page.style.cssText = "";
+  page.dataset.mode = t.mode;
+  page.dataset.density = t.density;
+  for (const [k,v] of Object.entries({
+    accent: t.accent, font: fonts[t.font], radius: t.radius + "px", maxw: t.maxWidth + "px",
+    paper: t.background, surface: t.surface, ink: t.text,
+  })) if (v) page.style.setProperty("--" + k, v);
+}
+
+// Reconcile keyed nodes. An agent editing another part of the page must
+// never destroy the current selection, slider capture or inline draft.
+export function renderDoc(page, styleEl, doc, options = {}) {
+  const model = options.model ?? calculate(doc);
+  const ctx = { tables: Object.create(null), ...options, model, doc };
+  themeStyle(page, doc.theme);
   styleEl.textContent = scopeCss(doc.css);
-  const grid = el("div", { class: "cv-grid-root" }, doc.blocks.map(blockNode));
-  page.replaceChildren(grid);
-  for (const id of flash) {
-    const n = grid.querySelector(`[data-id="${CSS.escape(id)}"]`);
-    if (n) {
-      n.classList.add("cv-flash");
-      n.addEventListener("animationend", () => n.classList.remove("cv-flash"), { once: true });
+  const old = new Map(Array.from(page.querySelectorAll(".cv-block"), n => [n.dataset.id, n]));
+  const children = new Map();
+  const controls = new Map(doc.blocks.filter(b => b.type === "control").map(b => [b.id, b.props]));
+  for (const b of doc.blocks) {
+    if (!children.has(b.parent)) children.set(b.parent, []);
+    children.get(b.parent).push(b);
+  }
+  if (!page.firstElementChild) page.append(el("div", { class: "cv-grid cv-root", "data-group": "" }));
+  const nodes = new Map();
+  function draw(grid, parent) {
+    let cursor = grid.firstElementChild;
+    for (const b of children.get(parent) ?? []) {
+      const props = model.resolved[b.id] ?? b.props;
+      const key = JSON.stringify([b.type, props, model.errors[b.id], controls.get(props.target), model.tables[b.id]?.indices]);
+      const n = old.get(b.id) ?? el("section", { "data-id": b.id });
+      nodes.set(b.id, n);
+      if (n._bodyKey !== key && b.id !== ctx.preserve) {
+        const active = n.contains(document.activeElement) && document.activeElement.matches("input,select");
+        n.dataset.type = b.type;
+        n._bodyKey = key;
+        n.replaceChildren(body({ ...b, props }, ctx));
+        if (active) n.querySelector("input,select")?.focus({ preventScroll: true });
+      }
+      styleBlock(n, b);
+      if (ctx.editable) {
+        n.tabIndex = -1;
+        n.setAttribute("aria-label", b.type + " " + blockSummary(b));
+      } else {
+        n.removeAttribute("tabindex");
+        n.removeAttribute("aria-label");
+      }
+      if (cursor !== n) grid.insertBefore(n, cursor);
+      cursor = n.nextElementSibling;
+      if (b.type === "group") draw(n.querySelector(".cv-grid"), b.id);
+    }
+    while (cursor) {
+      const next = cursor.nextElementSibling;
+      cursor.remove();
+      cursor = next;
     }
   }
+  draw(page.firstElementChild, "");
+  return { model, nodes };
 }

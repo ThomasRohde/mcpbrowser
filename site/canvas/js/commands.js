@@ -68,7 +68,32 @@ function note(tx, a, actor) {
   return id;
 }
 
+const fieldsByAction = {
+  add: "id type props span parent box position style",
+  update: "id type props span parent box replaceProps style",
+  move: "id span parent box position",
+  delete: "id", title: "value", theme: "value", css: "value",
+  comment: "text target quote region", reply: "id text", resolve: "id text resolved",
+};
+
 function run(tx, a, actor) {
+  if (!a || typeof a.action !== "string" || !Object.hasOwn(fieldsByAction,a.action)) throw Error("Unknown action. Call canvas_guide for supported operations.");
+  const allowed = fieldsByAction[a.action].split(" ");
+  for (const k of Object.keys(a)) if (k !== "action" && !allowed.includes(k)) {
+    throw Error("Unexpected field '" + k + "' on " + a.action + ". Use " + allowed.join(", ") + ".");
+  }
+  if (a.position != null) {
+    checkKeys(a.position,{before:1,after:1,index:1},"position");
+    if (Object.keys(a.position).length !== 1 || !(a.position.before || a.position.after || Number.isInteger(a.position.index)))
+      throw Error("Choose exactly one position: before, after or index.");
+  }
+  if (a.box != null) checkKeys(a.box,{x:1,y:1,h:1},"box");
+  if (a.region != null) {
+    checkKeys(a.region,{x:1,y:1,h:1,w:1,parent:1},"region");
+    const board = blockAt(tx.doc,a.target);
+    if (board.props.layout !== "board" || (a.region.parent && a.region.parent !== a.target) || a.region.x+a.region.w > 12)
+      throw Error("Set target to the board id and use a region within its 12 columns.");
+  }
   const { doc } = tx;
   switch (a.action) {
     case "add": return changeBlock(tx, a);
@@ -89,12 +114,14 @@ function run(tx, a, actor) {
       return a.id;
     }
     case "title": {
+      if (typeof a.value !== "string") throw Error("Provide a title string.");
       const title = String(a.value || "").trim().slice(0, 200);
       if (!title) throw Error("Set value to a non-empty title.");
       tx.apply({ op: "meta", key: "title", value: title });
       break;
     }
     case "theme":
+      if (a.value == null) throw Error("Provide a theme object.");
       checkKeys(a.value, THEME_DOC, "theme");
       tx.apply({ op: "meta", key: "theme", value: normalizeTheme({ ...doc.theme, ...a.value }) });
       break;
@@ -137,17 +164,30 @@ export function copies(blocks, destination, after) {
   });
 }
 
-function brief(value) {
-  if (value === undefined) return "—";
-  if (Array.isArray(value) && value.length > 5) return "[" + value.length + " items]";
-  const s = typeof value === "string" ? value : JSON.stringify(value);
-  return s.length > 120 ? s.slice(0, 117) + "…" : s;
+function excerpts(before, after) {
+  const str = v => v === undefined ? "—" : typeof v === "string" ? v : JSON.stringify(v);
+  const a = str(before), b = str(after);
+  let at = 0;
+  while (at < a.length && a[at] === b[at]) at++;
+  const cut = s => {
+    if (s.length <= 160) return s;
+    const start = Math.max(0,Math.min(s.length-158,at-45));
+    return (start ? "…" : "") + s.slice(start,start+158) + (start+158 < s.length ? "…" : "");
+  };
+  return { before:cut(a), after:cut(b) };
 }
 
 export function diffContent(a, b, limit = 100) {
   const diff = [];
   const push = (id, field, before, after) => {
-    if (diff.length < limit && !same(before, after)) diff.push({ id, field, before: brief(before), after: brief(after) });
+    if (diff.length >= limit || same(before, after)) return;
+    if (field === "rows" && Array.isArray(before) && Array.isArray(after)) {
+      push(id, "Row count", before.length, after.length);
+      for (let i=0; i<Math.max(before.length,after.length) && diff.length<limit; i++)
+        push(id,"Row " + (i+1),before[i],after[i]);
+      return;
+    }
+    diff.push({ id, field, ...excerpts(before,after) });
   };
   const fields = (id, label, old, updated) => {
     for (const key of new Set([...Object.keys(old || {}), ...Object.keys(updated || {})])) {
@@ -170,7 +210,19 @@ export function diffContent(a, b, limit = 100) {
   const order = [...old.keys()].filter(k => next.has(k));
   const reordered = [...next.keys()].filter(k => old.has(k));
   reordered.forEach((k, i) => { if (order[i] !== k && diff.length < limit) push(k, "Order", order.indexOf(k) + 1, i + 1); });
-  if (!same(a.threads, b.threads)) push("", "Notes", a.threads, b.threads);
+  const previous = new Map((a.threads || []).map(t=>[t.id,t]));
+  const current = new Map((b.threads || []).map(t=>[t.id,t]));
+  for (const id of new Set([...previous.keys(), ...current.keys()])) {
+    const from = previous.get(id), to = current.get(id);
+    const target = to?.target || from?.target;
+    push(target,"Note " + id,from?.text,to?.text);
+    if (from && to) push(target,"Note " + id + " · status",from.resolved ? "Resolved" : "Open",to.resolved ? "Resolved" : "Open");
+    const l = from?.replies || [], r = to?.replies || [];
+    for (let i=0; i<Math.max(l.length,r.length) && diff.length<limit; i++) {
+      const by = (r[i] ?? l[i]).actor === "agent" ? "Agent" : "Author";
+      push(target,by + " reply " + (i+1) + " · " + id,l[i]?.text,r[i]?.text);
+    }
+  }
   return diff;
 }
 
@@ -185,5 +237,5 @@ export function changeDiff(change) {
     else diff.push(...diffContent({ ...empty, blocks: inv.block ? [inv.block] : [] }, { ...empty, blocks: op.block ? [op.block] : [] }));
     if (diff.length >= 100) break;
   }
-  return diff;
+  return diff.slice(0,100);
 }

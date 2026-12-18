@@ -57,10 +57,10 @@ test("diagrams and timelines validate references, dates and progress before rend
 });
 
 test("bar click records the exact source rows and toggles a linked filter", async ({ page }) => {
-  await mount(page, [chart("bar", { target: "region", sourceIndices: [[0], [1, 4]] })], "West");
+  await mount(page, [chart("bar", { target: "region", source: "views", sourceIndices: [[0], [1, 4]] })], "West");
   await page.locator("svg rect").last().click();
   expect(await page.evaluate(() => window.events)).toEqual([
-    { id: "bar", index: 1, label: "West", value: 72, series: "Sales", sourceRows: [1, 4], rowCount: 2 },
+    { id: "bar", index: 1, label: "West", value: 72, series: "Sales", source: "views", sourceRows: [1, 4], rowCount: 2 },
     { id: "region", value: "All" },
   ]);
 });
@@ -127,7 +127,7 @@ test("diagram connectors reflow with their container, drilldown follows labelled
   await expect(wire).not.toHaveAttribute("d", oldPath);
   await page.getByRole("button", { name: "To Delivery (Approved)" }).click();
   await expect(page.getByText("Confirm the customer received the order.")).toBeVisible();
-  expect(await page.evaluate(() => window.events.at(-1))).toMatchObject({ id: "deliver", label: "Delivery" });
+  expect(await page.evaluate(() => window.events.at(-1))).toMatchObject({ id: "diagram", nodeId: "deliver", label: "Delivery" });
   expect(errors).toEqual([]);
   expect(await page.evaluate(() => window.layoutErrors)).toEqual([]);
 });
@@ -173,8 +173,38 @@ test("a sampled phase plot keeps cancellation at 180 visible alongside all twelv
     chart("area", { labels: angles.map(String), series: [{ name: "Phase", values: angles.map((a) => Math.abs(Math.cos(a * Math.PI / 360))) }] }),
   ]);
   const plots = page.locator(".cv-viz-plot");
-  await expect(plots.first().locator("text")).toHaveCount(16);
+  await expect(plots.first().getByText("Jun", { exact: true })).toHaveCount(1);
   const labels = await plots.first().locator("text").allTextContents();
   expect(labels.slice(-12)).toEqual(months);
   await expect(plots.last().getByText("180", { exact: true })).toHaveCount(1);
+});
+
+test("plot ticks remain distinct for a small variation at a large baseline", async ({ page }) => {
+  await page.setViewportSize({ width: 468, height: 500 });
+  await mount(page, [chart("line", {
+    labels: ["January report", "February report", "March report"],
+    series: [{ name: "Totals", values: [123456789, 123456792, 123456789] }],
+  })]);
+  const labels = page.locator("svg text[text-anchor=end]");
+  await expect(labels.first()).toBeVisible();
+  const ticks = await labels.allTextContents();
+  expect(ticks.length).toBeGreaterThan(1);
+  expect(new Set(ticks).size).toBe(ticks.length);
+  const x = await page.locator("svg text[text-anchor=middle]").evaluateAll((nodes) =>
+    nodes.map((n) => n.getBoundingClientRect().toJSON()));
+  expect(x.length).toBeGreaterThan(1);
+  for (let i = 1; i < x.length; i++) expect(x[i].left).toBeGreaterThan(x[i - 1].right);
+});
+
+test("a long pie key keeps a single tab stop and allows keyboard selection", async ({ page }) => {
+  await mount(page, [chart("pie", {
+    labels: Array.from({ length: 32 }, (_, i) => "Category " + (i + 1)),
+    series: [{ name: "Orders", values: Array.from({ length: 32 }, (_, i) => 32 - i) }],
+  })]);
+  const choices = page.getByRole("toolbar").getByRole("button");
+  await choices.first().press("End");
+  await expect(choices.last()).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("button[tabindex='0']")).toHaveCount(1);
+  expect(await page.evaluate(() => window.events[0])).toMatchObject({ label: "Category 32", value: 1 });
 });

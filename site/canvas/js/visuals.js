@@ -164,6 +164,7 @@ function chart(figure, p, point, { doc, model, onChange }) {
   }));
   const target = p.target && doc?.blocks.find((b) => b.id === p.target && b.type === "control" && b.props.kind === "select");
   const active = target ? model?.values?.[target.id] ?? target.props.value : null;
+  const options = new Set(target ? target.props.options : []);
   const label = (i) => String(p.labels[i] ?? i + 1);
   const fmt = (v) => number.format(v) + (p.unit || "").slice(0, 32);
   const rows = p.sourceIndices;
@@ -171,16 +172,20 @@ function chart(figure, p, point, { doc, model, onChange }) {
     const source = rows?.[i];
     point({
       index: i, label: label(i).slice(0, 512), series: s.name, value: s.values[i],
+      ...(p.source ? { source: p.source } : {}),
       ...(source ? { row: source.length === 1 ? source[0] : undefined, sourceRows: source.slice(0, 25), rowCount: source.length } : {}),
     });
     if (target) {
-      const options = target.props.options;
-      const value = active === label(i) && options.includes("All") ? "All" : label(i);
-      if (value !== active && options.includes(value)) onChange?.(target.id, { value });
+      const value = active === label(i) && options.has("All") ? "All" : label(i);
+      if (value !== active && options.has(value)) onChange?.(target.id, { value });
     }
   };
-  const filterHint = target ? (active && active !== "All" && target.props.options.includes("All")
-    ? `Select ${active} again to clear` : "Select a value to filter") : p.target ? "Choose a valid select control to filter" : "";
+  let filterHint = "";
+  if (p.target && !target) filterHint = "Choose a valid select control to filter";
+  else if (target && p.labels.some((text) => !options.has(text))) filterHint = "Match chart labels to the filter options";
+  else if (target && active && active !== "All" && options.has("All") && p.labels.includes(active)) {
+    filterHint = `Select ${active} again to clear`;
+  } else if (target) filterHint = "Select a value to filter";
   caption(figure, p.title || (series.length === 1 && series[0].name), filterHint);
   if (!series.length) {
     figure.append(el("div", "cv-viz-empty", "No data in this view."));
@@ -215,6 +220,11 @@ function donut(figure, s, { active, label, fmt, pick, height }) {
   const ring = vector("svg", { viewBox: "0 0 220 220", "aria-hidden": true });
   ring.style.setProperty("--diameter", `${height || 280}px`);
   const list = el("div", "cv-viz-key");
+  if (s.values.length > 10) {
+    list.setAttribute("role", "toolbar");
+    list.setAttribute("aria-orientation", "vertical");
+    list.setAttribute("aria-label", "Chart categories. Use up and down to move between entries.");
+  }
   const main = vector("text", { x: 110, y: 108, "text-anchor": "middle", class: "cv-viz-total" });
   const sub = vector("text", { x: 110, y: 128, "text-anchor": "middle", class: "cv-viz-axis" });
   const slices = [];
@@ -240,7 +250,21 @@ function donut(figure, s, { active, label, fmt, pick, height }) {
     const key = el("button", "cv-viz-slice");
     key.style.setProperty("--swatch", swatch);
     key.append(el("span", null, label(i)), el("strong", null, fmt(v)));
-    key.onfocus = () => show(i);
+    if (s.values.length > 10) key.tabIndex = i === Math.max(0, pinned) ? 0 : -1;
+    key.onfocus = () => {
+      if (s.values.length > 10) {
+        list.querySelector('[tabindex="0"]')?.setAttribute("tabindex", "-1");
+        key.tabIndex = 0;
+      }
+      show(i);
+    };
+    key.onkeydown = (event) => {
+      const next = { ArrowUp: i - 1, ArrowDown: i + 1, Home: 0, End: s.values.length - 1 }[event.key];
+      if (!Number.isInteger(next) || event.altKey || event.ctrlKey || event.metaKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      slices[next]?.key.focus();
+    };
     key.onblur = () => show(pinned);
     for (const target of [arc, key]) {
       target.onpointerenter = () => show(i);
@@ -483,7 +507,7 @@ function cartesian(figure, p, series, { active, label, fmt, pick }) {
       for (const pt of data) {
         const dx = pos.x - pt.x;
         const dy = bars ? Math.max(0, pos.y - Math.max(pt.y, pt.base), Math.min(pt.y, pt.base) - pos.y) : pos.y - pt.y;
-        const distance = dx * dx * (p.kind === "scatter" ? 1 : 8) + dy * dy;
+        const distance = dx * dx * (p.kind === "scatter" ? 1 : 8) + (pos.y > bottom ? 0 : dy * dy);
         if (distance < best) {
           chosen = pt;
           best = distance;
@@ -512,7 +536,8 @@ function cartesian(figure, p, series, { active, label, fmt, pick }) {
     pick(pinned.i, pinned.s);
   };
   plot.onkeydown = (event) => {
-    if (!current) return;
+    if (!current || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === "Escape" && tip.hidden) return;
     let { i, si } = current;
     switch (event.key) {
       case "ArrowLeft": i--; break;
@@ -621,7 +646,7 @@ function diagram(figure, p, point) {
     }
     if (routes.childElementCount) panel.append(routes);
     placePanel();
-    point({ id, label: node.label, group: node.group, status: node.status, priority: node.priority });
+    point({ nodeId: id, label: node.label, group: node.group, status: node.status, priority: node.priority });
   }
 
   function placePanel() {

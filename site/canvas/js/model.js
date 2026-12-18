@@ -603,7 +603,8 @@ export class Tx {
 /** Compact one-line description of a block, for lists and change logs. */
 export function blockSummary(b) {
   const p = b.props || {};
-  const text = p.text || p.value || p.label || p.title || p.caption || p.alt || p.url || p.src || p.code || (p.items || []).join(", ") || (p.columns || []).join(" | ");
+  const text = p.text || p.label || p.title || p.caption || p.alt || (p.src?.startsWith("data:") ? "Embedded image" : p.src) || p.url || p.code ||
+    (p.items || []).map(x=>x.title || x.label || x).join(", ") || (p.columns || []).join(" | ") || (p.value == null ? "" : String(p.value));
   const s = String(text || "").replace(/\s+/g, " ").trim();
   return s.length > 60 ? `${s.slice(0, 57)}...` : s;
 }
@@ -644,7 +645,7 @@ export function cleanThread(t) {
   if (!ID_RE.test(t.id || "")) throw Error("A note needs a stable id.");
   return {
     id: String(t.id), text: required(t.text, "note").slice(0, 4000), target: str(t.target),
-    actor: t.actor === "agent" ? "agent" : "user", at: Number(t.at) || 0, resolved: bool(t.resolved),
+    actor: ["agent","example"].includes(t.actor) ? t.actor : "user", at: Number(t.at) || 0, resolved: bool(t.resolved),
     ...(!t.region ? {} : { region: { ...normalizeBox(t.region), w: int(t.region.w, 4, 1, 12, "region width") } }),
     ...(t.quote ? { quote: str(t.quote).slice(0, 500) } : {}),
     replies: (t.replies || []).map(r => ({
