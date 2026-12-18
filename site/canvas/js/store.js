@@ -35,7 +35,9 @@ function open() {
 const done = (tx) =>
   new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
+    // An error may bubble from a cancelled request before tx.error is set.
+    // Wait for abort so the caller sees a definitive outcome and can retry.
+    tx.onerror = () => {};
     tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted."));
   });
 
@@ -66,7 +68,7 @@ export async function listDocs() {
   const db = await open();
   const all = await result(db.transaction("docs").objectStore("docs").getAll());
   return all
-    .map((d) => ({ id: d.id, title: d.title, blocks: d.blocks.length, updatedAt: d.updatedAt }))
+    .map((d) => ({ id: d.id, title: d.title, blocks: d.blocks?.length || 0, updatedAt: d.updatedAt }))
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 

@@ -51,16 +51,24 @@ function size(ui,e) {
   const g = gridInfo(grid,ui.zoom);
   const rect = n.getBoundingClientRect();
   const rev = ui.s.revision;
+  const media = n.querySelector("img,iframe,.cv-spacer,.cv-viz-plot");
+  const initial = b.props.height || media?.getBoundingClientRect().height/ui.zoom || rect.height/ui.zoom;
   let action;
   $("#stage").classList.add("snapping");
   track(e,p=>{
-    const span = clamp(Math.round((p.clientX - rect.left + g.gap)/g.col),1,12-(g.spatial ? b.box?.x || 0 : 0));
-    const h = clamp(Math.round((p.clientY - rect.top)/g.row),1,80);
+    const dx = p.clientX-e.clientX, dy=p.clientY-e.clientY;
+    if (Math.max(Math.abs(dx),Math.abs(dy)) < 4) {
+      action=null;
+      $("#ghost").hidden=true;
+      return;
+    }
+    const span = Math.abs(dx)<4 ? b.span : clamp(Math.round((rect.width + dx + g.gap)/g.col),1,12-(g.spatial ? b.box?.x || 0 : 0));
+    const h = clamp((b.box?.h || 4) + Math.round(dy/g.row),1,80);
     action = {action:"update",id:b.id,span};
-    const height = clamp(Math.round((p.clientY - rect.top)/ui.zoom),40,1200);
+    const limits = {image:[40,1200],chart:[160,600],embed:[100,1200],spacer:[8,400]};
     if (g.spatial) action.box = {...b.box,h};
-    else if (["image","chart","embed","spacer"].includes(b.type)) action.props = {height};
-    show({left:rect.left,top:rect.top,width:span*g.col - g.gap,height:g.spatial ? h*g.row : action.props ? height*ui.zoom : rect.height},
+    else if (Math.abs(dy)>=4 && limits[b.type]) action.props = {height:clamp(Math.round(initial+dy/ui.zoom),...limits[b.type])};
+    show({left:rect.left,top:rect.top,width:span*g.col - g.gap,height:g.spatial ? h*g.row : action.props ? rect.height+(action.props.height-initial)*ui.zoom : rect.height},
       span+" / 12"+(g.spatial ? " · "+h+" rows" : ""));
   },ok=>ok && action && ui.s.edit([action],{revision:rev,summary:"Resized " + b.type}));
 }
@@ -137,10 +145,17 @@ function region(ui, e, grid) {
 
 export function bindGestures(ui) {
   ui.setDrawing = active => {
+    if (!active && ui.beforeDrawing != null) {
+      ui.zoom = ui.beforeDrawing;
+      ui.beforeDrawing = null;
+      $("#sheet").style.zoom=ui.zoom;
+      ui.sync();
+    }
     ui.drawing = active;
     document.body.classList.toggle("drawing",active);
     $("#hint").hidden = !active;
-    $("#hint").textContent = "Drag rectangles on the board · Esc to finish";
+    $("#hint").textContent = "Drag rectangles · Tap to finish";
+    $("#hint").onclick = ()=>ui.setDrawing(false);
     ui.select([...ui.selection]);
     $('[data-action="draw"]')?.setAttribute("aria-pressed",String(active));
   };

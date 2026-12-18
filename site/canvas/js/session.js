@@ -2,7 +2,7 @@
 // increasing timestamp. Compare it before planning and again inside IndexedDB.
 import * as store from "./store.js";
 import {
-  Tx, clone, contentOf, fromExport, migrate, newDoc, newId, rebaseInverse,
+  Tx, clone, contentOf, fromExport, migrate, migrateChange, newDoc, newId, rebaseInverse,
   summarize, touchedIds, validateTree,
 } from "./model.js";
 import { changeDiff, prepare, revision } from "./commands.js";
@@ -30,7 +30,9 @@ export class Session {
   queue = Promise.resolve();
   onChange = () => {};
   onMessage = () => {};
+  onRecovery = () => {};
   editing = () => null;
+  editingIds = () => new Set();
   reviewOnly = false;
 
   constructor() {
@@ -79,12 +81,21 @@ export class Session {
   start(id) { return this.run(() => this.startNow(id)); }
   async startNow(id) {
     const list = await store.listDocs();
-    if (list.length) return this.openNow(list.find(d => d.id === id)?.id ?? list[0].id);
+    for (const item of list.sort((a,b)=>Number(b.id===id)-Number(a.id===id))) {
+      try { return await this.openNow(item.id); }
+      catch (err) { if (err.code !== "incompatible") throw err; }
+    }
     return this.createNow();
   }
 
   async openNow(id) {
-    const d = migrate(await store.getDoc(id));
+    const stored = await store.getDoc(id);
+    let d;
+    try { d = migrate(stored); }
+    catch (err) {
+      this.onRecovery(stored,err);
+      throw Object.assign(Error("Could not open this canvas. The original is unchanged."),{code:"incompatible"});
+    }
     if (!d) throw Error("No saved canvas with that id in this browser.");
     this.pending = await store.listProposals(id);
     this.doc = d;
@@ -122,7 +133,9 @@ export class Session {
     if (!ops.length) return { changed: false, revision: this.revision, skipped };
     if (actor === "agent") {
       const locked = this.editing();
-      if (locked && ops.some(op => op.op === "replace" || op.block?.id === locked || op.id === locked || op.key === locked)) {
+      const ids = this.editingIds();
+      if (locked && ops.some(op => op.op === "replace" || ids.has(op.block?.id ?? op.id) ||
+        op.key === locked || (locked === "$page" && ["theme","css"].includes(op.key)))) {
         throw Error("An author is editing this element. Propose the change or wait for them to finish.");
       }
     }
@@ -224,8 +237,9 @@ export class Session {
       if (!["undo", "redo", "revert"].includes(kind)) throw Error("Choose undo, redo or revert.");
       const ref = kind === "revert" ? seq : this.doc[kind].at(-1);
       if (!Number.isInteger(ref)) throw Error("No change to " + kind + ".");
-      const c = await store.getChange(ref);
-      if (!c || c.docId !== id) throw Error("No such change on this canvas.");
+      const saved = await store.getChange(ref);
+      if (!saved || saved.docId !== id) throw Error("No such change on this canvas.");
+      const c = migrateChange(saved);
       const tx = new Tx(clone(this.doc));
       for (const [i, raw] of (kind === "redo" ? c.ops : c.inverse).entries()) {
         const op = kind === "revert" ? rebaseInverse(tx.doc, c.ops.at(-1 - i), raw, tx.skipped) : raw;
@@ -236,7 +250,22 @@ export class Session {
         }
         tx.apply(op);
       }
-      if (!c.version) Object.assign(tx.doc, fromExport({ version: 1, canvas: tx.doc }));
+      if (kind === "revert" && tx.ops.length) {
+        // A field may be individually unchanged yet no longer removable.
+        // Test the whole inverse, so references removed together are fine.
+        const before = calculate(this.doc), after = calculate(tx.doc);
+        const ids = new Set(tx.doc.blocks.map(b=>b.id));
+        const lost = new Set(this.doc.blocks.filter(b=>!ids.has(b.id)).map(b=>b.id));
+        const dependencies = tx.doc.blocks.filter(b=>lost.has(b.props.target) ||
+          after.deps[b.id]?.some(input=>lost.has(input)) || (after.errors[b.id] && !before.errors[b.id]));
+        if (dependencies.length) {
+          tx.skipped.push("Revert would break " + dependencies.slice(0,5).map(b=>b.id).join(", ") + ". Update those references first.");
+          return { changed:false, revision:this.revision, skipped:tx.skipped };
+        }
+      }
+      if (actor === "agent" && tx.ops.some(op=>op.op==="delete" || op.op==="replace")) {
+        throw Error("This history change would remove or replace content. Propose explicit edits or ask the author to use History.");
+      }
       return this.save(tx, { actor, signal, tool: kind, kind, ref, summary: kind + " #" + ref + " · " + c.summary });
     }));
   }

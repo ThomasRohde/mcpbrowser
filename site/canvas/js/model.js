@@ -77,6 +77,7 @@ export function safeUrl(v, { allowData = false, name = "url", allowSameOrigin = 
 
 export function isColor(v) {
   const s = String(v);
+  if (globalThis.CSS && s.length <= 256 && !/[;{}<>@\\]|(?:url|var|attr|env)\s*\(/i.test(s)) return CSS.supports("color",s);
   if (s.length > 100 || !/^(?:#[\da-f]{3,8}|[a-z]+|(?:rgba?|hsla?|oklch|oklab)\([. +,%/\d-]+\))$/i.test(s)) return false;
   return globalThis.CSS ? CSS.supports("color", s) : /^(?:#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})|transparent|white|black|red|blue|green|(?:rgba?|hsla?|oklch|oklab)\(.*\))$/i.test(s);
 }
@@ -123,6 +124,11 @@ export const BLOCK_TYPES = {
         const step = num(p.step, 1, -1e15, 1e15, "step");
         const value = Number(p.value ?? Math.max(min, Math.min(0, max)));
         if (min >= max || step <= 0 || !Number.isFinite(value) || value < min || value > max) throw Error("Use min < max, positive step and a numeric value within range.");
+        if (slider) {
+          const steps = (value-min)/step;
+          if (!Number.isFinite(steps) || Math.abs(steps-Math.round(steps)) > 1e-8)
+            throw Error("Slider value must be min plus a whole number of steps. Adjust value or step.");
+        }
         Object.assign(out, { value, min, max, step });
       }
       return out;
@@ -508,6 +514,20 @@ function mergeBack(current, before, after, label, conflicts) {
   const out = { ...current };
   for (const k of new Set([...Object.keys(before || {}), ...Object.keys(after || {})])) {
     if (same(before?.[k], after?.[k])) continue;
+    if (k === "rows" && before.rows?.length === after.rows?.length && current.rows?.length === after.rows?.length &&
+        same(current.columns,after.columns) && same(before.columns,after.columns) && !same(current.rows,after.rows)) {
+      // Row identity is positional. Never revert an edited or reordered row
+      // unless it still matches the complete value written by this change.
+      let kept = 0;
+      out.rows = current.rows.map((row,i)=>{
+        if (same(before.rows[i],after.rows[i])) return row;
+        if (same(row,after.rows[i])) return before.rows[i];
+        kept++;
+        return row;
+      });
+      if (kept) conflicts.push("Kept " + kept + " rows changed after this edit.");
+      continue;
+    }
     if (same(current?.[k], after?.[k])) {
       if (before?.[k] === undefined) delete out[k];
       else out[k] = clone(before[k]);
@@ -556,7 +576,13 @@ export function rebaseInverse(doc, fwd, inv, conflicts) {
     }
     block.props = mergeBack(cur.props, before.props, after.props, `${cur.id}.props`, conflicts);
     block.style = mergeBack(cur.style, before.style, after.style, `${cur.id}.style`, conflicts);
-    return same(block, cur) ? null : { op: "update", block };
+    if (same(block,cur)) return null;
+    try {
+      return { op:"update", block:normalizeBlock(block) };
+    } catch (error) {
+      conflicts.push("Kept " + cur.id + " because the earlier settings conflict with newer edits. " + error.message);
+      return null;
+    }
   }
   if (fwd.op === "meta" && inv.op === "meta") {
     const cur = doc[inv.key];
@@ -680,6 +706,26 @@ export function validateTree(doc) {
   return doc;
 }
 
+function readBlock(b, version) {
+  const block = normalizeBlock(b);
+  if (version === 1 && (block.props.text?.includes("{{") || (b.type === "stat" && block.props.value.startsWith("=")))) {
+    block.props.literal = true;
+  }
+  return block;
+}
+
+// Upgrade only the old operations. Reinterpreting an entire mixed document
+// as v1 would turn independent, later v2 formulas into plain text on revert.
+export function migrateChange(c) {
+  if (c.version) return c;
+  function upgrade(op) {
+    if (op.block) return {...op,block:readBlock(op.block,1)};
+    if (op.op === "replace") return {...op,value:fromExport({version:1,canvas:op.value})};
+    return op;
+  }
+  return {...c,version:2,ops:c.ops.map(upgrade),inverse:c.inverse.map(upgrade)};
+}
+
 export function fromExport(data) {
   let obj = data;
   if (typeof obj === "string") {
@@ -692,13 +738,7 @@ export function fromExport(data) {
   const c = obj.canvas ?? obj;
   if (!Array.isArray(c.blocks)) throw Error("Import needs a 'blocks' array.");
   const blocks = c.blocks.map((b, i) => {
-    try {
-      const block = normalizeBlock(b);
-      if (obj.version === 1 && (block.props.text?.includes("{{") || (b.type === "stat" && block.props.value.startsWith("=")))) {
-        block.props.literal = true;
-      }
-      return block;
-    }
+    try { return readBlock(b,obj.version); }
     catch (err) { throw Error("blocks[" + i + "]: " + err.message); }
   });
   return validateTree({

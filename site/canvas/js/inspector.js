@@ -52,6 +52,10 @@ export function inspector(ui) {
   const baseRevision = ui.s.revision;
   let revision = baseRevision;
   const selected = base.blocks.filter(b => ui.selection.has(b.id));
+  const drafts = ui.formDrafts;
+  const ids = selected.map(b=>b.id);
+  const draftKey = [...ids].sort().join(",");
+  if (drafts?.has(draftKey)) return drafts.get(draftKey).form;
   const one = selected.length === 1 ? selected[0] : null;
   const p = one ? structuredClone(one.props) : {};
   const page = { ...base.theme };
@@ -111,6 +115,8 @@ export function inspector(ui) {
     // A previous conflict check covered only the fields in that draft.
     revision = baseRevision;
     form.dataset.dirty = "true";
+    drafts?.set(draftKey,{ids,form});
+    ui.saveStatus?.();
     footer.hidden = false;
     status();
     if (redraw) draw();
@@ -132,6 +138,8 @@ export function inspector(ui) {
 
   function refresh() {
     clearTimeout(previewTimer);
+    drafts?.delete(draftKey);
+    ui.saveStatus?.();
     if (form.isConnected) form.replaceWith(inspector(ui));
   }
 

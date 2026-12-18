@@ -240,11 +240,184 @@ test.describe("contract and human handoff",()=>{
     expect(last.items.map(i=>i.id)).toEqual(["line996","line997","line998"]);
     const data = await call(page,"inspect",{ids:["grid"],include:["data"],row:9999});
     expect(data.items[0].data.rows).toEqual([[9999,10002]]);
+    const updated=await edit(page,[{action:"cells",id:"grid",cells:[{row:9999,column:"count",value:12000}]}]);
+    expect(updated.changed).toBe(true);
     await page.locator("td").nth(1).dblclick();
     await page.locator(".inline-editor").fill("15");
     await page.locator(".inline-editor").press("Enter");
     await expect(page.locator("td").nth(1)).toHaveText("15");
+    const revert=await call(page,"revert",{revision:(await read(page)).revision,action:"revert",seq:updated.seq});
+    expect(revert.changed).toBe(true);
+    const tail=await call(page,"inspect",{ids:["grid"],include:["data"],row:9999});
+    expect(tail.items[0].data).toMatchObject({source:"grid",rows:[[9999,10002]]});
     await page.reload();
+    await expect(page.locator("td").nth(1)).toHaveText("15");
     await expect(page.locator(".cv-block")).toHaveCount(1000);
   });
+});
+
+test.describe("drafts and references",()=>{
+  test.beforeEach(async({context,page})=>{ await install(context); await open(page); });
+
+  test("dirty properties and unsent instructions protect the view but allow work elsewhere",async({page})=>{
+    const start=await call(page,"create",{example:"ferry"});
+    await block(page,"headline").click();
+    await page.locator("#dock [data-action=inspect]").click();
+    const input=page.getByLabel("Text",{exact:true});
+    await input.fill("Human’s revised heading");
+    expect((await read(page)).editing).toBe("headline");
+    expect((await call(page,"create",{title:"Interrupt"})).ok).toBe(false);
+    expect((await edit(page,[change("headline","Too soon")])).ok).toBe(false);
+    expect((await edit(page,[change("brief","A new brief")])).changed).toBe(true);
+    await block(page,"brief").click();
+    await block(page,"headline").click();
+    await expect(input).toHaveValue("Human’s revised heading");
+    await click(page,"Apply changes");
+    await click(page,"Apply changes");
+    await expect(block(page,"headline")).toContainText("Human’s revised heading");
+    await click(page,"Notes");
+    await page.getByLabel("Note text").fill("I am thinking");
+    const c=await read(page);
+    expect(c.editing).toBe("$note");
+    expect((await call(page,"open",{id:start.id})).ok).toBe(false);
+    expect((await call(page,"snapshot",{action:"fork",name:"Interrupt",revision:c.revision})).ok).toBe(false);
+    await click(page,"Close panel");
+    await click(page,"Notes");
+    await expect(page.getByLabel("Note text")).toHaveValue("I am thinking");
+    await click(page,"Add note");
+    await expect(page.locator("[data-thread]")).toContainText("I am thinking");
+    expect((await read(page)).editing).toBeNull();
+  });
+
+  test("reverting an earlier input cannot break a new reference or strand an invalid slider",async({page})=>{
+    const input = await edit(page,[{action:"add",type:"control",id:"price",props:{min:0,max:100,value:20}}]);
+    expect((await call(page,"revert",{revision:input.revision,action:"undo"})).ok).toBe(false);
+    const later = await edit(page,[{action:"add",type:"stat",id:"gross",props:{label:"Gross",value:"=price*2"}}]);
+    const remove=await call(page,"revert",{action:"revert",revision:later.revision,seq:input.seq});
+    expect(remove.changed).toBe(false);
+    expect(remove.skipped[0]).toContain("gross");
+    const limit=await edit(page,[{action:"update",id:"price",props:{max:200}}]);
+    const high=await edit(page,[{action:"update",id:"price",props:{value:150}}]);
+    const restore=await call(page,"revert",{action:"revert",revision:high.revision,seq:limit.seq});
+    expect(restore.changed).toBe(false);
+    expect(restore.skipped[0]).toContain("price");
+    await page.reload();
+    await expect(block(page,"gross")).toContainText("300");
+    expect((await read(page)).errors).toEqual([]);
+  });
+
+  test("a removed block's instruction stays detached from a new paragraph",async({page})=>{
+    await edit(page,[text("text","Old topic"),{action:"comment",target:"text",text:"Clarify the old topic"}]);
+    await block(page,"text").click();
+    await click(page,"Delete selection");
+    await click(page,"Start writing");
+    const draft=page.locator(".inline-editor");
+    await draft.fill("A new subject");
+    await draft.press("Control+Enter");
+    await expect(block(page,"text2")).toContainText("A new subject");
+    const result=await call(page,"inspect",{include:["notes"]});
+    expect(result.items[0].notes).toEqual([]);
+    expect(result.detached[0].target).toBe("text");
+  });
+});
+
+// Seed the actual three-store schema shipped by PR 23 before loading v2.
+async function legacy(page,unreadable=false) {
+  await page.goto("../");
+  await page.evaluate(bad=>new Promise((resolve,reject)=>{
+    const req=indexedDB.open("webmcp-canvas",1);
+    req.onupgradeneeded=()=>{
+      const db=req.result;
+      db.createObjectStore("docs",{keyPath:"id"});
+      db.createObjectStore("changes",{keyPath:"seq",autoIncrement:true}).createIndex("docId","docId");
+      db.createObjectStore("snapshots",{keyPath:"id"}).createIndex("docId","docId");
+    };
+    req.onerror=()=>reject(req.error);
+    req.onsuccess=()=>{
+      const db=req.result;
+      const tx=db.transaction(["docs","changes","snapshots"],"readwrite");
+      const heading = text=>({id:"old",type:"heading",props:{level:1,text,eyebrow:"Original"},span:12,style:{}});
+      const canvas={title:"Old shore",theme:{accent:"color(display-p3 0.1 0.3 0.8)"},css:".cv-heading { position:fixed }",
+        blocks:[heading("{{Customer}}"),{id:"rate",type:"stat",props:{label:"Literal",value:"=account",delta:"",trend:"flat"},style:{},span:6}]};
+      tx.objectStore("docs").put({...canvas,id:"c_old",createdAt:100,updatedAt:123,undo:[1],redo:[]});
+      if (bad) tx.objectStore("docs").put({...canvas,id:"c_bigger",title:"Long series",createdAt:120,updatedAt:200,undo:[],redo:[],
+        blocks:[{type:"chart",id:"chart1",span:12,style:{},props:{series:[{name:"A",values:Array(1001).fill(1)}]}}]});
+      tx.objectStore("changes").add({docId:"c_old",actor:"agent",at:123,kind:"edit",summary:"Inserted placeholder",ops:[
+        {op:"update",block:heading("{{Customer}}")}],inverse:[{op:"update",block:heading("Before")}]});
+      tx.objectStore("snapshots").add({id:"s_old",name:"Version one",docId:"c_old",at:122,canvas});
+      tx.oncomplete=()=>{db.close();resolve();};
+      tx.onabort=()=>reject(tx.error);
+    };
+  }),unreadable);
+}
+const stored=(page,id)=>page.evaluate(async id=>(await import("./js/store.js")).getDoc(id),id);
+
+test("upgrade in place with unchanged source until first write, old undo and later formulas intact",async({page,context})=>{
+  await install(context);
+  await legacy(page);
+  await open(page);
+  await expect(block(page,"old")).toContainText("{{Customer}}");
+  await expect(block(page,"rate")).toContainText("=account");
+  await expect(page.locator("#custom")).toHaveText("");
+  expect((await stored(page,"c_old")).version).toBeUndefined();
+  const files=await call(page,"files");
+  expect(files).toMatchObject({open:"c_old",revision:"c_old:123",snapshots:[{id:"s_old",name:"Version one"}]});
+  await click(page,"Undo (Ctrl+Z)");
+  await expect(block(page,"old")).toContainText("Before");
+  expect(await stored(page,"c_old")).toMatchObject({version:2,createdAt:100,redo:[1]});
+  await click(page,"Redo (Ctrl+Y)");
+  await expect(block(page,"old")).toContainText("{{Customer}}");
+  const add=await edit(page,[{action:"add",type:"stat",id:"new",props:{value:"=21*2"}}]);
+  const revert=await call(page,"revert",{revision:add.revision,action:"revert",seq:1});
+  expect(revert.changed).toBe(true);
+  await page.reload();
+  await expect(block(page,"new")).toHaveText("42");
+  await expect(block(page,"old")).toContainText("Before");
+  const backup=(await call(page,"export",{format:"json"})).canvas;
+  expect(backup.css).toContain("position:fixed");
+  expect(backup.blocks.find(b=>b.id==="rate").props.literal).toBe(true);
+  const fork=await call(page,"snapshot",{action:"fork",name:"Old version",snapshot:"s_old",revision:revert.revision});
+  expect(fork.id).not.toEqual("c_old");
+  await expect(block(page,"old")).toContainText("{{Customer}}");
+  await expect(block(page,"new")).toHaveCount(0);
+});
+
+test("incompatible legacy content stays downloadable without blocking the other documents",async({page})=>{
+  await legacy(page,true);
+  await open(page);
+  await expect(page.getByRole("dialog",{name:"Original canvas kept"})).toContainText("Long series");
+  const wait=page.waitForEvent("download");
+  await click(page,"Download original JSON");
+  const {readFile}=await import("node:fs/promises");
+  const data=JSON.parse(await readFile(await (await wait).path(),"utf8"));
+  expect(data.version).toBe(1);
+  expect(data.canvas.blocks[0].props.series[0].values).toHaveLength(1001);
+  expect((await stored(page,"c_bigger")).updatedAt).toBe(200);
+  await click(page,"Close");
+  await expect(block(page,"old")).toContainText("{{Customer}}");
+});
+
+test("interrupt between recording history and saving the document rolls back both stores",async({page,context})=>{
+  await install(context);
+  await open(page);
+  const start = await read(page);
+  await page.evaluate(()=>{
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function(...args) {
+      if (this.name==="docs") {
+        IDBObjectStore.prototype.put=put;
+        const request=put.apply(this,args);
+        this.transaction.abort();
+        return request;
+      }
+      return put.apply(this,args);
+    };
+  });
+  const fail=await edit(page,[text("absent","Must roll back")]);
+  expect(fail.ok).toBe(false);
+  await page.reload();
+  const stable=await read(page);
+  expect(stable).toMatchObject({revision:start.revision,count:0,recent:[]});
+  expect((await edit(page,[text("real","Retry")])).changed).toBe(true);
+  expect((await read(page)).recent).toHaveLength(1);
 });

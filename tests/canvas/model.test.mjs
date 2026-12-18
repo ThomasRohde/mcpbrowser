@@ -76,3 +76,32 @@ test("two thousand elements remain within model limits", () => {
   assert.equal(Object.keys(calculate(d).errors).length,0);
   assert.throws(()=>prepare(d,[heading]),/2,000/);
 });
+
+test("incompatible limits, ranged controls and formulas copied from outside a selection",()=>{
+  const make = value=>add("price","control",{min:0,max:100,step:10,value});
+  assert.throws(()=>prepare(base,[make(25)]),/whole number/);
+  const initial = prepare(base,[make(20)]).doc;
+  const raised = prepare(initial,[{action:"update",id:"price",props:{max:200}}]);
+  const later = prepare(raised.doc,[{action:"update",id:"price",props:{value:150}}]).doc;
+  const conflicts = [];
+  assert.equal(rebaseInverse(later,raised.ops[0],raised.inverse()[0],conflicts),null);
+  assert.match(conflicts[0],/newer edits/);
+  const data = prepare(initial,[add("input","table",{columns:["price"],rows:[[100],[150]]}),
+    add("linked","table",{source:"input",computed:[{name:"Gross",formula:"price*2"}]})]).doc;
+  const ops = copies(data.blocks.filter(b=>["price","linked"].includes(b.id)),null,null,calculate(data).tables);
+  const model = calculate(prepare(data,ops).doc);
+  assert.deepEqual(model.tables[ops[1].id].rows,[[100,200],[150,300]]);
+});
+
+test("history reflects a changed cell far beyond the first screen and an edit late in a paragraph",()=>{
+  const original = prepare(base,[add("data","table",{columns:["Units"],rows:Array.from({length:500},(_,i)=>[i])})]).doc;
+  const rows = structuredClone(original.blocks[1].props.rows);
+  rows[450][0] = 9;
+  const tx = prepare(original,[{action:"update",id:"data",props:{rows}}]);
+  assert.deepEqual(changeDiff({ops:tx.ops,inverse:tx.inverse()}),[{id:"data",field:"Row 451",before:"[450]",after:"[9]"}]);
+  const para = prepare(base,[update({text:"a".repeat(300)+"old ending"})]).doc;
+  const rewritten = prepare(para,[update({text:"a".repeat(300)+"new ending"})]);
+  const [detail] = changeDiff({ops:rewritten.ops,inverse:rewritten.inverse()});
+  assert.match(detail.before,/old ending/);
+  assert.match(detail.after,/new ending/);
+});

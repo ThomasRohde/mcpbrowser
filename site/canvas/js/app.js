@@ -1,6 +1,7 @@
 import { $, $$, el, button, guard, toast, sep, modal } from "./ui.js";
 import { Session } from "./session.js";
-import { BLOCK_TYPES, clone, scopeCss } from "./model.js";
+import { BLOCK_TYPES, contentOf, scopeCss, EXPORT_FORMAT } from "./model.js";
+import { download, fileName } from "./export.js";
 import { blockAt } from "./commands.js";
 import { renderDoc } from "./render.js";
 import { bindEditing, positionTools } from "./editor.js";
@@ -15,7 +16,15 @@ const ui = {
   s, stage, page, nodes:new Map(), selection:new Set(), focused:null, mode:"edit",
   point:null, highlight:null, region:null, panel:null, inline:null, zoom:1,
   preview:null, tables:Object.create(null), host:null, tools:[], frame:0,
+  formDrafts:new Map(), noteDrafts:new Map(),
 };
+
+function saveStatus() {
+  const status = $("#save");
+  const draft = ui.inline?.dirty || ui.formDrafts.size || ui.noteDrafts.size || (document.activeElement===title && title.value!==s.doc?.title);
+  status.toggleAttribute("data-draft",!!draft);
+  status.textContent = draft ? (ui.inline?.backedUp ? "Draft in this tab" : "Unsaved draft") : "Saved locally";
+}
 
 function setupChrome() {
   $("#actions").append(
@@ -68,7 +77,7 @@ function sync() {
   btn.reset.querySelector("span").textContent = Math.round(ui.zoom*100)+"%";
   document.body.dataset.mode = ui.mode;
   document.body.classList.toggle("previewing",!!ui.preview);
-  $("#save").textContent = "Saved locally";
+  saveStatus();
   if (document.activeElement !== title) title.value = d.title;
   document.title = d.title + " · WebMCP Canvas";
   requestAnimationFrame(()=>{positionTools(ui); renderPins();});
@@ -175,8 +184,14 @@ function onChange(event) {
   if (event.opened) {
     history.replaceState(null,"","#doc="+encodeURIComponent(s.doc.id));
     ui.selection.clear();
-    ui.noteDrafts = new Map();
-    Object.assign(ui,{ focused:null,region:null,highlight:null,point:null,inline:null,mode:"edit",frame:0,zoom:1,tables:Object.create(null),preview:null });
+    ui.savedDrafts ??= new Map();
+    let drafts = ui.savedDrafts.get(s.doc.id);
+    if (!drafts) {
+      drafts = {formDrafts:new Map(),noteDrafts:new Map()};
+      ui.savedDrafts.set(s.doc.id,drafts);
+    }
+    Object.assign(ui,drafts);
+    Object.assign(ui,{ focused:null,region:null,highlight:null,point:null,inline:null,mode:"edit",frame:0,zoom:1,beforeDrawing:null,tables:Object.create(null),preview:null });
     page.replaceChildren();
     ui.closePanel();
     ui.setDrawing(false);
@@ -194,7 +209,10 @@ function onChange(event) {
     if (ui.preview && !s.pending.some(p=>p.id === ui.preview.id)) dismiss();
     sync();
     ui.refreshPanel();
-  } else render(event);
+  } else {
+    render(event);
+    if (event.opened) ui.recover();
+  }
 }
 
 function showPreview(id) {
@@ -253,10 +271,23 @@ async function draw() {
   if (ui.drawing) return ui.setDrawing(false);
   let b = ui.current();
   while (b && b.props.layout !== "board") b = b.parent && blockAt(s.doc,b.parent);
+  if (ui.panel) ui.closePanel();
+  if (s.doc.theme.maxWidth < 630) return toast("Increase page width to at least 630 px in Page design to sketch on a board.");
   if (!b) {
     ui.append=true;
     await ui.insert("group",{props:{layout:"board",title:"Storyboard"}});
+    b = ui.current();
   }
+  const board = ui.nodes.get(b.id).querySelector(".cv-board");
+  if (board.clientWidth <= 570 && ui.zoom > .5) {
+    ui.beforeDrawing=ui.zoom;
+    zoom(.5);
+  }
+  if (board.clientWidth <= 570) {
+    ui.setDrawing(false);
+    return toast("Widen the board to sketch on its grid.");
+  }
+  board.scrollIntoView({block:"center"});
   ui.setDrawing(true);
 }
 
@@ -282,7 +313,7 @@ function command(k) {
     const actions = {
       ...ui.editActions,
       insert:()=>{ui.append=false; palette(ui,true);}, append:()=>{ui.append=true; palette(ui,true);},
-      palette:()=>palette(ui,false),files:()=>files(ui),gallery:()=>{
+      palette:()=>palette(ui,false),new:()=>s.create(),files:()=>files(ui),gallery:()=>{
         const d = modal("Examples");
         d.classList.add("gallery-modal"); d.append(gallery(ui,()=>d.close()));
       },
@@ -324,9 +355,27 @@ function wire() {
       await s.edit([{ action:"title",value:title.value }]);
     title.value=s.doc.title;
   });
-  s.editing = ()=>ui.inline?.id || (document.activeElement === title?"title":null);
+  title.oninput = saveStatus;
+  title.onblur = ()=>queueMicrotask(saveStatus);
+  s.editing = ()=>ui.inline?.id || (document.activeElement === title?"title":
+    ui.formDrafts.size ? [...ui.formDrafts.values()][0].ids[0] || "$page" : ui.noteDrafts.size ? "$note" : null);
+  s.editingIds = ()=>new Set([ui.inline?.id,...[...ui.formDrafts.values()].flatMap(d=>d.ids)].filter(Boolean));
+  window.addEventListener("beforeunload",e=>{
+    if ((ui.inline?.dirty && !ui.inline.backedUp) || [...(ui.savedDrafts?.values() || [])].some(d=>d.formDrafts.size || d.noteDrafts.size)) {
+      e.preventDefault();
+      e.returnValue = true;
+    }
+  });
   s.onChange = onChange;
   s.onMessage = toast;
+  s.onRecovery = (stored,error)=>{
+    modal("Original canvas kept",el("p",{text:"“" + stored.title + "” cannot be opened in this version. " + error.message}),
+      el("p",{text:"The original and its history are still in this browser. Download the source to recover or adapt a copy."}),
+      button("files","Download original JSON",()=>{
+        const file = {format:EXPORT_FORMAT, version:stored.version || 1, canvas:contentOf(stored)};
+        download(fileName(stored,"json"),JSON.stringify(file,null,2),"application/json");
+      },"Download original JSON","primary"));
+  };
   window.addEventListener("hashchange",()=>guard(async()=>{
     const params = new URLSearchParams(location.hash.slice(1));
     const example = GALLERY.find(g=>g.id === params.get("example"));
@@ -339,7 +388,7 @@ function wire() {
 }
 
 async function boot() {
-  Object.assign(ui,{command,render,sync,renderPins,showPreview,dismiss});
+  Object.assign(ui,{command,render,sync,renderPins,showPreview,dismiss,saveStatus});
   setupChrome();
   bindPanels(ui);
   bindEditing(ui);

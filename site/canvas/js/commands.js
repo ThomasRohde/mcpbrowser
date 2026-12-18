@@ -72,6 +72,7 @@ const fieldsByAction = {
   add: "id type props span parent box position style",
   update: "id type props span parent box replaceProps style",
   move: "id span parent box position",
+  cells: "id cells",
   delete: "id", title: "value", theme: "value", css: "value",
   comment: "text target quote region", reply: "id text", resolve: "id text resolved",
 };
@@ -98,6 +99,23 @@ function run(tx, a, actor) {
   switch (a.action) {
     case "add": return changeBlock(tx, a);
     case "update": return changeBlock(tx, a, blockAt(doc, a.id));
+    case "cells": {
+      const current = blockAt(doc,a.id);
+      if (current.type !== "table" || current.props.source) throw Error("Edit a source table. Linked views and calculated columns are read-only.");
+      if (!Array.isArray(a.cells) || !a.cells.length || a.cells.length>10000) throw Error("Send 1–10,000 cell edits.");
+      const {columns} = current.props;
+      const rows = clone(current.props.rows);
+      for (const [i,c] of a.cells.entries()) {
+        checkKeys(c,{row:1,column:1,value:1},"cell");
+        const col = typeof c.column === "string" ? columns.indexOf(c.column) : c.column;
+        if (!Number.isInteger(c.row) || !rows[c.row] || !Number.isInteger(col) || col<0 || col>=columns.length || !Object.hasOwn(c,"value")) {
+          throw Error("cells["+i+"]: use an existing zero-based source row, column name or index, and a scalar value.");
+        }
+        if (typeof c.column==="string" && columns.lastIndexOf(c.column)!==col) throw Error("Ambiguous column name. Use its index.");
+        rows[c.row][col] = c.value;
+      }
+      return changeBlock(tx,{props:{rows}},current);
+    }
     case "move": {
       const current = blockAt(doc, a.id);
       if (a.parent !== undefined || a.box !== undefined || a.span !== undefined) changeBlock(tx, a, current);
@@ -147,13 +165,13 @@ export function prepare(doc, operations, actor = "user") {
 
 // A copied group carries its descendants, including local formula references.
 // Outside references keep pointing at their original elements.
-export function copies(blocks, destination, after) {
+export function copies(blocks, destination, after, sourceTables = {}) {
   const ids = Object.fromEntries(blocks.map(b => [b.id, newId()]));
   const { tables } = calculate({ blocks });
   return blocks.map(b => {
     const nested = Object.hasOwn(ids, b.parent);
     const parent = nested ? ids[b.parent] : destination ?? b.parent;
-    const prop = remapProps(b.type, b.props, ids, tables[b.props.source]?.columns);
+    const prop = remapProps(b.type, b.props, ids, tables[b.props.source]?.columns ?? sourceTables[b.props.source]?.columns);
     const result = {
       ...b, action: "add", id: ids[b.id], props: prop, parent,
       ...(!nested && b.box && { box: { ...b.box, y: Math.min(200, b.box.y + b.box.h) } }),

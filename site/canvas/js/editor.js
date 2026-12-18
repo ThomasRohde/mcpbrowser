@@ -35,6 +35,7 @@ function toolbar(ui) {
     multi ? el("strong",{text:ui.selection.size+" selected"}) : btn("edit","Edit (Enter)","edit",b.type,"type"),
     parent && btn("up","Select containing group","parent"),
     btn("inspect","Properties (P)","inspect"),btn("note","Add note (C)","note"),
+    multi && btn("alignLeft","Arrange selection","arrange"),
     multi ? btn("group","Group (Ctrl+G)","group") : b.type === "group" && btn("group","Ungroup (Ctrl+Shift+G)","ungroup"),
     btn("copy","Duplicate (Ctrl+D)","duplicate"),btn("trash","Delete selection","delete"),
   ];
@@ -56,7 +57,12 @@ export function positionTools(ui) {
   bar.style.maxWidth = Math.max(100,stage.width - 14) + "px";
   bar.style.left = Math.max(stage.left + 6, Math.min(box.left,stage.right - bar.offsetWidth - 8)) + "px";
   const above = box.top - bar.offsetHeight - 10;
-  const top = above >= stage.top + 5 ? above : box.bottom + bar.offsetHeight + 10 < stage.bottom ? box.bottom + 10 : stage.top + 6;
+  const gutter = ui.page.firstElementChild.getBoundingClientRect().top - bar.offsetHeight - 10;
+  // Keep the row above the selection reachable. At the top of a page the
+  // paper margin is available. Further down, dock at the far viewport edge.
+  const top = gutter >= stage.top+5 && gutter <= above ? gutter :
+    box.top > stage.top + stage.height*.55 ? stage.top+6 :
+    box.bottom + bar.offsetHeight + 24 < stage.bottom ? stage.bottom-bar.offsetHeight-14 : above >= stage.top+5 ? above : stage.top+6;
   bar.style.top = top + "px";
   r.style.visibility = offscreen || box.right > stage.right || box.bottom > stage.bottom ? "hidden" : "";
   r.style.left = box.right - 6 + "px";
@@ -111,7 +117,7 @@ function beginInline(ui, cell, replaceText) {
     original = b.props.rows[row][col];
     key = "rows";
   } else {
-    if (!key || ui.selection.size !== 1) return ui.openPanel("inspect");
+    if (!key || ui.selection.size !== 1 || b.type === "image") return ui.openPanel("inspect");
     original = b.props[key];
   }
   const value = Array.isArray(original) ? original.join("\n") : String(original ?? "");
@@ -133,10 +139,28 @@ function beginInline(ui, cell, replaceText) {
     ui.highlight = textSelection(ui);
     positionTools(ui);
   };
-  input.oninput = grow;
+  input.oninput = () => {
+    grow();
+    const edit = ui.inline;
+    if (edit?.input !== input) return;
+    edit.dirty = input.value !== value;
+    try {
+      if (edit.dirty) {
+        sessionStorage.setItem(draftKey(edit.docId), JSON.stringify({
+          id:b.id, type:b.type, key, value, next:input.value,
+          ...(cell && {row:cell.dataset.row,col:cell.dataset.col}),
+        }));
+      } else sessionStorage.removeItem(draftKey(edit.docId));
+      edit.backedUp = edit.dirty;
+    } catch { edit.backedUp = false; }
+    ui.saveStatus();
+  };
   input.onblur = () => { if (ui.inline?.input === input) guard(() => finish(ui)); };
   input.onkeydown = e => {
     if (e.isComposing) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault(); guard(()=>finish(ui)); return;
+    }
     if (e.key === "Escape") { e.preventDefault(); finish(ui,true); }
     else if (e.key === "Enter" && (cell || e.ctrlKey || e.metaKey || (!e.shiftKey && ["heading","stat","group","button"].includes(b.type)))) {
       e.preventDefault(); guard(() => finish(ui));
@@ -165,6 +189,40 @@ function format(ui, token) {
   input.dispatchEvent(new Event("input"));
 }
 
+// A draft is private to the tab and is never part of a document, history,
+// export or agent read until committed. Recover only against identical input.
+const draftKey = docId => "canvas-draft-" + docId;
+function forgetDraft(docId) {
+  try { sessionStorage.removeItem(draftKey(docId)); } catch {}
+}
+function recover(ui) {
+  const {doc} = ui.s;
+  let d;
+  try { d = JSON.parse(sessionStorage.getItem(draftKey(doc.id))); } catch { return; }
+  if (!d || typeof d.next !== "string") return;
+  const block = doc.blocks.find(b=>b.id===d.id && b.type===d.type);
+  const table = d.key === "rows";
+  const cell = table && block && $$("td",ui.nodes.get(d.id)).find(n=>n.dataset.row===d.row && n.dataset.col===d.col);
+  const saved = table ? block?.props.rows?.[d.row]?.[d.col] : block?.props[d.key];
+  const value = Array.isArray(saved) ? saved.join("\n") : String(saved ?? "");
+  if (block && value === d.next) return forgetDraft(doc.id);
+  if (block && value === d.value && (table ? cell : fields[block.type]===d.key)) {
+    ui.select([d.id],{reveal:true});
+    beginInline(ui,cell,d.next);
+    if (ui.inline) {
+      ui.inline.dirty = ui.inline.backedUp = true;
+      ui.saveStatus();
+      toast("Recovered this tab’s text draft. Save with Ctrl+Enter or discard with Esc.");
+      return;
+    }
+  }
+  const copy = el("textarea",{class:"field",rows:6,"aria-label":"Recovered draft"});
+  copy.value = d.next;
+  const dialog = modal("Recovered draft",hint("The original changed or is off screen. Copy this draft before closing."),copy);
+  dialog.addEventListener("close",()=>forgetDraft(doc.id),{once:true});
+  copy.select();
+}
+
 async function finish(ui, cancel = false) {
   const edit = ui.inline;
   if (!edit) return;
@@ -174,8 +232,8 @@ async function finish(ui, cancel = false) {
   ui.highlight = null;
   const n = ui.nodes.get(id);
   if (n) { n._bodyKey = null; n.classList.remove("editing"); }
-  if (cancel || next === value) { ui.render(); return; }
-  let patch;
+  if (cancel || next === value) { forgetDraft(edit.docId); ui.render(); return; }
+  let operation;
   try {
     const current = ui.s.doc.blocks.find(b => b.id === id);
     if (edit.docId !== ui.s.doc.id || current?.type !== block.type ||
@@ -183,24 +241,28 @@ async function finish(ui, cancel = false) {
       throw Error("Another edit changed this field. Your draft was kept here to copy.");
     }
     if (cell) {
-      const rows = clone(block.props.rows);
       const numeric = next.trim() !== "" && Number.isFinite(Number(next));
-      rows[+cell.dataset.row][+cell.dataset.col] = numeric && typeof edit.original === "number" ? Number(next) : next;
-      patch = {rows};
-    } else patch = { [key]: key === "items" ? next.split("\n") : next };
-    await ui.s.edit([{action:"update",id,props:patch}],{summary:"Edited " + (cell ? "table cell" : block.type)});
+      const value = numeric && typeof edit.original === "number" ? Number(next) : next;
+      operation = {action:"cells",id,cells:[{row:+cell.dataset.row,column:+cell.dataset.col,value}]};
+    } else operation = {action:"update",id,props:{[key]:key === "items" ? next.split("\n") : next}};
+    await ui.s.edit([operation],{summary:"Edited " + (cell ? "table cell" : block.type)});
+    if (!ui.inline?.dirty) forgetDraft(edit.docId);
     if (n && !n._bodyKey) ui.render();
   } catch (err) {
     ui.render();
     const draft = el("textarea", {class:"field",rows:5,"aria-label":"Unsaved draft"});
     draft.value = next;
-    modal("Unsaved draft",hint(err.message),draft);
+    const dialog = modal("Unsaved draft",hint(err.message),draft);
+    dialog.addEventListener("close",()=>forgetDraft(edit.docId),{once:true});
     draft.select();
   }
 }
 
 async function insert(ui, type, custom) {
   const existing = new Set(ui.s.doc.blocks.map(b => b.id));
+  for (const t of ui.s.doc.threads) existing.add(t.target);
+  for (const deps of Object.values(ui.committed.deps)) for (const id of deps) existing.add(id);
+  for (const b of ui.s.doc.blocks) if (b.props.target) existing.add(b.props.target);
   const base = type === "stat" ? "metric" : type === "control" ? "input" : type;
   let id = base;
   for (let i=2;existing.has(id);i++) id = base + i;
@@ -236,9 +298,73 @@ async function paste(ui, source) {
   if (!source.length) return;
   const roots = new Set(source.map(b => b.id));
   const parent = ui.current()?.parent ?? "";
-  const ops = copies(source,parent,ui.current()?.id);
+  const ops = copies(source,parent,ui.current()?.id,ui.committed.tables);
+  if (parent && blockAt(ui.s.doc,parent).props.layout === "board") {
+    const cards = ops.filter((a,i)=>!roots.has(source[i].parent));
+    const occupied = ui.s.doc.blocks.filter(b=>b.parent===parent && b.box);
+    cards.forEach((card,i)=>{
+      const original = source[ops.indexOf(card)];
+      card.box = original.box || {x:0,y:i*4,h:4};
+    });
+    // Find a common free offset so a copied cluster keeps its shape.
+    const y = Math.min(...cards.map(c=>c.box.y));
+    const overlap = (a,b,dy) => a.box.x < b.box.x+b.span && b.box.x < a.box.x+a.span &&
+      a.box.y+dy < b.box.y+b.box.h && b.box.y < a.box.y+dy+a.box.h;
+    const offsets = Array.from({length:201},(_,i)=>(i+y)%201-y);
+    const shift = offsets.find(dy=>cards.every(a=>a.box.y+dy<=200 && !occupied.some(b=>overlap(a,b,dy))));
+    if (shift == null) throw Error("No free rows for this selection. Move some blocks or paste into a new board.");
+    for (const card of cards) card.box = {...card.box,y:card.box.y+shift};
+  }
   await ui.s.edit(ops,{summary:"Copied " + ops.length + " blocks"});
   ui.select(ops.filter((a,i)=>!roots.has(source[i].parent)).map(a=>a.id),{reveal:true});
+}
+
+function arrangeSelection(ui) {
+  const items = ui.roots();
+  const parent = items[0]?.parent;
+  if (items.length < 2 || !items.every(b=>b.parent === parent)) return toast("Select two or more elements in one section.");
+  const revision = ui.s.revision;
+  const board = parent && blockAt(ui.s.doc,parent).props.layout === "board";
+  const dialog = modal("Arrange " + items.length + " blocks");
+  function option(label,patch,disabled = false) {
+    const b = button(null,label,async()=>{
+      const operations = items.map((item,i)=>({action:"update",id:item.id,...patch(item,i)}));
+      dialog.close();
+      await ui.s.edit(operations,{revision,summary:label});
+    },label,"menu-item");
+    b.disabled = disabled;
+    dialog.append(b);
+  }
+  if (!board) {
+    option("Share 12 columns evenly",(_,i)=>({span:Math.floor(12/items.length)+(i < 12%items.length?1:0)}),items.length>12);
+    option("Stack full width",()=>({span:12}));
+    option("Match the first width",()=>({span:items[0].span}));
+    return;
+  }
+  if (items.some(b=>!b.box)) {
+    dialog.append(hint("Choose placed cards on the board. Set their position in Properties first."));
+    return;
+  }
+  for (const [axis,size,start,end,space] of [
+    ["x",b=>b.span,"Align left edges","Align right edges","Distribute horizontally"],
+    ["y",b=>b.box.h,"Align top edges","Align bottom edges","Distribute vertically"],
+  ]) {
+    const sorted = items.slice().sort((a,b)=>a.box[axis]-b.box[axis]);
+    const first = sorted[0].box[axis];
+    const last = Math.max(...items.map(b=>b.box[axis]+size(b)));
+    const move = fn=>b=>({box:{...b.box,[axis]:fn(b)}});
+    option(start,move(()=>first));
+    option(end,move(b=>last-size(b)),axis==="y" && items.some(b=>last-size(b)>200));
+    const gap = (last-first-items.reduce((sum,b)=>sum+size(b),0))/(items.length-1);
+    let pos = first;
+    const positions = new Map(sorted.map(b=>{
+      const start = Math.round(pos);
+      pos += size(b)+gap;
+      return [b,start];
+    }));
+    option(space,move(b=>positions.get(b)),items.length<3 || gap<0 || (axis==="y" && pos-gap-size(sorted.at(-1))>200));
+  }
+  dialog.append(hint("Spacing follows the board grid. Distribution needs at least three cards with room between them."));
 }
 
 async function arrange(ui, action) {
@@ -315,8 +441,10 @@ export function bindEditing(ui) {
   ui.select = (ids,opts) => select(ui,ids,opts);
   ui.insert = (type,custom) => insert(ui,type,custom);
   ui.finish = cancel => finish(ui,cancel);
+  ui.recover = () => recover(ui);
   ui.roots = () => selectedRoots(ui);
   ui.editActions = {
+    arrange: () => arrangeSelection(ui),
     edit: () => beginInline(ui,ui.point?.row != null && ui.point?.id === ui.focused ?
       $$("td",ui.nodes.get(ui.focused)).find(n => +n.dataset.row === ui.point.row && ui.current().props.columns?.[+n.dataset.col] === ui.point.column) : null),
     commit: () => finish(ui), cancel: () => finish(ui,true),

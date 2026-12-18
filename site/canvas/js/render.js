@@ -275,7 +275,7 @@ export function renderDoc(page, styleEl, doc, options = {}) {
       styleBlock(n, b);
       if (ctx.editable) {
         n.tabIndex = -1;
-        n.setAttribute("aria-label", b.type + " " + blockSummary(b));
+        n.setAttribute("aria-label", b.type + " " + blockSummary({...b,props}));
       } else {
         n.removeAttribute("tabindex");
         n.removeAttribute("aria-label");

@@ -109,13 +109,14 @@ export function exportMenu(ui) {
 }
 
 const actions = [
-  ["New canvas","files","files"],["Import CSV, TSV or JSON","data","table"],["Insert image file","image-file","image"],
+  ["New canvas","new","files"],["Canvases and files","files","files"],["Import CSV, TSV or JSON","data","table"],["Insert image file","image-file","image"],
   ["Sketch a layout","draw","board","R"],["Open examples","gallery","gallery"],["Find a block","layers","layers"],
   ["Page design","theme","control"],["Toggle dark interface","dark","dark"],["Focus mode","focus","focus","F"],
   ["Present","present","present","Ctrl+Enter"],["Notes","note","note","C"],["Review history","history","history"],
   ["Save snapshot","snapshot","save","Ctrl+S"],["Export","export","export"],["WebMCP tools","agent","agent"],
   ["Keyboard shortcuts","help","help","?"],["Duplicate selection","duplicate","copy","Ctrl+D"],["Group selection","group","group","Ctrl+G"],
   ["Ungroup selection","ungroup","group","Ctrl+Shift+G"],["Properties","inspect","inspect","P"],
+  ["Arrange selection","arrange","alignLeft"],
 ];
 
 export function palette(ui, insert) {

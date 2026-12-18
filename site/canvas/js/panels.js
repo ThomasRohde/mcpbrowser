@@ -113,6 +113,7 @@ function notes(ui) {
     input.oninput = () => {
       if (input.value) drafts.set(id,{value:input.value,quote});
       else drafts.delete(id);
+      ui.saveStatus();
     };
   };
   retain(draft,key);
@@ -122,6 +123,7 @@ function notes(ui) {
     try {
       await ui.s.edit([{...op,text:input.value}],{summary});
       drafts.delete(id);
+      ui.saveStatus();
       if (ui.panel === "notes") await ui.refreshPanel(true);
     } finally { input.disabled = false; }
   };
@@ -173,7 +175,6 @@ function agent(ui) {
 const views = { inspect:inspector, history, notes, layers, agent, snapshots, proposals };
 export function bindPanels(ui) {
   const panel = $("#panel"), body = $("#panelBody");
-  ui.noteDrafts = new Map();
   let generation = 0;
   ui.closePanel = ()=>{
     generation++;
@@ -203,5 +204,11 @@ export function bindPanels(ui) {
     panel.hidden=false;
     await ui.refreshPanel(true);
     ui.sync();
+    const node = ui.nodes.get(ui.focused);
+    if (node && window.innerWidth > 860) {
+      const {top,bottom} = node.getBoundingClientRect();
+      const stage = ui.stage.getBoundingClientRect();
+      if (bottom > stage.bottom - 42 || top < stage.top + 6) node.scrollIntoView({block:"center",inline:"nearest"});
+    }
   };
 }
