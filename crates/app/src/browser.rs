@@ -6001,6 +6001,24 @@ impl BrowserApp {
         };
         match op {
             "check_links" => self.check_favorite_links(tab_id, request_id, &args, cx),
+            "import_sources" => self.list_favorite_import_sources(tab_id, request_id, cx),
+            "import" => self.import_favorites_from_browser(tab_id, request_id, &args, cx),
+            "import_html" => {
+                let html = args.get("html").and_then(|v| v.as_str()).unwrap_or_default();
+                let name = args
+                    .get("fileName")
+                    .and_then(|v| v.as_str())
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or("bookmarks file")
+                    .to_string();
+                let items = edge_import::parse_bookmarks_html(html);
+                let result = if items.is_empty() {
+                    Err("No favorites found in that file. Export bookmarks as HTML from the other browser and pick that file.".to_string())
+                } else {
+                    Ok(self.apply_favorites_import(&name, items, cx))
+                };
+                self.reply_internal(tab_id, request_id, result);
+            }
             "open" => {
                 let id = args.get("id").and_then(|v| v.as_str()).unwrap_or_default();
                 match self.settings.bookmarks.iter().find(|b| b.id == id) {
@@ -6056,6 +6074,120 @@ impl BrowserApp {
                 self.reply_internal(tab_id, request_id, result.map(|o| o.result));
             }
         }
+    }
+
+    /// Add imported favorites (skipping ones already present) as one undoable change.
+    fn apply_favorites_import(
+        &mut self,
+        source_label: &str,
+        items: Vec<edge_import::ImportedBookmark>,
+        cx: &mut Context<Self>,
+    ) -> serde_json::Value {
+        let found = items.len();
+        let before = self.settings.bookmarks.clone();
+        let counts = favorites::merge_imported(
+            &mut self.settings.bookmarks,
+            items
+                .into_iter()
+                .map(|b| favorites::ImportItem {
+                    title: b.title,
+                    url: b.url,
+                    folder: b.folder,
+                    on_bar: b.on_bar,
+                })
+                .collect(),
+        );
+        if counts.added > 0 {
+            self.favorites_undo.push(before);
+            if self.favorites_undo.len() > FAVORITES_UNDO_LIMIT {
+                self.favorites_undo.remove(0);
+            }
+            self.save_settings();
+            self.notify_favorites_changed(cx);
+        }
+        serde_json::json!({
+            "source": source_label,
+            "found": found,
+            "added": counts.added,
+            "alreadyPresent": counts.already_present,
+            "addedToBar": counts.on_bar,
+            "total": self.settings.bookmarks.len(),
+            "note": "undo_favorites_change removes this import again.",
+        })
+    }
+
+    /// List the browser profiles on this PC that have favorites to import, with counts.
+    fn list_favorite_import_sources(
+        &mut self,
+        tab_id: TabId,
+        request_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let task = self.runtime.spawn_blocking(|| {
+            edge_import::discover_browser_profiles()
+                .into_iter()
+                .map(|p| {
+                    let mut item = serde_json::json!({
+                        "source": p.source_id(),
+                        "browser": p.browser.label(),
+                        "profile": p.display_name,
+                        "label": p.label(),
+                    });
+                    match edge_import::import_browser_bookmarks(&p) {
+                        Ok(b) => item["count"] = b.len().into(),
+                        Err(err) => item["error"] = format!("{err:#}").into(),
+                    }
+                    item
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let result = match task.await {
+                Ok(sources) => Ok(serde_json::json!({
+                    "sources": sources,
+                    "note": "Pass a source to import_favorites. Other browsers can export bookmarks as an HTML file; the user can import that file on the Favorites page.",
+                })),
+                Err(err) => Err(format!("Could not look for other browsers: {err}")),
+            };
+            let _ = this.update(cx, |app, _cx| app.reply_internal(tab_id, request_id, result));
+        })
+        .detach();
+    }
+
+    /// Import all favorites from one browser profile (`source` from `import_sources`).
+    fn import_favorites_from_browser(
+        &mut self,
+        tab_id: TabId,
+        request_id: String,
+        args: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let source = args
+            .get("source")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let task = self.runtime.spawn_blocking(move || {
+            let profile = edge_import::discover_browser_profiles()
+                .into_iter()
+                .find(|p| p.source_id() == source)
+                .ok_or_else(|| {
+                    format!("No browser profile '{source}'. Call list_favorite_import_sources first.")
+                })?;
+            let items = edge_import::import_browser_bookmarks(&profile)
+                .map_err(|err| format!("Could not read favorites from {}: {err:#}", profile.label()))?;
+            Ok::<_, String>((profile.label(), items))
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task
+                .await
+                .unwrap_or_else(|err| Err(format!("Import failed: {err}")));
+            let _ = this.update(cx, |app, cx| {
+                let result = outcome.map(|(label, items)| app.apply_favorites_import(&label, items, cx));
+                app.reply_internal(tab_id, request_id, result);
+            });
+        })
+        .detach();
     }
 
     /// Request each favorite URL and report dead links. Runs on the tokio runtime.

@@ -19,6 +19,13 @@ use serde::Deserialize;
 use uuid::Uuid;
 use webmcp_protocol::{CookieSameSite, CookieSpec};
 
+mod browsers;
+pub use browsers::{
+    BrowserKind, BrowserProfile, FirefoxRow, discover_browser_profiles, discover_browser_profiles_in,
+    firefox_rows_to_bookmarks, import_browser_bookmarks, import_firefox_bookmarks,
+    parse_bookmarks_html, parse_chromium_bookmarks_json,
+};
+
 /// Number of seconds between Windows FILETIME/Chromium epoch (1601-01-01) and Unix epoch (1970-01-01).
 const CHROMIUM_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
 

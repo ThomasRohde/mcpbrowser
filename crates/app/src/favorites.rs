@@ -29,6 +29,7 @@ pub fn op_for_tool(tool_name: &str) -> Option<&'static str> {
         "delete_favorites" => "delete",
         "remove_duplicate_favorites" => "remove_duplicates",
         "undo_favorites_change" => "undo",
+        "import_favorites" => "import",
         _ => return None,
     })
 }
@@ -347,8 +348,55 @@ pub fn describe_op(op: &str, args: &Value, bookmarks: &[Bookmark]) -> Option<Str
             str_arg(args, "by").unwrap_or("title")
         )),
         "undo" => Some("Undo the last change to favorites".into()),
+        "import" => str_arg(args, "source")
+            .map(|src| format!("Import favorites from {src} (existing favorites are kept)")),
         _ => None,
     }
+}
+
+/// One favorite read from another browser or a bookmarks file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportItem {
+    pub title: String,
+    pub url: String,
+    pub folder: Option<String>,
+    pub on_bar: bool,
+}
+
+/// Counts from [`merge_imported`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ImportCounts {
+    pub added: usize,
+    pub already_present: usize,
+    pub on_bar: usize,
+}
+
+/// Add imported favorites that are not favorites yet (compared with [`normalize_url`],
+/// also within the import itself). Existing favorites are never changed.
+pub fn merge_imported(bookmarks: &mut Vec<Bookmark>, items: Vec<ImportItem>) -> ImportCounts {
+    let mut have: HashSet<String> = bookmarks.iter().map(|b| normalize_url(&b.url)).collect();
+    let mut counts = ImportCounts::default();
+    for item in items {
+        if !have.insert(normalize_url(&item.url)) {
+            counts.already_present += 1;
+            continue;
+        }
+        let folder = item
+            .folder
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty());
+        let mut bm = Bookmark::new(item.title, item.url, folder, item.on_bar);
+        bm.added_at = None;
+        while bookmarks.iter().any(|b| b.id == bm.id) {
+            bm.id = crate::settings::new_bookmark_id();
+        }
+        if bm.on_bar {
+            counts.on_bar += 1;
+        }
+        bookmarks.push(bm);
+        counts.added += 1;
+    }
+    counts
 }
 
 /// Run one favorites operation. `undo` is handled by the caller (it needs the saved
@@ -868,6 +916,53 @@ mod tests {
         execute(op, &args, b, h, Utc::now()).unwrap()
     }
 
+    fn item(title: &str, url: &str, folder: Option<&str>, on_bar: bool) -> ImportItem {
+        ImportItem {
+            title: title.into(),
+            url: url.into(),
+            folder: folder.map(str::to_string),
+            on_bar,
+        }
+    }
+
+    #[test]
+    fn merge_imported_skips_existing_and_repeated_urls() {
+        let mut b = vec![bm("1", "GitHub", "https://github.com/", None)];
+        let counts = merge_imported(
+            &mut b,
+            vec![
+                item("GH again", "https://www.github.com", None, true),
+                item("Rust", "https://rust-lang.org/", Some(" Dev "), false),
+                item("Rust twice", "https://rust-lang.org", Some("Other"), false),
+                item("Bar", "https://bar.example/", None, true),
+                item("Blank folder", "https://c.example/", Some("  "), false),
+            ],
+        );
+        assert_eq!(
+            counts,
+            ImportCounts {
+                added: 3,
+                already_present: 2,
+                on_bar: 1
+            }
+        );
+        assert_eq!(b.len(), 4);
+        assert_eq!(b[0].title, "GitHub");
+        assert_eq!(b[1].folder.as_deref(), Some("Dev"));
+        assert!(b[2].on_bar);
+        assert_eq!(b[3].folder, None);
+        assert!(b.iter().skip(1).all(|x| x.added_at.is_none()));
+        let ids: HashSet<&str> = b.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids.len(), 4);
+    }
+
+    #[test]
+    fn import_tool_maps_to_op_with_description() {
+        assert_eq!(op_for_tool("import_favorites"), Some("import"));
+        let d = describe_op("import", &json!({ "source": "chrome:Default" }), &[]).unwrap();
+        assert!(d.contains("chrome:Default"));
+    }
+
     #[test]
     fn normalize_url_folds_trivial_differences() {
         assert_eq!(
@@ -1074,6 +1169,8 @@ mod tests {
             "suggest_new_favorites",
             "get_prune_candidates",
             "undo_favorites_change",
+            "list_favorite_import_sources",
+            "import_favorites",
         ] {
             assert!(
                 FAVORITES_HTML.contains(&format!("\"{name}\"")),
