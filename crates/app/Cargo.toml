@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 agent-host.workspace = true
 anyhow.workspace = true
+base64 = "0.22"
 chrono.workspace = true
 edge-import.workspace = true
 gpui-kit.workspace = true

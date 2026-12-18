@@ -81,6 +81,7 @@ const TOOL_DISCOVERY_QUICKSTART: &str = r#"# Before creating custom tools
 
 const CUSTOM_TOOL_RUNTIME_LIMITS: &str = "\n\n## Runtime Limits (enforced by mcpbrowser)\n- A custom tool runs on the page's main thread. While it runs, the page cannot draw or take input.\n- Return within about 1 s. mcpbrowser stops a custom tool after 30 s and reports an error.\n- Do not run heavy searches (for example expectimax or minimax over many moves) in one call. Keep look-ahead shallow, or do the planning yourself and send moves in small batches.\n- In loops, `await new Promise(r => setTimeout(r, 100))` or more between steps so the page can render. Never use delays under 50 ms between synthetic input events.\n- Cap batch tools at about 50 steps per call. Do not offer \"play until the end\" options.\n- Do not keep large tables or caches on `window` between calls.\n";
 
+use crate::favicon_cache::{self, FaviconCache};
 use crate::favorites;
 use crate::tool_form::{self, Field, FieldKind};
 use crate::omnibox::{SearchEngine, resolve_omnibox_input};
@@ -622,6 +623,8 @@ pub struct BrowserApp {
     history: HistoryStore,
     custom_tools: CustomToolStore,
     custom_skill_text: String,
+    /// Favicons for favorites, by host.
+    favicons: FaviconCache,
     native_banner_dismissed_origins: HashSet<String>,
     native_toast_shown_origins: HashSet<String>,
     closed_tabs: Vec<ClosedTab>,
@@ -767,6 +770,9 @@ impl BrowserApp {
         let custom_tools_path = storage::custom_tools_path_for_profile(&profile_name);
         let skill_path = storage::custom_tools_skill_path_for_profile(&profile_name);
         let history = HistoryStore::load(&history_path);
+        let favicons = FaviconCache::load(favicon_cache::favicons_dir(&storage::profile_dir(
+            &profile_name,
+        )));
         let mut custom_tools = CustomToolStore::load(&custom_tools_path);
         if custom_tools.migrate_legacy_multi_app_packs(&storage::site_skills_dir_for_profile(
             &profile_name,
@@ -1093,6 +1099,7 @@ impl BrowserApp {
             history,
             custom_tools,
             custom_skill_text,
+            favicons,
             native_banner_dismissed_origins: HashSet::new(),
             native_toast_shown_origins: HashSet::new(),
             closed_tabs: Vec::new(),
@@ -1207,6 +1214,7 @@ impl BrowserApp {
         app.mcp_hub
             .set_approval_timeout(app.settings.approval_timeout());
         app.schedule_auto_update_loop();
+        app.look_up_missing_favicons(cx);
         app.push_trace(
             active_tab_id,
             TraceKind::BridgeInit,
@@ -5714,6 +5722,22 @@ impl BrowserApp {
             }
             HostEvent::FaviconChanged { tab_id, png_bytes } => {
                 if !png_bytes.is_empty() {
+                    // Remember the icon for the Favorites bar and page (never for
+                    // InPrivate tabs, which must leave no trace).
+                    let page_host = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .filter(|t| !t.is_inprivate)
+                        .and_then(|t| favicon_cache::host_key(&t.url));
+                    if let Some(page_host) = page_host {
+                        let keep = self.settings.bookmarks.iter().any(|b| {
+                            favicon_cache::host_key(&b.url).as_deref() == Some(&page_host)
+                        });
+                        if self.favicons.record(&page_host, png_bytes.clone(), keep) && keep {
+                            self.notify_favicons_changed();
+                        }
+                    }
                     let image = Arc::new(gpui_kit::Image::from_bytes(
                         gpui_kit::ImageFormat::Png,
                         png_bytes,
@@ -5948,17 +5972,60 @@ impl BrowserApp {
     }
 
     /// Tell every open Favorites page to reload its list, and redraw the Favorites bar.
-    fn notify_favorites_changed(&self, cx: &mut Context<Self>) {
+    fn notify_favorites_changed(&mut self, cx: &mut Context<Self>) {
+        self.send_favorites_page_event("favoritesChanged");
+        // New favorites keep the icons seen this session, and get icons from other
+        // browsers when they have none.
+        let hosts = favicon_cache::bookmark_hosts(&self.settings.bookmarks);
+        self.favicons.keep_hosts(&hosts);
+        self.look_up_missing_favicons(cx);
+        cx.notify();
+    }
+
+    fn send_favorites_page_event(&self, name: &str) {
         if let Some(host) = &self.webview_host {
             let msg = HostToBridgeMessage::InternalEvent {
-                name: "favoritesChanged".into(),
+                name: name.into(),
                 data: serde_json::Value::Null,
             };
             for tab in self.tabs.iter().filter(|t| self.is_favorites_tab(t)) {
                 let _ = host.send_bridge_message(tab.id, &msg);
             }
         }
-        cx.notify();
+    }
+
+    /// Tell open Favorites pages to load the favicons again.
+    fn notify_favicons_changed(&self) {
+        self.send_favorites_page_event("faviconsChanged");
+    }
+
+    /// Look up favicons of favorites that have none in the other Chromium-based
+    /// browsers on this PC (their `Favicons` databases). Each host is looked up at
+    /// most once per session. Runs on a blocking thread.
+    fn look_up_missing_favicons(&mut self, cx: &mut Context<Self>) {
+        let hosts = favicon_cache::bookmark_hosts(&self.settings.bookmarks);
+        let missing = self.favicons.take_hosts_to_look_up(&hosts);
+        if missing.is_empty() {
+            return;
+        }
+        let task = self
+            .runtime
+            .spawn_blocking(move || edge_import::find_local_favicons(&missing));
+        cx.spawn(async move |this, cx| {
+            let Ok(found) = task.await else {
+                return;
+            };
+            if found.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |app, cx| {
+                if app.favicons.add_found(found) {
+                    app.notify_favicons_changed();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_favorites_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6001,6 +6068,24 @@ impl BrowserApp {
         };
         match op {
             "check_links" => self.check_favorite_links(tab_id, request_id, &args, cx),
+            "favicons" => {
+                let hosts: Vec<String> = args
+                    .get("hosts")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .take(5000)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let icons = self.favicons.data_urls(&hosts);
+                self.reply_internal(
+                    tab_id,
+                    request_id,
+                    Ok(serde_json::json!({ "icons": icons })),
+                );
+            }
             "import_sources" => self.list_favorite_import_sources(tab_id, request_id, cx),
             "import" => self.import_favorites_from_browser(tab_id, request_id, &args, cx),
             "import_html" => {
@@ -13111,6 +13196,7 @@ impl BrowserApp {
                     .children(bar_items.into_iter().enumerate().map(|(ix, bm)| {
                         let url_nav = bm.url.clone();
                         let label = truncate_str(&bm.title, 22);
+                        let icon = self.favicons.image_for_url(&bm.url);
 
                         div()
                             .id(SharedString::from(format!("bm-chip-{ix}")))
@@ -13127,11 +13213,16 @@ impl BrowserApp {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.navigate_active_to(&url_nav, window, cx);
                             }))
-                            .child(
-                                Icon::new(IconName::Star)
+                            .child(match icon {
+                                Some(icon) => img(icon)
+                                    .size(px(14.0))
+                                    .flex_shrink_0()
+                                    .into_any_element(),
+                                None => Icon::new(IconName::Star)
                                     .size(px(11.0))
-                                    .text_color(theme.warning),
-                            )
+                                    .text_color(theme.warning)
+                                    .into_any_element(),
+                            })
                             .child(label)
                     })),
             )

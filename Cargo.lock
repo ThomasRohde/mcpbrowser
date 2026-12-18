@@ -4419,6 +4419,7 @@ version = "1.8.0"
 dependencies = [
  "agent-host",
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "edge-import",
  "gpui-kit",
