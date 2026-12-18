@@ -769,6 +769,8 @@ pub struct BrowserApp {
     tabs: Vec<TabState>,
     active_tab_id: TabId,
     next_tab_id: u64,
+    tab_strip_scroll: ScrollHandle,
+    last_tab_layout: Option<(usize, usize, Pixels)>,
 
     url_input: Entity<InputState>,
     start_search_input: Entity<InputState>,
@@ -1286,6 +1288,8 @@ impl BrowserApp {
             tabs: initial_tabs,
             active_tab_id,
             next_tab_id,
+            tab_strip_scroll: ScrollHandle::new(),
+            last_tab_layout: None,
             url_input,
             start_search_input,
             find_input,
@@ -6901,7 +6905,7 @@ impl BrowserApp {
         let active_is_pinned = self.active_tab().is_some_and(|t| t.pinned);
         let active_is_muted = self.active_tab().is_some_and(|t| t.is_muted);
 
-        let items = vec![
+        let mut items = vec![
             NativeMenuItem::Header("Active Tab".to_string()),
             NativeMenuItem::Action {
                 id: 1,
@@ -6950,6 +6954,23 @@ impl BrowserApp {
             },
         ];
 
+        // A mouse-only route to every tab, even beyond the visible strip. Resolve
+        // against the IDs captured on open, since the tab order can change.
+        let mut tab_ids = Vec::new();
+        if self.tabs.len() > 1 {
+            items.push(NativeMenuItem::Separator);
+            items.push(NativeMenuItem::Header("Open Tabs".to_string()));
+            for tab in &self.tabs {
+                items.push(NativeMenuItem::Action {
+                    id: 100 + tab_ids.len() as u32,
+                    label: truncate_str(&tab_label(tab), 62),
+                    checked: tab.id == active_tab_id,
+                    enabled: true,
+                });
+                tab_ids.push(tab.id);
+            }
+        }
+
         self.show_native_menu(click_pos, true, items, window, cx, move |this, cmd, window, cx| {
             match cmd {
                 1 => this.toggle_pin_tab(active_tab_id, cx),
@@ -6958,6 +6979,13 @@ impl BrowserApp {
                 4 => this.close_other_tabs(active_tab_id, window, cx),
                 5 => this.open_find_bar(window, cx),
                 6 => this.reopen_closed_tab(window, cx),
+                100.. => {
+                    if let Some(&id) = tab_ids.get((cmd - 100) as usize) {
+                        if this.tabs.iter().any(|tab| tab.id == id) {
+                            this.switch_tab(id, window, cx);
+                        }
+                    }
+                }
                 _ => {}
             }
         });
@@ -7122,7 +7150,7 @@ impl BrowserApp {
 
     // --- Redesigned Chrome & UI ---
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let is_dark = self.settings.dark_mode;
         let app_logo = self.app_logo.clone();
@@ -7136,13 +7164,25 @@ impl BrowserApp {
             .map(|r| r.tag_name.clone());
         let update_ready_to_install = self.downloaded_update.is_some();
 
-        TitleBar::new().child(
+        // Reveal selection after tab changes or resize, without undoing a user's
+        // horizontal scroll on unrelated redraws (e.g. while an agent streams).
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == self.active_tab_id) {
+            let layout = (index, self.tabs.len(), self.last_window_viewport_size.width);
+            if self.last_tab_layout != Some(layout) {
+                self.tab_strip_scroll.scroll_to_item(index);
+                self.last_tab_layout = Some(layout);
+            }
+        }
+
+        // TitleBar measures its content before laying out the Windows caption
+        // buttons. Keep the tab strip's intrinsic width out of that calculation.
+        let content =
             div()
+                .absolute()
+                .inset_0()
                 .flex()
                 .items_center()
                 .justify_between()
-                .w_full()
-                .h_full()
                 .pr_2()
                 .gap_2()
                 // Left: App logo + interactive browser tabs (occluded from window drag)
@@ -7155,12 +7195,19 @@ impl BrowserApp {
                         .child(
                             div()
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .pr_1()
                                 .child(img(app_logo).size(px(18.0)).rounded_sm()),
                         )
                         .child(
                             div()
+                                .id("browser-tabs")
+                                .role(Role::TabList)
+                                .aria_label("Browser tabs")
+                                .min_w_0()
+                                .overflow_x_scroll()
+                                .track_scroll(&self.tab_strip_scroll)
                                 .occlude()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
@@ -7177,12 +7224,21 @@ impl BrowserApp {
                                     let playing_audio = tab.is_playing_audio;
                                     let muted = tab.is_muted;
                                     let favicon = tab.favicon.clone();
-                                    let title = truncate_str(&tab.title, if pinned { 10 } else { 22 });
+                                    let label = tab_label(tab);
                                     let can_close = !pinned && self.tabs.len() > 1;
 
                                     div()
                                         .id(SharedString::from(format!("tab-{}", id.0)))
+                                        .role(Role::Tab)
+                                        .aria_label(label.clone())
+                                        .aria_selected(is_active)
+                                        .tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(truncate_str(&label, 96))
+                                                .build(window, cx)
+                                        })
                                         .flex()
+                                        .when(pinned, |d| d.flex_none())
+                                        .when(!pinned, |d| d.w(px(184.0)).min_w(px(116.0)))
                                         .items_center()
                                         .gap_1()
                                         .h(px(26.0))
@@ -7242,7 +7298,15 @@ impl BrowserApp {
                                                     theme.muted_foreground
                                                 }),
                                         ))
-                                        .when(!pinned, |this| this.child(title))
+                                        .when(!pinned, |this| {
+                                            this.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(tab.title.clone()),
+                                            )
+                                        })
                                         .when(playing_audio || muted, |this| {
                                             this.child(
                                                 div()
@@ -7292,6 +7356,9 @@ impl BrowserApp {
                                                         "close-tab-{}",
                                                         id.0
                                                     )))
+                                                    .role(Role::Button)
+                                                    .aria_label("Close tab")
+                                                    .flex_none()
                                                     .p(px(2.0))
                                                     .rounded_sm()
                                                     .hover(|s| s.bg(theme.danger.opacity(0.2)))
@@ -7304,7 +7371,15 @@ impl BrowserApp {
                                                     .child(Icon::new(IconName::X).size(px(11.0))),
                                             )
                                         })
-                                }))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(
                                     Button::new("new-tab")
                                         .xsmall()
@@ -7312,20 +7387,17 @@ impl BrowserApp {
                                         .icon(IconName::Plus)
                                         .tooltip("New Tab (Ctrl+T)")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_new_tab(
-                                                NEW_TAB_URL.to_string(),
-                                                window,
-                                                cx,
-                                            );
+                                            this.open_new_tab(NEW_TAB_URL.to_string(), window, cx);
                                         })),
                                 ),
                         ),
                 )
                 // Flexible draggable spacer in the center of the title bar
-                .child(div().flex_1().h_full())
+                .child(div().flex_1().min_w(px(26.0)).h_full())
                 // Right: Tab actions, Profile / InPrivate menu, and Light/Dark theme switch
                 .child(
                     div()
+                        .flex_none()
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
@@ -7356,7 +7428,7 @@ impl BrowserApp {
                                 .xsmall()
                                 .ghost()
                                 .icon(IconName::Ellipsis)
-                                .tooltip("Tab & Window Actions")
+                                .tooltip("Tab actions and all open tabs")
                                 .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                                     this.open_tab_actions_menu(event.position(), window, cx);
                                 })),
@@ -7366,7 +7438,7 @@ impl BrowserApp {
                                 .xsmall()
                                 .ghost()
                                 .dropdown_caret(true)
-                                .label(profile_name.clone())
+                                .label(truncate_str(&profile_name, 18))
                                 .tooltip("Profiles & InPrivate")
                                 .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                                     this.open_profile_menu(event.position(), window, cx);
@@ -7386,8 +7458,8 @@ impl BrowserApp {
                                     this.toggle_theme(window, cx);
                                 })),
                         ),
-                ),
-        )
+                );
+        TitleBar::new().child(div().relative().flex_1().h_full().child(content))
     }
 
     fn render_new_tab_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -14876,6 +14948,20 @@ fn origin_from_url(url: &str) -> String {
     storage::origin_from_url(url)
 }
 
+fn tab_label(tab: &TabState) -> String {
+    let title = if tab.title.trim().is_empty() {
+        &tab.url
+    } else {
+        &tab.title
+    };
+    match (tab.is_inprivate, tab.pinned) {
+        (true, true) => format!("InPrivate · Pinned · {title}"),
+        (true, false) => format!("InPrivate · {title}"),
+        (false, true) => format!("Pinned · {title}"),
+        (false, false) => title.clone(),
+    }
+}
+
 fn truncate_str(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
@@ -15318,6 +15404,20 @@ mod tests {
         let exported = serde_json::to_string(&traces).unwrap();
         assert!(exported.contains("regular.test"));
         assert!(!exported.contains("private.test"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn tab_menu_marks_pinned_and_private_tabs_even_with_a_missing_title() {
+        let mut tab = TabState::new(TabId(1), "https://example.test/".to_string());
+        tab.title.clear();
+        tab.pinned = true;
+        tab.is_inprivate = true;
+        assert_eq!(tab_label(&tab), "InPrivate · Pinned · https://example.test/");
+        tab.title = "🗂 Local example".into();
+        tab.is_inprivate = false;
+        assert_eq!(tab_label(&tab), "Pinned · 🗂 Local example");
+        tab.pinned = false;
+        assert_eq!(tab_label(&tab), "🗂 Local example");
     }
 
     #[::core::prelude::v1::test]
