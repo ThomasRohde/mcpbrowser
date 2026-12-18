@@ -263,6 +263,18 @@ impl TabState {
         !self.is_inprivate && !self.is_new_tab()
     }
 
+    fn rescan_unavailable(&self) -> Option<&'static str> {
+        if self.is_new_tab() {
+            Some("Open a page before rescanning its tools")
+        } else if self.creation_error.is_some() {
+            Some("Reload this tab before rescanning its tools")
+        } else if self.loading || !self.ready {
+            Some("Wait for the page to load before rescanning its tools")
+        } else {
+            None
+        }
+    }
+
     fn agent_starters(&self, can_compare: bool) -> Vec<(&'static str, &'static str)> {
         if self.is_inprivate {
             return Vec::new();
@@ -850,8 +862,8 @@ pub struct BrowserApp {
     drawer_tab: DrawerTab,
     traces: Vec<TraceEvent>,
     report_notice: Option<String>,
-    last_action_summary: Option<String>,
-    status_toast: Option<(String, bool)>,
+    status_toast: Option<(TabId, String, bool)>,
+    status_toast_timer: Option<Task<()>>,
 
     // MCP <-> WebView2 bridge routing & HITL
     pending_bridge_calls: HashMap<String, PendingToolCall>,
@@ -1383,8 +1395,8 @@ impl BrowserApp {
             drawer_tab: DrawerTab::Tools,
             traces: Vec::new(),
             report_notice: None,
-            last_action_summary: None,
             status_toast: None,
+            status_toast_timer: None,
             pending_bridge_calls: HashMap::new(),
             pending_cdp_calls: HashMap::new(),
             pending_custom_execs: HashMap::new(),
@@ -2308,7 +2320,17 @@ impl BrowserApp {
     }
 
     fn set_status_toast(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
-        self.status_toast = Some((msg.into(), is_error));
+        self.status_toast = Some((self.active_tab_id, msg.into(), is_error));
+        // Replacing a GPUI task cancels it, so an old timeout cannot hide a new message.
+        self.status_toast_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(if is_error { 9 } else { 4 }))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.status_toast = None;
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -2552,10 +2574,7 @@ impl BrowserApp {
                 self.open_settings_section(SettingsSection::Updates, cx);
                 self.trigger_update_check(true, cx);
             }
-            PaletteAction::RescanTools => {
-                self.refresh_active_tools(cx);
-                self.set_status_toast("Rescanned page WebMCP tools", false, cx);
-            }
+            PaletteAction::RescanTools => self.refresh_active_tools(cx),
             PaletteAction::RunCdpProbe => {
                 self.open_settings_section(SettingsSection::WebMcp, cx);
                 self.run_cdp_webmcp_probe(cx);
@@ -3284,9 +3303,7 @@ impl BrowserApp {
 
         self.reset_address_for_active_tab(window, cx);
         self.sync_viewport_visibility();
-        if private {
-            self.set_status_toast("Opened InPrivate tab (no history or cookies saved)", false, cx);
-        } else {
+        if !private {
             self.save_session();
         }
         self.sync_mcp_hub();
@@ -3497,6 +3514,11 @@ impl BrowserApp {
     }
 
     fn refresh_active_tools(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.active_tab() else { return };
+        if let Some(message) = active.rescan_unavailable() {
+            self.set_status_toast(message, false, cx);
+            return;
+        }
         let tab_id = self.active_tab_id;
         if self.webview_host.as_ref().is_some_and(|host| {
             host.send_bridge_message(tab_id, &HostToBridgeMessage::RefreshTools).is_ok()
@@ -3504,8 +3526,10 @@ impl BrowserApp {
             if let Some(tab) = self.tab_mut(tab_id) {
                 tab.rescan_pending = !tab.is_inprivate;
             }
+            self.set_status_toast("Requested a page tool rescan", false, cx);
+        } else {
+            self.set_status_toast("Couldn't reach page tools. Reload the page and try again.", true, cx);
         }
-        cx.notify();
     }
 
     fn toggle_legacy_compat(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -5000,7 +5024,6 @@ impl BrowserApp {
             )
         };
         let detail = res.raw_result.clone();
-        self.last_action_summary = Some(format!("{} · {} ms", res.tool_name, res.duration_ms));
 
         let formatted_output = if let Some(err) = &res.error {
             err.clone()
@@ -8838,6 +8861,7 @@ impl BrowserApp {
         let open = self.drawer_open;
         let drawer_tab = self.drawer_tab;
         let tool_count = self.active_tab().map_or(0, |t| t.tools.len());
+        let rescan_hint = self.active_tab().and_then(TabState::rescan_unavailable);
         let trace_count = self.traces.len();
 
         let tab_button = |id: &'static str, label: String, tab: DrawerTab| {
@@ -8905,7 +8929,8 @@ impl BrowserApp {
                             .xsmall()
                             .ghost()
                             .icon(IconName::RefreshCw)
-                            .tooltip("Rescan page WebMCP tools")
+                            .tooltip(rescan_hint.unwrap_or("Rescan page WebMCP tools"))
+                            .disabled(rescan_hint.is_some())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_active_tools(cx);
                             })),
@@ -10281,11 +10306,6 @@ impl BrowserApp {
                                                                                     cx,
                                                                                     |this, cx| {
                                                                                         this.refresh_active_tools(cx);
-                                                                                        this.set_status_toast(
-                                                                                            "Rescanned WebMCP tools",
-                                                                                            false,
-                                                                                            cx,
-                                                                                        );
                                                                                     },
                                                                                 );
                                                                             },
@@ -14194,13 +14214,14 @@ impl BrowserApp {
         let tab = self.active_tab();
         let origin_label = tab
             .map(|t| {
-                if t.is_new_tab() {
+                let label = if t.is_new_tab() {
                     "New Tab".to_string()
                 } else if !t.origin.is_empty() {
                     t.origin.clone()
                 } else {
                     t.url.clone()
-                }
+                };
+                if t.is_inprivate { format!("InPrivate · {label}") } else { label }
             })
             .unwrap_or_else(|| "New Tab".to_string());
         let is_https = tab.is_some_and(|t| t.url.starts_with("https://"));
@@ -14223,12 +14244,15 @@ impl BrowserApp {
             Some(("Can't read settings.json. Original kept. Repair the file and restart.".to_string(), true))
         } else if self.settings_save_failed {
             Some(("Settings not saved. Check profile permissions and free space.".to_string(), true))
-        } else if let Some((msg, is_err)) = &self.status_toast {
+        } else if let Some((_, msg, is_err)) = self.status_toast.as_ref()
+            .filter(|(id, _, _)| *id == self.active_tab_id)
+        {
             Some((msg.clone(), *is_err))
         } else {
-            self.last_action_summary
-                .as_ref()
-                .map(|s| (s.clone(), false))
+            tab.and_then(|t| t.last_result.as_ref()).map(|result| {
+                let state = if result.ok { "succeeded" } else { "failed" };
+                (format!("{} {state} · {} ms", result.tool_name, result.duration_ms), !result.ok)
+            })
         };
 
         StatusBar::new()
@@ -14272,8 +14296,13 @@ impl BrowserApp {
                     ),
             )
             .when_some(center_text, |bar, (text, is_err)| {
+                let message = text.clone();
                 bar.child(
                     div()
+                        .id("status-message")
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(message.clone()).build(window, cx)
+                        })
                         .text_color(if is_err {
                             theme.danger
                         } else {
@@ -15681,6 +15710,23 @@ mod tests {
         );
         assert_eq!(origin_from_url("mcpbrowser://newtab"), "mcpbrowser://newtab");
         assert_eq!(origin_from_url("about:blank"), "");
+    }
+
+    #[::core::prelude::v1::test]
+    fn rescanning_requires_a_loaded_page_but_allows_local_inprivate_tools() {
+        let mut tab = TabState::new(TabId(10), NEW_TAB_URL.into());
+        assert!(tab.rescan_unavailable().is_some());
+        tab = TabState::new(TabId(11), "https://example.test/".into());
+        tab.ready = true;
+        assert!(tab.rescan_unavailable().is_some());
+        tab.loading = false;
+        assert!(tab.rescan_unavailable().is_none());
+        tab.is_inprivate = true;
+        assert!(tab.rescan_unavailable().is_none());
+        tab.ready = false;
+        assert!(tab.rescan_unavailable().is_some());
+        tab.creation_error = Some("failed".into());
+        assert!(tab.rescan_unavailable().unwrap().contains("Reload"));
     }
 
     #[::core::prelude::v1::test]
