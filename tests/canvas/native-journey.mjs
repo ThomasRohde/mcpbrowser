@@ -5,11 +5,85 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { writeFile } from "node:fs/promises";
 import { GALLERY } from "../../site/canvas/js/gallery.js";
+import { board, buildBoard } from "./board.mjs";
+import { batches, opsName } from "./ops.mjs";
 
 const block = (page,id) => page.locator('#page [data-id="'+id+'"]');
 const click = (page,name) => page.getByRole("button",{name,exact:true}).click();
 const question = "What does one extra euro on the fare earn?";
 const handoff = "For the next editor: how much profit would we lose to the €35 port surcharge over a year? Add a live comparison that follows the timetable. Keep my current inputs, answer here and resolve this note.";
+
+async function boardReview(invoke,page,shot) {
+  const fresh = await invoke("canvas_create",{title:board.title});
+  const built = await invoke("canvas_edit",{mode:"apply",revision:fresh.revision,operations:buildBoard,summary:"Compare the eight leases"});
+  expect(built,built.error).toMatchObject({changed:true,formulaErrorCount:0});
+  const read = ()=>invoke("canvas_context");
+  const ref = await read();
+  expect(ref.count).toBe(45);
+  const figure = await invoke("canvas_inspect",{ids:["profit"]});
+  expect(figure.items[0]).toMatchObject({value:30446.94,trend:"up"});
+  const scrolled = await invoke("canvas_scroll",{id:"end",align:"center"});
+  expect(scrolled.viewport.visible).toContain("end");
+  expect(scrolled.viewport.scrollY).toBeGreaterThan(0);
+  await expect(block(page,"end")).toBeInViewport();
+  await expect(page.locator("iframe")).toHaveCount(0);
+  await shot("board-appendix");
+  const back = await invoke("canvas_scroll",{y:0});
+  expect(back.viewport.scrollY).toBe(0);
+  expect(back.revision).toBe(built.revision);
+  const revision = built.revision;
+  const proposal = await invoke("canvas_edit",{mode:"propose",revision,summary:"Budget for the third shift",operations:[
+    {action:"update",id:"labour",props:{value:11900}},
+    {action:"reply",id:ref.notes[0].id,text:"It adds €2,100 per month at each site."},
+  ]});
+  expect(proposal.pendingReplies).toBe(1);
+  await invoke("canvas_edit",{mode:"apply",revision,operations:[{action:"update",id:"end",props:{text:"Checked the lease schedule"}}]});
+  expect((await read()).pending[0]).toMatchObject({rebased:true,stale:false});
+  await click(page,"Notes");
+  await expect(page.locator(".pending-reply")).toContainText("€2,100");
+  await shot("board-pending");
+  await click(page,"Review proposed reply");
+  await click(page,"Preview proposal");
+  await expect(block(page,"profit")).toContainText("€15,746.94");
+  await click(page,"Accept proposal");
+  await expect(page.locator("#review")).toBeHidden();
+  const undo = await invoke("canvas_revert",{action:"undo",revision:(await read()).revision});
+  expect(undo.changed).toBe(true);
+  const after = await invoke("canvas_inspect",{ids:["profit"],include:["notes"]});
+  expect(after.items[0].value).toBe(30446.94);
+  expect(after.items[0].notes[0].replies).toHaveLength(1);
+  console.log("WebView2 board · 45 blocks, 9 columns, scroll to appendix and back, rebased proposal and retained reply");
+}
+
+async function dispatchReview(invoke,page,shot) {
+  const fresh = await invoke("canvas_create",{title:opsName});
+  let {revision} = fresh;
+  for (const operations of batches) {
+    const result = await invoke("canvas_edit",{mode:"apply",operations,revision});
+    expect(result,result.error).toMatchObject({changed:true,formulaErrorCount:0});
+    revision = result.revision;
+  }
+  const draft = await invoke("canvas_edit",{mode:"validate",revision,observe:["mix","stress","net","win"],operations:[
+    {action:"update",id:"region",props:{value:"APAC"}},{action:"update",id:"volume",props:{value:1.2}},
+  ]});
+  expect(draft.valid).toBe(true);
+  expect(draft.values.net).toBeCloseTo(98226.18,2);
+  expect(draft.values.win).toContain("Atlas");
+  expect(draft.values.mix.series[0].values).toHaveLength(3);
+  const error = await invoke("canvas_edit",{mode:"validate",revision,operations:[{action:"update",id:"booked",props:{value:"=1/0"}}]});
+  expect(error).toMatchObject({ok:true,valid:false,structureValid:true});
+  const fork = await invoke("canvas_snapshot",{action:"fork",revision,name:"Dispatch alternative"});
+  expect(fork).toMatchObject({opened:false,currentId:fresh.id,revision});
+  const selection=await invoke("canvas_select",{ids:["route"]});
+  expect(selection).toMatchObject({focused:"route",revision});
+  await expect(block(page,"route")).toBeInViewport();
+  await expect(block(page,"route").locator(".cv-viz-wire").last()).toHaveAttribute("d",/^M/);
+  await shot("northstar-route");
+  const {proposal,withdrawToken}=await invoke("canvas_edit",{mode:"apply",revision,operations:[{action:"delete",id:"rule"}]});
+  expect(await invoke("canvas_withdraw",{proposal,withdrawToken})).toMatchObject({withdrawn:proposal,changed:false,revision});
+  expect(await invoke("canvas_context")).toMatchObject({id:fresh.id,pending:[],count:34,revision});
+  console.log("WebView2 dispatch · 34 blocks, APAC €98,226.18, observed charts, selection, background fork, withdrawal");
+}
 
 export async function journey(invoke,uiPort,directory) {
   if (!uiPort) throw Error("Run native.ps1 -Journey with a fresh isolated profile.");
@@ -38,6 +112,8 @@ export async function journey(invoke,uiPort,directory) {
     await expect(page.locator("#top")).toBeVisible();
     expect(await read()).toMatchObject({mode:"edit",id:presenting.id});
     console.log("WebView2 URL opened in Present. Escape and Exit restored the same editor.");
+    await boardReview(invoke,page,shot);
+    await dispatchReview(invoke,page,shot);
     const example = GALLERY.find(g=>g.id==="ferry");
     const fresh = await invoke("canvas_create",{title:"The island line · handoff"});
     const operations = [{action:"theme",value:example.theme},...example.blocks.map(b=>({...b,action:"add"}))];

@@ -167,6 +167,15 @@ test("portable handoffs and public starter examples stay executable",async()=>{
   const doc = path=>readFile(new URL("../../docs/canvas/"+path,import.meta.url),"utf8");
   const ferry = fromExport(await doc("examples/island-line.json"));
   const train = fromExport(await doc("examples/night-trains.json"));
+  const roast = fromExport(await doc("examples/harbour-roast.json"));
+  const dispatch = fromExport(await doc("examples/northstar.json"));
+  assert.equal(dispatch.blocks.length,34);
+  assert.equal(run(dispatch).values.booked,319300);
+  assert.match(run(dispatch).resolved.method.text,/€235,643/);
+  assert.equal(run(dispatch,{volume:1.2,region:"APAC"}).values.net.toFixed(2),"98226.18");
+  assert.equal(roast.blocks.length,45);
+  assert.equal(run(roast).values.profit,30446.94);
+  assert.equal(run(roast,{weekdays:true}).resolved.profit.trend,"down");
   assert.equal(run(ferry).values.profit,214000);
   assert.equal(run(ferry).values.gain,91890);
   assert.equal(run(train).values.ridersNeeded,275);

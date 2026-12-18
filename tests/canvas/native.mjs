@@ -21,7 +21,7 @@ async function smoke() {
   const {tools} = await client.listTools();
   const names = tools.map(t=>t.name).filter(k=>k.startsWith("canvas_"));
   console.log("WebView2 page tools",names);
-  assert.ok(names.includes("canvas_context") && names.includes("canvas_edit"));
+  for (const name of ["context","edit","scroll","select","withdraw"]) assert.ok(names.includes("canvas_"+name));
   const c = await invoke("canvas_context");
   assert.ok(c.ok && c.revision);
   const example = GALLERY.find(g=>g.id==="ferry");

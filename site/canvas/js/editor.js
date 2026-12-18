@@ -55,16 +55,22 @@ export function positionTools(ui) {
   const offscreen = box.bottom < stage.top + 6 || box.top > stage.bottom - 8 || box.right < stage.left || box.left > stage.right;
   bar.style.visibility = offscreen ? "hidden" : "";
   bar.style.maxWidth = Math.max(100,stage.width - 14) + "px";
-  bar.style.left = Math.max(stage.left + 6, Math.min(box.left,stage.right - bar.offsetWidth - 8)) + "px";
+  let left = Math.max(stage.left + 6, Math.min(box.left,stage.right - bar.offsetWidth - 8));
   const above = box.top - bar.offsetHeight - 10;
   const gutter = ui.page.firstElementChild.getBoundingClientRect().top - bar.offsetHeight - 10;
   const dock = $("#dock").getBoundingClientRect();
   const lowerEdge = dock.width > dock.height ? dock.top-5 : stage.bottom;
   // Keep the row above the selection reachable. At the top of a page the
   // paper margin is available. Further down, dock at the far viewport edge.
-  const top = gutter >= stage.top+5 && gutter <= above ? gutter :
+  let top = gutter >= stage.top+5 && gutter <= above ? gutter :
     box.top > stage.top + stage.height*.55 ? stage.top+6 :
     box.bottom + bar.offsetHeight + 24 < lowerEdge ? lowerEdge-bar.offsetHeight-10 : above >= stage.top+5 ? above : stage.top+6;
+  const zoom = $("#zoom").getBoundingClientRect();
+  if (zoom.width && left < zoom.right + 8 && top + bar.offsetHeight > zoom.top - 8) {
+    if (zoom.right + bar.offsetWidth + 16 <= stage.right) left = zoom.right + 8;
+    else top = Math.max(stage.top + 6, zoom.top - bar.offsetHeight - 8);
+  }
+  bar.style.left = left + "px";
   bar.style.top = top + "px";
   r.style.visibility = offscreen || box.right > stage.right || box.bottom+8 > lowerEdge ? "hidden" : "";
   r.style.left = box.right - 6 + "px";

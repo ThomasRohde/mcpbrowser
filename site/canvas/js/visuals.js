@@ -166,6 +166,7 @@ function chart(figure, p, point, { doc, model, onChange }) {
   const active = target ? model?.values?.[target.id] ?? target.props.value : null;
   const options = new Set(target ? target.props.options : []);
   const label = (i) => String(p.labels[i] ?? i + 1);
+  const swatch = (i,fallback) => p.colors && Object.hasOwn(p.colors,label(i)) ? p.colors[label(i)] : fallback;
   const fmt = (v) => number.format(v) + (p.unit || "").slice(0, 32);
   const rows = p.sourceIndices;
   const pick = (i, s) => {
@@ -192,7 +193,7 @@ function chart(figure, p, point, { doc, model, onChange }) {
     return;
   }
   if (p.kind === "pie") {
-    donut(figure, series[0], { active, label, fmt, pick, height: p.height });
+    donut(figure, series[0], { active, label, fmt, pick, height: p.height, swatch });
     return;
   }
   if (series.length > 1) {
@@ -204,12 +205,12 @@ function chart(figure, p, point, { doc, model, onChange }) {
     }
     figure.append(legend);
   }
-  cartesian(figure, p, series, { active, label, fmt, pick });
+  cartesian(figure, p, series, { active, label, fmt, pick, swatch });
 }
 
 // Use ratios rather than summing the raw series so very large values still
 // produce finite angles. A path with a single complete revolution is a circle.
-function donut(figure, s, { active, label, fmt, pick, height }) {
+function donut(figure, s, { active, label, fmt, pick, height, swatch: sliceColor }) {
   const max = Math.max(...s.values);
   if (max <= 0 || s.values.some((v) => v < 0)) {
     figure.append(el("div", "cv-viz-empty", "Pie charts need positive amounts and no negative values."));
@@ -240,7 +241,7 @@ function donut(figure, s, { active, label, fmt, pick, height }) {
   let offset = 0;
   s.values.forEach((v, i) => {
     const share = v / max / total * 100;
-    const swatch = i === 0 ? s.color : color(i);
+    const swatch = sliceColor(i, i === 0 ? s.color : color(i));
     const arc = vector("circle", {
       cx: 110, cy: 110, r: 84, pathLength: 100, fill: "none", stroke: swatch, "stroke-width": 38,
       transform: "rotate(-90 110 110)", "stroke-dasharray": `${Math.max(0, share - Math.min(0.35, share / 8, 100 - share))} 100`,
@@ -361,10 +362,12 @@ function labelAxis(root, indices, tx, text, width, baseline) {
   });
 }
 
-function cartesian(figure, p, series, { active, label, fmt, pick }) {
+function cartesian(figure, p, series, { active, label, fmt, pick, swatch }) {
   const H = p.height || 280;
   const stacked = p.kind === "stacked";
   const bars = stacked || p.kind === "bar";
+  const byLabel = p.colors && p.kind === "bar" && series.length === 1;
+  const pointColor = (s,i) => byLabel ? swatch(i,s.color) : s.color;
   const count = Math.max(...series.map((s) => s.values.length));
   const xValues = Array.from({ length: count }, (_, i) => Number(label(i)));
   const numeric = p.kind === "scatter" && xValues.every((x, i) => Number.isFinite(x) && label(i).trim());
@@ -406,7 +409,7 @@ function cartesian(figure, p, series, { active, label, fmt, pick }) {
     cursor.setAttribute("x2", x);
     marker.setAttribute("cx", x);
     marker.setAttribute("cy", py);
-    marker.setAttribute("fill", s.color);
+    marker.setAttribute("fill", pointColor(s,i));
     tip.style.setProperty("--x", `${x}px`);
     tip.classList.toggle("cv-viz-tip-below", py < H / 2);
     tip.replaceChildren(el("span", null, [label(i).slice(0, 256), s.name].filter(Boolean).join(" · ")), el("strong", null, value));
@@ -447,7 +450,7 @@ function cartesian(figure, p, series, { active, label, fmt, pick }) {
         const bw = slot * (series.length > 1 && !stacked ? 0.9 : 1);
         // Share geometry in dense views. Hit-testing still operates on
         // individual observations, independent of the SVG node count.
-        if (data.length > 250) {
+        if (data.length > 250 && !byLabel) {
           const paths = ["", ""];
           for (const pt of data) {
             const dim = active && active !== "All" && active !== label(pt.i);
@@ -462,7 +465,7 @@ function cartesian(figure, p, series, { active, label, fmt, pick }) {
           const h = Math.abs(pt.base - pt.y);
           root.append(vector("rect", {
             x: pt.x - bw / 2, y: Math.min(pt.y, pt.base), width: bw, height: h,
-            rx: stacked ? 0 : Math.min(4, bw / 6, h / 4), fill: s.color,
+            rx: stacked ? 0 : Math.min(4, bw / 6, h / 4), fill: pointColor(s,pt.i),
             opacity: active && active !== "All" && active !== label(pt.i) ? 0.42 : 1,
           }));
         }
@@ -657,9 +660,9 @@ function diagram(figure, p, point) {
   groups.forEach((group, rank) => {
     const column = el("div", "cv-viz-column");
     if (group.label) column.append(el("div", "cv-viz-group", group.label));
-    for (const node of group.items) {
+    for (const [row,node] of group.items.entries()) {
       const button = el("button", "cv-viz-node");
-      items.set(node.id, { node, button, rank });
+      items.set(node.id, { node, button, rank, row });
       button.setAttribute("aria-expanded", "false");
       button.append(el("strong", null, node.label));
       if (node.status || node.priority) {
@@ -688,8 +691,30 @@ function diagram(figure, p, point) {
     map.append(column);
   });
 
-  // Route between the actual button bounds. Same-column connections occupy
-  // the side gutter, longer connections pass above intermediate columns.
+  // Cross intervening columns in the closest clear row gap. Avoid headings
+  // entirely and reserve the lower gutter when rows have unequal heights.
+  function crossing(a,b,ey,used) {
+    const lo = Math.min(a.rank,b.rank), hi = Math.max(a.rank,b.rank);
+    const between = [...items.values()].filter(n=>n.rank > lo && n.rank < hi).sort((u,v)=>u.top-v.top);
+    const middle = (a.y + ey) / 2;
+    let best, score = Infinity;
+    function consider(y) {
+      const overlap = used.some(lane=>lane.lo < hi && lane.hi > lo && Math.abs(y-lane.y) < 3);
+      const cost = Math.abs(y-middle) + (overlap ? 18 : 0);
+      if (cost < score) { best = y; score = cost; }
+    }
+    let floor = Math.max(...groups.slice(lo+1,hi).map(g=>items.get(g.items[0].id).top));
+    for (const n of between) {
+      if (floor <= n.top-5) consider(Math.min(n.top-5,Math.max(floor,middle)));
+      floor = Math.max(floor,n.occupiedBottom+5);
+    }
+    consider(Math.max(middle,floor));
+    consider(floor+4);
+    consider(floor+8);
+    used.push({lo,hi,y:best});
+    return best;
+  }
+
   function route(width) {
     const linear = width < groups.length * 164 - 16 || groups.length < 2;
     if (linear !== map.classList.contains("cv-viz-linear")) {
@@ -700,12 +725,24 @@ function diagram(figure, p, point) {
       const b = item.button;
       item.left = b.offsetLeft - 2;
       item.right = b.offsetLeft + b.offsetWidth + 2;
+      item.top = b.offsetTop;
+      item.bottom = b.offsetTop + b.offsetHeight;
+      item.occupiedBottom = item.bottom;
       item.y = b.offsetTop + b.offsetHeight / 2;
     }
     // Distribute arrowheads on a busy destination instead of drawing them
     // over one another. Keep the y order of their source nodes.
     const incoming = new Map();
     for (const link of links) {
+      const a = items.get(link.from), b = items.get(link.to);
+      // Join adjacent steps through their vertical gap. Another wire
+      // crossing this column must then treat the gap as occupied.
+      link.vertical = !linear && a.rank === b.rank && Math.abs(a.row-b.row) === 1;
+      if (link.vertical) {
+        const [upper,lower] = a.row < b.row ? [a,b] : [b,a];
+        upper.occupiedBottom = lower.top;
+        continue;
+      }
       if (!incoming.has(link.to)) incoming.set(link.to, []);
       incoming.get(link.to).push(link);
     }
@@ -713,8 +750,18 @@ function diagram(figure, p, point) {
       group.sort((a, b) => items.get(a.from).y - items.get(b.from).y);
       group.forEach((link, i) => { link.offset = (i - (group.length - 1) / 2) * Math.min(12, 24 / group.length); });
     }
-    links.forEach(({ from, to, path, offset }, index) => {
+    const lanes = [];
+    links.forEach(({ from, to, path, offset, vertical }, index) => {
       const a = items.get(from), b = items.get(to);
+      if (vertical) {
+        const direction = b.row > a.row ? 1 : -1;
+        const bothWays = links.some(link=>link.from === to && link.to === from);
+        const x = (a.left+a.right)/2 + (bothWays ? direction*7 : 0);
+        const start = direction > 0 ? a.bottom+1 : a.top-1;
+        const end = direction > 0 ? b.top-2 : b.bottom+2;
+        path.setAttribute("d",`M ${x} ${start} V ${end} m -3 ${-4*direction} l 3 ${4*direction} l 3 ${-4*direction}`);
+        return;
+      }
       const delta = b.rank - a.rank;
       const dir = linear ? 1 : delta > 0 ? 1 : -1;
       const x = linear ? a.left : delta >= 0 ? a.right : a.left;
@@ -728,7 +775,8 @@ function diagram(figure, p, point) {
         const mid = (x + end) / 2;
         d += ` C ${mid} ${a.y} ${mid} ${ey} ${end} ${ey}`;
       } else {
-        d += ` H ${x + 12 * dir} V ${4 + index % 3 * 3} H ${end - 12 * dir} V ${ey} H ${end}`;
+        const lane = crossing(a,b,ey,lanes);
+        d += ` H ${x + 12 * dir} V ${lane} H ${end - 12 * dir} V ${ey} H ${end}`;
       }
       path.setAttribute("d", d + ` m ${-5 * dir} -3 l ${5 * dir} 3 l ${-5 * dir} 3`);
     });
@@ -789,8 +837,18 @@ function dateScale(labels, first, length, width) {
   for (let i = 0; i <= steps; i++) {
     const day = Math.round(i * (length - 1) / Math.max(1, steps));
     const tick = el("span", null, dateLabel.format((first + day) * 86400000));
-    tick.style.left = percent(day);
+    tick.style.left = percent(i && i === steps ? length : day);
     labels.append(tick);
+  }
+  // Endpoints are edge-aligned. Keep a readable gap even when rounded
+  // calendar dates crowd the first or last label at a particular width.
+  if (steps > 1) {
+    const ticks = [...labels.children], boxes = ticks.map(t=>t.getBoundingClientRect());
+    let right = boxes[0].right;
+    for (let i=1;i<steps;i++) {
+      if (boxes[i].left < right+8 || boxes[i].right > boxes.at(-1).left-8) ticks[i].remove();
+      else right = boxes[i].right;
+    }
   }
   return "none";
 }

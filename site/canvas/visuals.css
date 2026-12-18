@@ -71,7 +71,7 @@
 /* Diagrams */
 .cv-viz-map {
   position: relative; display: grid; grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
-  padding: 16px 24px 6px; column-gap: clamp(36px, 5cqi, 60px);
+  padding: 6px 24px 16px; column-gap: clamp(36px, 5cqi, 60px);
 }
 .cv-viz-map.cv-viz-linear { grid-template-columns: minmax(0, 1fr); row-gap: 16px; }
 .cv-viz-column { display: flex; flex-direction: column; gap: 12px; }

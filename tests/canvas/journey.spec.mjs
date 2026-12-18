@@ -2,31 +2,7 @@ import { test, expect } from "@playwright/test";
 import { pathToFileURL } from "node:url";
 import { GALLERY } from "../../site/canvas/js/gallery.js";
 
-// A contract fixture for reproducible CI. It checks the public descriptors
-// and real page state but is not evidence that a specific host supports them.
-async function install(context) {
-  await context.addInitScript(() => {
-    const tools = new Map();
-    Object.defineProperty(document,"modelContext",{value:{
-      registerTool(t,{signal}) {
-        tools.set(t.name,t);
-        signal.addEventListener("abort",()=>tools.delete(t.name));
-      },
-    }});
-    window.testTools = tools;
-  });
-}
-const call = (page, name, args = {}) => page.evaluate(([key,params])=>window.testTools.get("canvas_"+key).execute(params),[name,args]);
-const read = page => call(page,"context");
-const edit = async (page,operations,mode = "apply",revision,summary) => call(page,"edit", {revision:revision || (await read(page)).revision,mode,operations,summary});
-const block = (page,id) => page.locator('[data-id="'+id+'"]');
-const click = (page,name) => page.getByRole("button",{name,exact:true}).click();
-const text = (id,copy) => ({action:"add",type:"text",id,props:{text:copy}});
-const change = (id,text) => ({action:"update",id,props:{text}});
-async function open(page) {
-  await page.goto("./");
-  await expect(page.locator("#save")).toHaveText("Saved locally");
-}
+import { install, call, read, edit, block, click, text, change, open } from "./contract.mjs";
 async function setText(page,id,value) {
   await block(page,id).dblclick();
   const field = page.locator(".inline-editor");
@@ -200,7 +176,7 @@ test.describe("contract and human handoff",()=>{
     expect(log.diff.find(d=>d.field.includes("status"))).toMatchObject({before:"Open",after:"Resolved"});
     expect(log.diff.find(d=>d.field.includes("Agent reply"))).toMatchObject({id:"a",after:"Updated"});
     const original=(await read(page)).id;
-    const branch=await call(page,"snapshot",{action:"fork",revision:reply.revision,snapshot:snapshot.id,name:"Exploration"});
+    const branch=await call(page,"snapshot",{action:"fork",open:true,revision:reply.revision,snapshot:snapshot.id,name:"Exploration"});
     expect(branch.id).not.toBe(original);
     await expect(block(page,"a")).toHaveText("Design for change");
     await call(page,"open",{id:original});
@@ -282,7 +258,7 @@ test.describe("drafts and references",()=>{
     const c=await read(page);
     expect(c.editing).toBe("$note");
     expect((await call(page,"open",{id:start.id})).ok).toBe(false);
-    expect((await call(page,"snapshot",{action:"fork",name:"Interrupt",revision:c.revision})).ok).toBe(false);
+    expect((await call(page,"snapshot",{action:"fork",open:true,name:"Interrupt",revision:c.revision})).ok).toBe(false);
     await click(page,"Close panel");
     await click(page,"Notes");
     await expect(page.getByLabel("Note text")).toHaveValue("I am thinking");
@@ -379,7 +355,7 @@ test("upgrade in place with unchanged source until first write, old undo and lat
   const backup=(await call(page,"export",{format:"json"})).canvas;
   expect(backup.css).toContain("position:fixed");
   expect(backup.blocks.find(b=>b.id==="rate").props.literal).toBe(true);
-  const fork=await call(page,"snapshot",{action:"fork",name:"Old version",snapshot:"s_old",revision:revert.revision});
+  const fork=await call(page,"snapshot",{action:"fork",open:true,name:"Old version",snapshot:"s_old",revision:revert.revision});
   expect(fork.id).not.toEqual("c_old");
   await expect(block(page,"old")).toContainText("{{Customer}}");
   await expect(block(page,"new")).toHaveCount(0);

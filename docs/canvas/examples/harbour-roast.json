@@ -1,0 +1,892 @@
+{
+  "format": "webmcp-canvas",
+  "version": 2,
+  "exportedAt": "2026-12-18T10:33:14.498Z",
+  "canvas": {
+    "title": "Harbour Roast · Site review",
+    "theme": {
+      "mode": "light",
+      "accent": "#185548",
+      "background": "#fffdf8",
+      "surface": "#eff1e9",
+      "text": "#242e29",
+      "font": "sans",
+      "radius": 10,
+      "maxWidth": 1200,
+      "density": "compact"
+    },
+    "css": ".cv-stat-label { letter-spacing: 0.06em; }",
+    "blocks": [
+      {
+        "id": "headline",
+        "type": "heading",
+        "parent": "",
+        "props": {
+          "text": "Where should we open next?",
+          "level": 1,
+          "eyebrow": "Harbour Roast    /    Investment committee    ·    Illustrative figures"
+        },
+        "span": 12,
+        "style": {
+          "size": 49,
+          "font": "serif"
+        }
+      },
+      {
+        "id": "brief",
+        "type": "text",
+        "parent": "",
+        "props": {
+          "text": "Compare eight leases. Start with a rent ceiling, then try shorter weeks or a different cup price. We need **€3,000 monthly profit per site**."
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "ceiling",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "Monthly rent ceiling",
+          "kind": "slider",
+          "unit": "€",
+          "value": 6500,
+          "min": 4500,
+          "max": 9000,
+          "step": 100
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "price",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "Price per cup",
+          "kind": "number",
+          "unit": "€",
+          "value": 4.2,
+          "min": 1,
+          "max": 10,
+          "step": 0.1
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "region",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "Region",
+          "kind": "select",
+          "unit": "",
+          "options": [
+            "All",
+            "Harbour",
+            "Market",
+            "Uptown"
+          ],
+          "value": "All"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "labour",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "Staff per site",
+          "kind": "slider",
+          "unit": "€",
+          "value": 9800,
+          "min": 7000,
+          "max": 14000,
+          "step": 100
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "opening",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "First opening",
+          "kind": "date",
+          "unit": "",
+          "value": "2027-06-01"
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "weekdays",
+        "type": "control",
+        "parent": "",
+        "props": {
+          "label": "Weekdays only",
+          "kind": "toggle",
+          "unit": "",
+          "value": false
+        },
+        "span": 4,
+        "style": {}
+      },
+      {
+        "id": "sales",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=SUM(shortlist.Sales)",
+          "format": "eur",
+          "prefix": "",
+          "suffix": "",
+          "label": "Monthly sales",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {
+          "background": "#eeeee5",
+          "padding": "md"
+        }
+      },
+      {
+        "id": "profit",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=SUM(shortlist.Profit)",
+          "format": "eur",
+          "prefix": "",
+          "suffix": "",
+          "label": "Monthly profit",
+          "delta": "Against target",
+          "trend": "=profit-3000*COUNT(shortlist)"
+        },
+        "span": 4,
+        "style": {
+          "background": "#185548",
+          "color": "#ffffff",
+          "padding": "md"
+        }
+      },
+      {
+        "id": "margin",
+        "type": "stat",
+        "parent": "",
+        "props": {
+          "value": "=IF(sales > 0, profit / sales, 0)",
+          "format": "percent",
+          "prefix": "",
+          "suffix": "",
+          "label": "Operating margin",
+          "delta": "",
+          "trend": "flat"
+        },
+        "span": 4,
+        "style": {
+          "background": "#eeeee5",
+          "padding": "md"
+        }
+      },
+      {
+        "id": "comparison",
+        "type": "heading",
+        "parent": "",
+        "props": {
+          "text": "The eight leases",
+          "level": 2,
+          "eyebrow": ""
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "sites",
+        "type": "table",
+        "parent": "",
+        "props": {
+          "columns": [
+            "Site",
+            "Region",
+            "Cups",
+            "Rent",
+            "Fit-out",
+            "Gross margin"
+          ],
+          "rows": [
+            [
+              "Mill Lane",
+              "Harbour",
+              252,
+              5800,
+              62000,
+              0.62
+            ],
+            [
+              "Pier House",
+              "Harbour",
+              315,
+              6500,
+              74000,
+              0.65
+            ],
+            [
+              "Orchard St",
+              "Market",
+              238,
+              5100,
+              46000,
+              0.61
+            ],
+            [
+              "Town Hall",
+              "Market",
+              278,
+              6200,
+              55400,
+              0.64
+            ],
+            [
+              "The Arcade",
+              "Market",
+              228,
+              4900,
+              52500,
+              0.62
+            ],
+            [
+              "West Park",
+              "Uptown",
+              215,
+              4750,
+              41500,
+              0.66
+            ],
+            [
+              "Station Rd",
+              "Uptown",
+              306,
+              6800,
+              77600,
+              0.64
+            ],
+            [
+              "Bell Court",
+              "Uptown",
+              194,
+              4500,
+              38500,
+              0.61
+            ]
+          ],
+          "source": "",
+          "filter": "",
+          "collapsed": false,
+          "formats": {
+            "Rent": "eur",
+            "Gross margin": "percent",
+            "Sales": "eur",
+            "Profit": "eur"
+          },
+          "computed": [
+            {
+              "name": "Sales",
+              "formula": "ROUND(Cups * price * IF(weekdays,22,30),2)"
+            },
+            {
+              "name": "Profit",
+              "formula": "ROUND(Sales * [Gross margin] - Rent - labour,2)"
+            },
+            {
+              "name": "Payback",
+              "formula": "IF(Profit>0,ROUND([Fit-out]/Profit,1),'—')"
+            }
+          ],
+          "caption": "Site economics",
+          "striped": true
+        },
+        "span": 7,
+        "style": {}
+      },
+      {
+        "id": "ranking",
+        "type": "chart",
+        "parent": "",
+        "props": {
+          "kind": "bar",
+          "title": "Monthly profit by site (€)",
+          "labels": [],
+          "source": "sites",
+          "x": "Site",
+          "y": [
+            "Profit"
+          ],
+          "target": "",
+          "aggregate": "none",
+          "series": [
+            {
+              "name": "Series 1",
+              "color": "#185548",
+              "values": []
+            }
+          ],
+          "height": 305,
+          "unit": ""
+        },
+        "span": 5,
+        "style": {}
+      },
+      {
+        "id": "shortlist",
+        "type": "table",
+        "parent": "",
+        "props": {
+          "columns": [
+            "Site",
+            "Region",
+            "Rent",
+            "Sales",
+            "Profit",
+            "Payback"
+          ],
+          "rows": [],
+          "source": "sites",
+          "filter": "(region == 'All' || Region == region) && Rent <= ceiling",
+          "collapsed": true,
+          "formats": {},
+          "computed": [],
+          "caption": "Shortlist",
+          "striped": true
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "status",
+        "type": "text",
+        "parent": "",
+        "props": {
+          "text": "**{{COUNT(shortlist)}} sites** match the filters. Payback is in months. A dash means the site loses money or breaks even."
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "mix",
+        "type": "heading",
+        "parent": "",
+        "props": {
+          "text": "How demand varies",
+          "level": 2,
+          "eyebrow": "Market comparison"
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "regions",
+        "type": "chart",
+        "parent": "",
+        "props": {
+          "kind": "bar",
+          "title": "Select a region to filter the shortlist",
+          "labels": [],
+          "source": "sites",
+          "x": "Region",
+          "y": [
+            "Profit"
+          ],
+          "target": "region",
+          "aggregate": "sum",
+          "series": [
+            {
+              "name": "Series 1",
+              "color": "#185548",
+              "values": []
+            }
+          ],
+          "height": 232,
+          "unit": ""
+        },
+        "span": 6,
+        "style": {}
+      },
+      {
+        "id": "activity",
+        "type": "chart",
+        "parent": "",
+        "props": {
+          "kind": "area",
+          "title": "Daily cups by site",
+          "labels": [],
+          "source": "sites",
+          "x": "Site",
+          "y": [
+            "Cups"
+          ],
+          "target": "",
+          "aggregate": "none",
+          "series": [
+            {
+              "name": "Series 1",
+              "color": "#185548",
+              "values": []
+            }
+          ],
+          "height": 232,
+          "unit": ""
+        },
+        "span": 6,
+        "style": {}
+      },
+      {
+        "id": "quotes",
+        "type": "chart",
+        "parent": "",
+        "props": {
+          "kind": "scatter",
+          "title": "Fit-out cost by daily cups",
+          "labels": [],
+          "source": "sites",
+          "x": "Cups",
+          "y": [
+            "Fit-out"
+          ],
+          "target": "",
+          "aggregate": "none",
+          "series": [
+            {
+              "name": "Series 1",
+              "color": "#185548",
+              "values": []
+            }
+          ],
+          "height": 232,
+          "unit": ""
+        },
+        "span": 6,
+        "style": {}
+      },
+      {
+        "id": "share",
+        "type": "chart",
+        "parent": "",
+        "props": {
+          "kind": "pie",
+          "title": "Share of sales by region",
+          "labels": [],
+          "source": "sites",
+          "x": "Region",
+          "y": [
+            "Sales"
+          ],
+          "target": "",
+          "aggregate": "sum",
+          "series": [
+            {
+              "name": "Series 1",
+              "color": "#185548",
+              "values": []
+            }
+          ],
+          "height": 232,
+          "unit": ""
+        },
+        "span": 6,
+        "style": {}
+      },
+      {
+        "id": "fixed",
+        "type": "chart",
+        "parent": "",
+        "props": {
+          "kind": "stacked",
+          "title": "First rent and fit-out by site (€)",
+          "labels": [],
+          "source": "sites",
+          "x": "Site",
+          "y": [
+            "Rent",
+            "Fit-out"
+          ],
+          "target": "",
+          "aggregate": "none",
+          "series": [
+            {
+              "name": "Series 1",
+              "color": "#185548",
+              "values": []
+            },
+            {
+              "name": "Series 2",
+              "color": "#b65026",
+              "values": []
+            }
+          ],
+          "height": 232,
+          "unit": ""
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "period",
+        "type": "text",
+        "parent": "",
+        "props": {
+          "text": "The model uses {{IF(weekdays,22,30)}} trading days per month. Fixed costs continue on closed days."
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "divide",
+        "type": "divider",
+        "parent": "",
+        "props": {},
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "launch",
+        "type": "heading",
+        "parent": "",
+        "props": {
+          "text": "From lease to first cup",
+          "level": 2,
+          "eyebrow": "Delivery"
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "timeline",
+        "type": "timeline",
+        "parent": "",
+        "props": {
+          "title": "Illustrative launch schedule",
+          "items": [
+            {
+              "label": "Landlord checks",
+              "start": "2027-02-01",
+              "end": "2027-03-01",
+              "progress": 60,
+              "group": "",
+              "detail": ""
+            },
+            {
+              "label": "Build and fit-out",
+              "start": "2027-03-02",
+              "end": "2027-05-22",
+              "progress": 0,
+              "group": "",
+              "detail": ""
+            },
+            {
+              "label": "Opening rehearsal",
+              "start": "2027-05-23",
+              "end": "2027-05-29",
+              "progress": 0,
+              "group": "",
+              "detail": ""
+            }
+          ]
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "supply",
+        "type": "diagram",
+        "parent": "",
+        "props": {
+          "title": "Supply chain",
+          "nodes": [
+            {
+              "id": "farm",
+              "label": "Farm",
+              "priority": "",
+              "group": "",
+              "status": "",
+              "detail": "Contracts and harvest dates"
+            },
+            {
+              "id": "roast",
+              "label": "Roastery",
+              "priority": "high",
+              "group": "",
+              "status": "",
+              "detail": "Reserve a third shift"
+            },
+            {
+              "id": "shop",
+              "label": "Coffee shop",
+              "priority": "",
+              "group": "",
+              "status": "",
+              "detail": "Deliver twice a week"
+            }
+          ],
+          "edges": [
+            {
+              "from": "farm",
+              "to": "roast",
+              "label": ""
+            },
+            {
+              "from": "roast",
+              "to": "shop",
+              "label": ""
+            }
+          ]
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "risks",
+        "type": "group",
+        "parent": "",
+        "props": {
+          "title": "Risks to resolve",
+          "layout": "board",
+          "frame": false
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "shift",
+        "type": "text",
+        "parent": "risks",
+        "box": {
+          "x": 0,
+          "y": 0,
+          "h": 7
+        },
+        "props": {
+          "text": "**Capacity**\n\nConfirm whether another shift is needed before committing to a second site."
+        },
+        "span": 4,
+        "style": {
+          "background": "#fffdf8",
+          "padding": "md",
+          "border": true
+        }
+      },
+      {
+        "id": "summer",
+        "type": "text",
+        "parent": "risks",
+        "box": {
+          "x": 4,
+          "y": 0,
+          "h": 7
+        },
+        "props": {
+          "text": "**Seasonality**\n\nCount weekday footfall outside the summer holidays."
+        },
+        "span": 4,
+        "style": {
+          "background": "#fffdf8",
+          "padding": "md",
+          "border": true
+        }
+      },
+      {
+        "id": "lease",
+        "type": "text",
+        "parent": "risks",
+        "box": {
+          "x": 8,
+          "y": 0,
+          "h": 7
+        },
+        "props": {
+          "text": "**Lease terms**\n\nConfirm which landlord pays for the ventilation upgrade."
+        },
+        "span": 4,
+        "style": {
+          "background": "#fffdf8",
+          "padding": "md",
+          "border": true
+        }
+      },
+      {
+        "id": "checks",
+        "type": "heading",
+        "parent": "",
+        "props": {
+          "text": "Before signing",
+          "level": 2,
+          "eyebrow": ""
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "tasks",
+        "type": "list",
+        "parent": "",
+        "props": {
+          "items": [
+            "Obtain a binding rent quote.",
+            "Count passing customers on a wet Tuesday.",
+            "Request the fit-out schedule."
+          ],
+          "ordered": true
+        },
+        "span": 6,
+        "style": {}
+      },
+      {
+        "id": "advice",
+        "type": "quote",
+        "parent": "",
+        "props": {
+          "text": "The first lease should still work on a quiet morning.",
+          "cite": "Investment brief"
+        },
+        "span": 6,
+        "style": {}
+      },
+      {
+        "id": "breath",
+        "type": "spacer",
+        "parent": "",
+        "props": {
+          "height": 16
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "appendix",
+        "type": "heading",
+        "parent": "",
+        "props": {
+          "text": "Working assumptions",
+          "level": 2,
+          "eyebrow": "Appendix"
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "method",
+        "type": "code",
+        "parent": "",
+        "props": {
+          "code": "sales  = cups × price × trading days\nprofit = sales × gross margin − rent − staff",
+          "language": "text"
+        },
+        "span": 7,
+        "style": {}
+      },
+      {
+        "id": "mark",
+        "type": "image",
+        "parent": "",
+        "props": {
+          "src": "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20480%20185%22%3E%0A%20%20%3Crect%20width%3D%22480%22%20height%3D%22185%22%20fill%3D%22%23ecdbc1%22%2F%3E%3Ccircle%20cx%3D%22241%22%20cy%3D%2293%22%20r%3D%2280%22%20fill%3D%22%23b65026%22%2F%3E%0A%20%20%3Cellipse%20cx%3D%22240%22%20cy%3D%2293%22%20rx%3D%2245%22%20ry%3D%2264%22%20fill%3D%22%2340281f%22%20transform%3D%22rotate(42%20240%2093)%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M183%20137C232%20128%20218%2053%20294%2049%22%20stroke%3D%22%23ecdbc1%22%20fill%3D%22none%22%20stroke-width%3D%226%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M-20%20177Q0%2021%20148%2018Q128%20148-20%20177%20M500%2014Q468%20173%20330%20174Q342%2044%20500%2014%22%20fill%3D%22%23185548%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M-5%20160L115%2044%20M365%20148L485%2038%22%20stroke%3D%22%23ecdbc1%22%20stroke-width%3D%223%22%2F%3E%0A%3C%2Fsvg%3E",
+          "alt": "Roasted coffee bean between two green leaves",
+          "caption": "",
+          "height": 0,
+          "fit": "cover"
+        },
+        "span": 5,
+        "style": {}
+      },
+      {
+        "id": "location",
+        "type": "text",
+        "parent": "",
+        "props": {
+          "text": "The proposed opening date is **{{opening}}**. The map is an optional reference. All site names and numbers are fictional."
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "mapLink",
+        "type": "button",
+        "parent": "",
+        "props": {
+          "label": "Open Street Map",
+          "href": "https://www.openstreetmap.org/",
+          "variant": "secondary"
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "map",
+        "type": "embed",
+        "parent": "",
+        "props": {
+          "url": "https://www.openstreetmap.org/export/embed.html?bbox=12.4,55.6,12.7,55.75",
+          "height": 235,
+          "title": "Map reference"
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "rule",
+        "type": "divider",
+        "parent": "",
+        "props": {},
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "caution",
+        "type": "callout",
+        "parent": "",
+        "props": {
+          "title": "Costs still to confirm",
+          "text": "Financing, tax and launch promotions are excluded.",
+          "tone": "info"
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "decision",
+        "type": "text",
+        "parent": "",
+        "props": {
+          "text": "**Decision requested**  Approve a landlord meeting for the strongest site on the shortlist."
+        },
+        "span": 12,
+        "style": {}
+      },
+      {
+        "id": "end",
+        "type": "text",
+        "parent": "",
+        "props": {
+          "text": "Harbour Roast  ·  End of site review"
+        },
+        "span": 12,
+        "style": {}
+      }
+    ],
+    "threads": [
+      {
+        "id": "n_68a3033521b4",
+        "text": "What happens if we add a third shift?",
+        "target": "profit",
+        "actor": "agent",
+        "at": 1797589994320,
+        "resolved": false,
+        "replies": []
+      }
+    ]
+  }
+}

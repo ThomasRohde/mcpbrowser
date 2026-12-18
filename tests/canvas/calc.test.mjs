@@ -264,3 +264,24 @@ test("work limits, nesting limits and dependency depth protect independent block
   assert.match(out.errors.costly, /Calculation limit/);
   assert.equal(out.values.literal, 8);
 });
+
+test("FORMAT returns text without changing its input, MATCH and AT follow the first largest visible order",()=>{
+  check("FORMAT(48262.5,'eur')","€48,262.50");
+  check("FORMAT(319300,'USD',0)","$319,300");
+  check("FORMAT(0.975,'percent',2)","97.50%");
+  check("FORMAT(1010,'number',1)","1,010.0");
+  const orders = table("orders",{columns:["Product","Revenue"],rows:[["One",900],["Two",3000],["Three",3000]]});
+  const selection=table("view",{source:"orders",filter:"Revenue > 1000"});
+  const best = block("win","callout",{text:"{{AT(view.Product,MATCH(MAX(view.Revenue),view.Revenue))}} · {{FORMAT(MAX(view.Revenue),'eur')}}"});
+  const total=stat("total","=SUM(orders.Revenue)");
+  const model=run(orders,selection,best,total);
+  assert.equal(model.resolved.win.text,"Two · €3,000.00");
+  assert.equal(model.values.total,6900);
+  orders.props.rows[0][1]=10000;
+  assert.equal(run(orders,selection,best).resolved.win.text,"One · €10,000.00");
+  for (const [expression,reason] of [
+    ["FORMAT(1, 'fancy')",/FORMAT expects/],["FORMAT(1, 'usd', 13)",/digits/],
+    ["FORMAT(1, 'usd', 1.5)",/digits/],["FORMAT('word','usd')",/number/],
+    ["MATCH(3, '3')",/column/],["MATCH('3000',orders.Revenue)",/no exact match/],
+  ]) assert.match(run(orders,stat("bad","="+expression)).errors.bad,reason);
+});

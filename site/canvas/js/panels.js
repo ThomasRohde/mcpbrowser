@@ -64,12 +64,29 @@ function proposals(ui) {
   const container = el("div",{},tabs(ui,"proposals"));
   if (!ui.s.pending.length) container.append(hint("Agent proposals appear here. You can try the preview before accepting."));
   for (const p of ui.s.pending) {
-    const stale = p.base !== ui.s.doc.updatedAt;
-    const actions = row(!stale && button("present","Preview proposal",()=>ui.showPreview(p.id),"Preview","primary"),
+    const {stale,rebased,reason} = ui.s.assessment(p);
+    const previewing = ui.preview?.id === p.id;
+    const actions = row(!stale && (previewing
+      ? button("check","Accept changes",()=>ui.command("accept"),"Accept","primary")
+      : button("present","Preview proposal",()=>ui.showPreview(p.id),"Preview","primary")),
       sub("Reject",async()=>{await ui.s.review(p.id,false); ui.dismiss();}));
-    const box = entry(label(p.summary),hint(when(p.at)),actions);
-    if (!stale) box.append(diffs(ui.s.preview(p.id).diff));
-    else box.append(hint("An edit has moved the page on. Request a fresh proposal."));
+    const box = entry(label(p.summary),hint(when(p.at)));
+    box.dataset.proposal = p.id;
+    if (stale) {
+      box.append(label("Approval blocked"),hint(reason + " Request a fresh proposal."));
+      if (p.inverse) {
+        const original = el("details",{},el("summary",{text:"View original changes"}));
+        original.ontoggle = () => {
+          if (original.open && original.childElementCount === 1) original.append(diffs(changeDiff(p)));
+        };
+        box.append(original);
+      }
+      box.append(actions);
+    } else {
+      const message = previewing ? "Previewing these changes. Adjustments to controls are temporary." :
+        "Open Preview to check the result and accept it.";
+      box.append(hint((rebased ? "Your latest edits are included. " : "") + message),actions,diffs(ui.s.preview(p.id).diff));
+    }
     container.append(box);
   }
   return container;
@@ -104,6 +121,7 @@ function notes(ui) {
   const region = ui.region;
   const priority = t=>Number(t.resolved)*2 + Number(t.target!==target?.id);
   const threads = [...ui.s.doc.threads].reverse().sort((a,b)=>priority(a)-priority(b));
+  const replies = ui.s.pending.flatMap(p => ui.s.assessment(p).replies);
   const draft = el("textarea",{class:"field",placeholder:"Leave an instruction or ask a question…",rows:3,maxlength:4000,"aria-label":"Note text"});
   const attached = target ? (ui.region ? "Selected region" : blockSummary(target) || target.id) : "Entire canvas";
   const drafts = ui.noteDrafts;
@@ -148,6 +166,12 @@ function notes(ui) {
       },(t.region ? "Region · " : "") + (blockSummary(b) || b.id)) : hint(t.target?"Original block removed":"Entire canvas"),
       t.quote && el("blockquote",{text:t.quote}),el("p",{text:t.text}),
       ...t.replies.map(r=>el("p",{},label((r.actor==="user"?"You":"Agent")+" · "),r.text)),
+      ...replies.filter(r=>r.thread===t.id).map(r=>el("div",{class:"pending-reply"},
+        label("Agent · Pending review"), el("p",{text:r.text}),
+        sub("Review proposed reply",async()=>{
+          await ui.openPanel("proposals");
+          $('[data-proposal="'+r.proposal+'"]')?.scrollIntoView({block:"nearest"});
+        },"Review proposal"))),
       !t.resolved && row(reply,button("right","Send reply",send)),
       sub(t.resolved?"Reopen":"Resolve",()=>ui.s.edit([{action:"resolve",id:t.id,resolved:!t.resolved}],{summary:t.resolved?"Reopened note":"Resolved note"})));
     box.dataset.thread=t.id;

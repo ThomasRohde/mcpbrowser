@@ -2,7 +2,7 @@
 // arbitrary HTML, are produced from the document or calculated values.
 import { scopeCss, safeUrl, blockSummary } from "./model.js";
 import { visual } from "./visuals.js";
-import { calculate } from "./calc.js";
+import { calculate, formatted } from "./calc.js";
 
 export function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -18,18 +18,33 @@ export function el(tag, attrs = {}, ...children) {
 
 // --- Markdown subset -------------------------------------------------------
 
-const INLINE_RE = /(\*\*[^*]+\*\*|\*[^*\s][^*]*\*|`[^`]+`|\[[^\]]+\]\([^)\s]+\))/g;
+const INLINE_RE = /(\*\*[^*]+\*\*|\*[^*\s][^*]*\*|`[^`]+`|\[[^\[\]]+\]\()/g;
 
 export function inline(text) {
   const frag = document.createDocumentFragment();
   let last = 0;
-  for (const m of String(text).matchAll(INLINE_RE)) {
+  const pattern = new RegExp(INLINE_RE);
+  let m;
+  while ((m = pattern.exec(text))) {
     if (m.index > last) frag.append(text.slice(last, m.index));
     const t = m[0];
     if (t.startsWith("**")) frag.append(el("strong", { text: t.slice(2, -2) }));
     else if (t.startsWith("`")) frag.append(el("code", { text: t.slice(1, -1) }));
     else if (t.startsWith("[")) {
-      const [, label, href] = t.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
+      // Consume the entire balanced destination, even when it is rejected.
+      const start = m.index + t.length;
+      let end = start, depth = 1;
+      while (end < text.length && end - start <= 4096 && !/\s/.test(text[end])) {
+        if (text[end] === "(") depth++;
+        if (text[end] === ")" && --depth === 0) break;
+        end++;
+      }
+      if (depth || end === start) {
+        frag.append(t);
+        last = start;
+        continue;
+      }
+      const label = t.slice(1,-2), href = text.slice(start,end);
       let url = "";
       try {
         url = safeUrl(href);
@@ -37,6 +52,8 @@ export function inline(text) {
         url = "";
       }
       frag.append(url ? el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: label }) : label);
+      pattern.lastIndex = last = end + 1;
+      continue;
     } else frag.append(el("em", { text: t.slice(1, -1) }));
     last = m.index + t.length;
   }
@@ -77,7 +94,7 @@ const RENDERERS = {
     el("div", { class: "cv-stat" },
       el("div", { class: "cv-stat-value", text: p.value }),
       p.label && el("div", { class: "cv-stat-label", text: p.label }),
-      p.delta && el("div", { class: `cv-stat-delta ${p.trend}`, text: `${p.trend === "up" ? "▲ " : p.trend === "down" ? "▼ " : ""}${p.delta}` })),
+      (p.delta || p.trend === "up" || p.trend === "down") && el("div", { class: `cv-stat-delta ${p.trend}`, text: `${p.trend === "up" ? "▲ " : p.trend === "down" ? "▼ " : ""}${p.delta}` })),
   callout: (p) => el("aside", { class: `cv-callout ${p.tone}` }, p.title && el("strong", { text: p.title }), el("div", {}, markdown(p.text))),
   quote: (p) => el("blockquote", { class: "cv-quote" }, el("p", {}, inline(p.text)), p.cite && el("cite", { text: p.cite })),
   code: (p) => el("pre", { class: "cv-code", "data-lang": p.language || null }, el("code", { text: p.code })),
@@ -115,6 +132,7 @@ function external(p, image) {
   return figure;
 }
 
+const sliderNumber = new Intl.NumberFormat("en-US", { maximumFractionDigits: 15 });
 function control({ id, props: p }, ctx) {
   const out = el("span", { class: "cv-output", "aria-hidden": true });
   const input = p.kind === "select" ? el("select", {}, p.options.map(v => el("option", { value: v, text: v })))
@@ -125,7 +143,8 @@ function control({ id, props: p }, ctx) {
   const value = () => p.kind === "toggle" ? input.checked : ["slider", "number"].includes(p.kind) ? input.valueAsNumber : input.value;
   const update = () => {
     if (p.kind === "slider") {
-      out.textContent = value() + p.unit;
+      const space = p.unit && !/^[\s%°‰]/.test(p.unit) ? " " : "";
+      out.textContent = sliderNumber.format(value()) + space + p.unit;
       input.setAttribute("aria-valuetext", out.textContent);
       input.style.setProperty("--progress", 100 * (value() - p.min) / (p.max - p.min) + "%");
     }
@@ -144,12 +163,53 @@ function control({ id, props: p }, ctx) {
     ctx.onChange?.(id, { value: value() });
   });
   return el("label", { class: "cv-control cv-" + p.kind },
-    el("span", { class: "cv-label", text: p.label || id }), out, input, p.kind === "number" && p.unit);
+    el("span", { class: "cv-label", text: p.label || id }), out,
+    p.kind === "number" && p.unit ? el("span",{class:"cv-number-field"},input,el("span",{text:p.unit})) : input);
+}
+
+// Keep native scrolling for touch and keyboard. Show controls on overflow
+// so all columns are discoverable even with hidden system scrollbars.
+function columnNavigation(scope, grid, count) {
+  const left = el("button", { text: "‹", "aria-label": "Scroll columns left" });
+  const right = el("button", { text: "›", "aria-label": "Scroll columns right" });
+  const range = el("span");
+  const nav = el("div", { class: "cv-page-buttons cv-table-pan", hidden: true }, left, range, right);
+  left.onclick = () => { scope.scrollLeft -= Math.max(1, scope.clientWidth * .85); sync(); };
+  right.onclick = () => { scope.scrollLeft += Math.max(1, scope.clientWidth * .85); sync(); };
+  function sync() {
+    if (!scope.isConnected) return observer.disconnect();
+    const max = scope.scrollWidth - scope.clientWidth;
+    nav.hidden = !scope.clientWidth || max <= 1;
+    scope.classList.toggle("pan-left", !nav.hidden && scope.scrollLeft > 1);
+    scope.classList.toggle("pan-right", !nav.hidden && scope.scrollLeft < max-1);
+    if (nav.hidden) return;
+    left.disabled = scope.scrollLeft <= 1;
+    right.disabled = scope.scrollLeft >= max - 1;
+    const box = scope.getBoundingClientRect();
+    const visible = Array.from(grid.querySelectorAll("th")).filter(th => {
+      const rect = th.getBoundingClientRect();
+      return rect.right > box.left + 1 && rect.left < box.right - 1;
+    });
+    if (visible.length) {
+      const first = visible[0].cellIndex + 1, last = visible.at(-1).cellIndex + 1;
+      range.textContent = (first === last ? "Column " + first : "Columns " + first + "–" + last) + " of " + count;
+    }
+  }
+  const observer = new ResizeObserver(sync);
+  observer.observe(scope);
+  observer.observe(grid);
+  scope.addEventListener("scroll", sync, { passive: true });
+  return nav;
 }
 
 function table(block, ctx) {
   const p = block.props;
-  const state = ctx.tables[block.id] ??= { page: 0, sort: -1, asc: true, open: !p.collapsed };
+  const state = ctx.tables[block.id] ??= { page: 0, sort: -1, asc: true };
+  if (state.collapsed !== p.collapsed || state.open === undefined) {
+    state.collapsed = p.collapsed;
+    state.open = !p.collapsed;
+  }
+  if (state.sort >= p.columns.length) state.sort = -1;
   const perPage = 20;
   const indices = ctx.model.tables[block.id]?.indices;
   const rows = p.rows.map((cells, i) => ({ cells, index: indices?.[i] ?? i }));
@@ -157,15 +217,20 @@ function table(block, ctx) {
   state.page = Math.min(state.page, pages - 1);
   const title = p.caption || "Data";
   const container = el("details", { class: "cv-table-area", open: state.open });
-  container.ontoggle = () => { if (container.isConnected) state.open = container.open; };
   const scope = el("div", { class: "cv-table-wrap", tabindex: "0", role: "region", "aria-label": title });
   const grid = el("table", { "aria-label": title, class: p.striped ? "striped" : "" });
+  grid.style.setProperty("--columns", Math.max(1,p.columns.length));
   const prev = el("button", { text: "‹", "aria-label": "Previous rows" });
   const more = el("button", { text: "›", "aria-label": "Next rows" });
   const label = el("span");
   function paint() {
     const { page, sort, asc } = state;
-    if (sort >= 0) rows.sort((a, b) => String(a.cells[sort] ?? "").localeCompare(String(b.cells[sort] ?? ""), "en", { numeric: true }) * (asc ? 1 : -1));
+    if (sort >= 0) rows.sort((a, b) => {
+      const x = a.cells[sort], y = b.cells[sort];
+      const diff = typeof x === "number" && typeof y === "number" ? x-y
+        : String(x ?? "").localeCompare(String(y ?? ""), "en", { numeric: true });
+      return asc ? diff : -diff;
+    });
     const head = el("tr", {}, p.columns.map((c, i) => {
       const btn = el("button", { text: c + (sort === i ? asc ? " ↑" : " ↓" : ""), title: "Sort " + c });
       btn.onclick = () => {
@@ -173,12 +238,13 @@ function table(block, ctx) {
         paint();
         grid.querySelectorAll("th button")[i].focus();
       };
-      return el("th", { scope: "col", "aria-sort": sort === i ? asc ? "ascending" : "descending" : "none" }, btn);
+      return el("th", { scope: "col", class: rows.some(r => typeof r.cells[i] === "number") ? "numeric" : "",
+        "aria-sort": sort === i ? asc ? "ascending" : "descending" : "none" }, btn);
     }));
     const cells = rows.slice(page * perPage, (page + 1) * perPage).map(({ cells, index }) =>
       el("tr", {}, cells.map((v, col) => {
         const td = el("td", { "data-row": index, "data-col": col, class: typeof v === "number" ? "numeric" : "" },
-          typeof v === "number" ? String(+v.toFixed(5)) : inline(String(v ?? "")));
+          typeof v === "number" ? formatted(v, Object.hasOwn(p.formats, p.columns[col]) ? p.formats[p.columns[col]] : "auto") : inline(String(v ?? "")));
         td.onclick = () => ctx.onPoint?.(block, { row: index, column: p.columns[col], value: v });
         return td;
       })));
@@ -190,9 +256,16 @@ function table(block, ctx) {
   }
   prev.onclick = () => { state.page--; paint(); };
   more.onclick = () => { state.page++; paint(); };
-  paint();
+  if (state.open) paint();
+  container.ontoggle = () => {
+    if (!container.isConnected) return;
+    state.open = container.open;
+    if (!state.open) grid.replaceChildren();
+    else if (!grid.firstChild) paint();
+  };
   scope.append(grid);
-  container.append(el("summary", {}, title, el("span", { text: rows.length + (rows.length === 1 ? " row" : " rows") })), scope);
+  container.append(el("summary", {}, title, el("span", { text: rows.length + (rows.length === 1 ? " row" : " rows") })),
+    columnNavigation(scope, grid, p.columns.length), scope);
   if (pages > 1) container.append(el("nav", { class: "cv-page-buttons" }, prev, label, more));
   return container;
 }
@@ -228,6 +301,8 @@ function styleBlock(node, b) {
   if (s.background) node.style.backgroundColor = s.background;
   if (s.color) {
     node.style.setProperty("--ink", s.color);
+    node.style.setProperty("--muted", "color-mix(in srgb, var(--ink) 84%, transparent)");
+    node.classList.add("custom-ink");
     node.style.color = s.color;
   }
 }
@@ -265,9 +340,11 @@ export function renderDoc(page, styleEl, doc, options = {}) {
       const key = JSON.stringify([b.type, props, model.errors[b.id], controls.get(props.target), model.tables[b.id]?.indices]);
       const n = old.get(b.id) ?? el("section", { "data-id": b.id });
       nodes.set(b.id, n);
-      if (n._bodyKey !== key && b.id !== ctx.preserve) {
+      const tableOwner = b.type === "table" ? ctx.tables : null;
+      if ((n._bodyKey !== key || n._tableOwner !== tableOwner) && b.id !== ctx.preserve) {
         const active = n.contains(document.activeElement) && document.activeElement.matches("input,select");
         n.dataset.type = b.type;
+        n._tableOwner = tableOwner;
         n._bodyKey = key;
         n.replaceChildren(body({ ...b, props }, ctx));
         if (active) n.querySelector("input,select")?.focus({ preventScroll: true });

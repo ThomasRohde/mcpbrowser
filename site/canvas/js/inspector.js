@@ -10,6 +10,7 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const cap = str => str[0].toUpperCase() + str.slice(1);
 const title = b => b.props.label || b.props.title || b.props.caption || blockSummary(b) || cap(b.type);
 const fonts = [["sans", "Sans"], ["serif", "Serif"], ["mono", "Mono"], ["rounded", "Rounded"]];
+const numberChoices = [["plain", "As entered"], "number", "integer", "percent", ["usd", "US dollars"], ["eur", "Euros"]];
 const cols = (...children) => el("div", { class: "ip-cols" }, ...children);
 const stack = (...children) => el("div", { class: "ip-stack" }, ...children);
 const small = text => el("span", { class: "ip-label", text });
@@ -218,7 +219,7 @@ export function inspector(ui) {
   const list = (obj, key, label, extra) => field(obj, key, label,
     { rows: 4, format: items => (items ?? []).join("\n"), parse: lines, ...extra });
 
-  function color(obj, key, label) {
+  function color(obj, key, label, after) {
     const value = obj[key];
     const swatch = el("input", { type: "color", "aria-label": "Pick " + label.toLowerCase() });
     const text = el("input", { type: "text", spellcheck: "false", "aria-label": label, placeholder: value === mixed ? "Mixed" : "Auto" });
@@ -228,7 +229,7 @@ export function inspector(ui) {
     };
     text.value = value === mixed ? "" : value || "";
     sync();
-    text.oninput = () => { obj[key] = text.value.trim(); sync(); changed(); };
+    text.oninput = () => { obj[key] = text.value.trim(); after?.(obj[key]); sync(); changed(); };
     swatch.oninput = () => { text.value = swatch.value; text.oninput(); };
     return el("div", { class: "ip-field" }, small(label), el("div", { class: "ip-color" }, swatch, text));
   }
@@ -306,7 +307,7 @@ export function inspector(ui) {
     const input = item.querySelector("textarea");
     const refs = columns.map(c => [ref(c), "Row · " + c]);
     for (const b of base.blocks) {
-      if (b === one) continue;
+      if (b === one && key !== "trend") continue;
       const name = ref(b.id);
       if (b.type === "control" || b.type === "stat") {
         refs.push([(columns.includes(b.id) ? "$" : "") + name, title(b) + " · " + b.id]);
@@ -405,7 +406,7 @@ export function inspector(ui) {
   function chartFields() {
     const fields = [
       field(p, "title", "Chart title"),
-      cols(pick(p, "kind", "Chart type", ["bar", "line", "area", "stacked", "pie", "scatter"]),
+      cols(pick(p, "kind", "Chart type", ["bar", "line", "area", "stacked", "pie", "scatter"], {redraw:true}),
         number(p, "height", "Height (px)", 160, 600)),
       tableChoice(p, "Manual values", source => {
         if (source) Object.assign(p, defaults(source));
@@ -414,7 +415,7 @@ export function inspector(ui) {
     ];
     if (p.source) {
       const columns = ui.model.tables[p.source]?.columns ?? [];
-      fields.push(pick(p, "x", "Labels", columns.map(c => [c,c])),
+      fields.push(pick(p, "x", "Labels", columns.map(c => [c,c]), {redraw:true}),
         pick(p, "aggregate", "Group matching labels", [["none", "Keep rows separate"], ["sum", "Sum"], ["mean", "Average"], ["count", "Count rows"]], { redraw: true }),
         p.aggregate !== "count" && multiChoice(p, "y", "Value columns", columns, 8));
     } else {
@@ -423,6 +424,27 @@ export function inspector(ui) {
           i => ({ name: "Series " + (i + 1), values: [] }),
           s => [field(s, "name", "Series name"), color(s, "color", "Series colour"),
             list(s, "values", "Values or formulas, one per line", { class: "ip-code" })]));
+    }
+    if (p.kind === "pie" || (p.kind === "bar" && (p.source ? p.aggregate === "count" || p.y.length === 1 : p.series.length === 1))) {
+      const table = ui.model.tables[p.source];
+      const column = table?.columns.indexOf(p.x);
+      const labels = p.source ? table?.rows.map(r=>String(r[column] ?? "")) || [] :
+        Array.from({length:p.series[0]?.values.length || 0},(_,i)=>p.labels[i] ?? String(i+1));
+      const names = [...new Set([...Object.keys(p.colors || {}), ...labels.slice(0,1000)])];
+      if (names.length) {
+        const category = el("select",{"aria-label":"Chart category"},options(names.map(v=>[v,v || "(blank)"])));
+        const swatch = el("div",{});
+        category.onchange = () => {
+          const name = category.value;
+          const current = {value:Object.hasOwn(p.colors || {},name) ? p.colors[name] : ""};
+          swatch.replaceChildren(color(current,"value","Category colour",value=>{
+            p.colors = {...p.colors,[name]:value};
+            if (!value) delete p.colors[name];
+          }));
+        };
+        category.onchange();
+        fields.push(fold("Category colours",false,category,swatch,hint("Colours follow the label when you filter or sort. Clear a colour to use the palette.")));
+      }
     }
     const filters = controls.filter(b => b.props.kind === "select");
     fields.push(field(p, "unit", "Value suffix"),
@@ -466,6 +488,17 @@ export function inspector(ui) {
           fold(p.columns.length + " columns · " + p.rows.length + " rows", false,
             ...p.columns.map((_, i) => field(p.columns, i, "Column " + (i + 1))))),
       expression(p, "filter", "Row filter", "filter", columns),
+      fold("Column formats", false,
+        hint("Only the display changes. Formulas and CSV use the original numbers."),
+        ...columns.map(name => {
+          const current = { format: Object.hasOwn(p.formats || {}, name) ? p.formats[name] : "" };
+          return pick(current, "format", "Format · " + name, [["", p.source ? "Inherit" : "Automatic"], ...numberChoices], {
+            after: value => {
+              p.formats = { ...p.formats, [name]: value };
+              if (!value) delete p.formats[name];
+            },
+          });
+        })),
       ...repeated(p.computed, "calculation", 128, i => ({ name: "Result " + (i + 1), formula: "" }),
         (c, i) => [field(c, "name", "Column name"), expression(c, "formula", "Formula", "column", columns.slice(0, source.length + i))]),
     ];
@@ -525,11 +558,18 @@ export function inspector(ui) {
         hint("Use a height of 0 for the original proportions."),
       ];
       case "spacer": return [number(p, "height", "Height (px)", 8, 400)];
-      case "stat": return [
-        name("label"), expression(p, "value", "Value or formula", "value"),
-        pick(p, "format", "Format", [["plain", "As entered"], "number", "integer", "percent", ["usd", "US dollars"], ["eur", "Euros"]]),
-        cols(name("prefix"), name("suffix")), cols(field(p, "delta", "Change label"), pick(p, "trend", "Trend", ["flat", "up", "down"])),
-      ];
+      case "stat": {
+        const mode = { trend: ["flat", "up", "down"].includes(p.trend) ? p.trend : "formula" };
+        return [
+          name("label"), expression(p, "value", "Value or formula", "value"),
+          pick(p, "format", "Format", numberChoices), cols(name("prefix"), name("suffix")),
+          cols(field(p, "delta", "Change label"), pick(mode, "trend", "Trend", ["flat", "up", "down", "formula"], {
+            redraw: true, after: value => { p.trend = value === "formula" ? "=" : value; },
+          })),
+          mode.trend === "formula" && stack(expression(p, "trend", "Trend formula", "value"),
+            hint("Start with = and compare this figure to a target. Positive points up, negative points down and zero hides the arrow.")),
+        ];
+      }
       case "group": return [field(p, "title", "Section title"), pick(p, "layout", "Layout type", ["grid", "board"]),
         !draft.parent && toggle(p, "frame", "Presentation frame")];
       case "diagram": return diagramFields();

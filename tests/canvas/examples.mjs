@@ -25,9 +25,9 @@ try {
   }
   await page.goto(base);
   await expect(page.locator("#save")).toHaveText("Saved locally");
-  for (const example of [...GALLERY,"island-line","night-trains"]) {
+  for (const example of [...GALLERY,"island-line","night-trains","harbour-roast","northstar"]) {
     const imported=typeof example==="string";
-    const stem=imported ? example+"-handoff" : example.id;
+    const stem=imported ? (["island-line","night-trains"].includes(example) ? example+"-handoff" : example) : example.id;
     if (imported) {
       await click("Canvases and files");
       const choose=page.waitForEvent("filechooser");
@@ -55,6 +55,18 @@ try {
     if (example==="night-trains") {
       await reader.getByRole("slider",{name:"Average fare"}).press("ArrowLeft");
       await expect(reader.locator('[data-id="ridersNeeded"]')).toContainText("279");
+    }
+    if (example==="harbour-roast") {
+      await expect(reader.locator('[data-id="profit"]')).toContainText("€30,446.94");
+      await expect(reader.locator('[data-id="shortlist"] tr')).toHaveCount(0);
+      await reader.getByLabel("Weekdays only").check();
+      await expect(reader.locator('[data-id="profit"]')).toContainText("▼");
+    }
+    if (example==="northstar") {
+      await expect(reader.locator('[data-id="method"]')).toContainText("€235,643");
+      await reader.getByLabel("Region",{exact:true}).selectOption("APAC");
+      await expect(reader.locator('[data-id="win"]')).toContainText("Atlas");
+      await expect(reader.locator(".cv-viz-donut circle").first()).toHaveAttribute("stroke","#86aeff");
     }
     console.log(stem,doc.blocks.length,"blocks opened offline");
   }
