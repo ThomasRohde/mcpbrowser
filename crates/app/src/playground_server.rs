@@ -4,6 +4,25 @@ use std::thread;
 
 use anyhow::Result;
 
+/// The test fixture gets a new loopback port on each launch. Only the exact
+/// built-in address gets an alias; other local servers keep their own URLs.
+pub const PLAYGROUND_ALIAS: &str = "mcpbrowser://playground";
+
+pub fn persistent_url<'a>(url: &'a str, playground_url: &str) -> &'a str {
+    if !playground_url.is_empty() && url.trim_end_matches('/') == playground_url.trim_end_matches('/') {
+        PLAYGROUND_ALIAS
+    } else {
+        url
+    }
+}
+
+pub fn resolve_alias(raw: &str, playground_url: &str) -> Option<String> {
+    raw.trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(PLAYGROUND_ALIAS)
+        .then(|| playground_url.to_string())
+}
+
 /// Starts a tiny loopback HTTP server serving the bundled WebMCP Playground HTML.
 ///
 /// Using an ephemeral `127.0.0.1:0` origin gives the playground a real HTTP origin

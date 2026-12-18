@@ -94,6 +94,7 @@ use crate::favicon_cache::{self, FaviconCache};
 use crate::favorites;
 use crate::tool_form::{self, Field, FieldKind};
 use crate::omnibox::{SearchEngine, resolve_omnibox_input};
+use crate::playground_server;
 use crate::report::WebMcpReport;
 use crate::settings::{APPROVAL_TIMEOUT_CHOICES, AppSettings, Bookmark, ThemePreset};
 use crate::storage::{
@@ -169,6 +170,7 @@ pub fn bind_browser_keys(cx: &mut App) {
         KeyBinding::new("ctrl-f", FindInPage, None),
         KeyBinding::new("ctrl-j", ToggleDownloads, None),
         KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl-shift-=", ZoomIn, None),
         KeyBinding::new("ctrl--", ZoomOut, None),
         KeyBinding::new("ctrl-0", ZoomReset, None),
         KeyBinding::new("ctrl-i", FocusAgentChat, None),
@@ -198,6 +200,7 @@ struct TabState {
     loading: bool,
     ready: bool,
     webview_created: bool,
+    creation_error: Option<String>,
     pinned: bool,
     is_inprivate: bool,
     zoom_factor: f64,
@@ -233,6 +236,7 @@ impl TabState {
             loading: !is_nt,
             ready: is_nt,
             webview_created: false,
+            creation_error: None,
             pinned: false,
             is_inprivate: false,
             zoom_factor: 1.0,
@@ -299,11 +303,21 @@ enum SettingsSection {
     Updates,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ClosedTab {
     url: String,
     title: String,
     pinned: bool,
+}
+
+fn restore_tab_details(tabs: &mut [TabState], id: TabId, closed: ClosedTab) {
+    if let Some(tab) = tabs.iter_mut().find(|t| t.id == id) {
+        tab.pinned = closed.pinned;
+        if !closed.title.trim().is_empty() {
+            tab.title = closed.title;
+        }
+    }
+    tabs.sort_by_key(|t| !t.pinned);
 }
 
 #[derive(Debug, Clone)]
@@ -314,6 +328,18 @@ struct DownloadItem {
     received_bytes: i64,
     total_bytes: i64,
     state: DownloadState,
+}
+
+/// Keep the latest 25 finished downloads without evicting an active transfer.
+fn trim_downloads(items: &mut Vec<DownloadItem>) {
+    let mut finished = 0;
+    items.retain(|item| {
+        if item.state == DownloadState::InProgress {
+            return true;
+        }
+        finished += 1;
+        finished <= 25
+    });
 }
 
 struct PendingCustomExec {
@@ -481,6 +507,9 @@ const OMNIBOX_SUGGESTION_LIMIT: usize = 8;
 #[derive(Debug, Default)]
 struct OmniboxDropdown {
     open: bool,
+    /// An in-page URL change should not overwrite an address the user is typing.
+    editing: bool,
+    deferred_url_change: bool,
     /// The text the user typed, without the inline completion.
     typed: String,
     suggestions: Vec<UrlSuggestion>,
@@ -491,6 +520,24 @@ struct OmniboxDropdown {
     last_edit_inserted: bool,
     /// The pointer is over the dropdown, which is outside the address bar's bounds.
     pointer_inside: bool,
+}
+
+impl OmniboxDropdown {
+    fn submit_target(&self, raw: &str) -> String {
+        if let Some(inline) = &self.inline {
+            if inline.text == raw {
+                return inline.url.clone();
+            }
+        }
+        // Arrow selection already puts the full URL in the input. Always honor
+        // the displayed text, even if a stale selection survived a focus change.
+        raw.to_string()
+    }
+
+    fn defer_url_change(&mut self) -> bool {
+        self.deferred_url_change = self.editing;
+        self.editing
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -740,7 +787,11 @@ pub struct BrowserApp {
 
 const CANVAS_URL: &str = "https://thomasrohde.github.io/mcpbrowser/canvas/";
 
-fn startup_tabs(saved: SavedSession, favorites_base_url: &str) -> (Vec<TabState>, usize) {
+fn startup_tabs(
+    saved: SavedSession,
+    favorites_base_url: &str,
+    playground_url: &str,
+) -> (Vec<TabState>, usize) {
     let mut tabs = Vec::new();
     let mut active = 0;
     for (index, saved_tab) in saved.tabs.into_iter().enumerate() {
@@ -750,8 +801,9 @@ fn startup_tabs(saved: SavedSession, favorites_base_url: &str) -> (Vec<TabState>
         if index == saved.active_index {
             active = tabs.len();
         }
-        // The Favorites page is saved by alias because the local port changes per run.
+        // Built-in pages are saved by alias because their local ports change per run.
         let url = favorites::resolve_alias(&saved_tab.url, favorites_base_url)
+            .or_else(|| playground_server::resolve_alias(&saved_tab.url, playground_url))
             .unwrap_or(saved_tab.url);
         let mut tab = TabState::new(TabId(tabs.len() as u64 + 1), url);
         if !saved_tab.title.trim().is_empty() {
@@ -771,6 +823,20 @@ fn startup_tabs(saved: SavedSession, favorites_base_url: &str) -> (Vec<TabState>
         tabs.push(canvas);
     }
     (tabs, active)
+}
+
+/// A queued event can arrive after the source tab closes. Missing tabs must
+/// never implicitly become regular tabs, either for new windows or diagnostics.
+fn tab_is_inprivate(tabs: &[TabState], id: TabId) -> Option<bool> {
+    tabs.iter().find(|t| t.id == id).map(|t| t.is_inprivate)
+}
+
+fn record_tab_trace(tabs: &[TabState], traces: &mut Vec<TraceEvent>, event: TraceEvent) {
+    // Reports include this shared trace even after switching or closing tabs.
+    if tab_is_inprivate(tabs, event.tab_id) == Some(false) {
+        traces.insert(0, event);
+        traces.truncate(250);
+    }
 }
 
 impl BrowserApp {
@@ -937,11 +1003,17 @@ impl BrowserApp {
             match event {
                 InputEvent::PressEnter { .. } => {
                     let raw = state.read(cx).value().to_string();
-                    let target = this.omnibox_submit_target(&raw);
+                    let target = this.omnibox.submit_target(&raw);
                     this.navigate_active_to(&target, window, cx);
                 }
                 InputEvent::Change => this.on_url_input_changed(window, cx),
-                InputEvent::Blur => this.close_omnibox_dropdown(cx),
+                InputEvent::Blur => {
+                    this.close_omnibox_dropdown(cx);
+                    this.omnibox.editing = false;
+                    if this.omnibox.deferred_url_change {
+                        this.reset_address_for_active_tab(window, cx);
+                    }
+                }
                 InputEvent::Focus => {}
             }
         });
@@ -992,7 +1064,8 @@ impl BrowserApp {
         } else {
             SavedSession::default()
         };
-        let (mut initial_tabs, active_tab_index) = startup_tabs(saved, &favorites_base_url);
+        let (mut initial_tabs, active_tab_index) =
+            startup_tabs(saved, &favorites_base_url, &playground_url);
         let next_tab_id = initial_tabs.len() as u64 + 1;
 
         let active_tab_id = initial_tabs[active_tab_index].id;
@@ -2072,6 +2145,7 @@ impl BrowserApp {
     }
 
     fn is_url_bookmarked(&self, url: &str) -> bool {
+        let url = playground_server::persistent_url(url, &self.playground_url);
         self.settings.bookmarks.iter().any(|b| b.url == url)
     }
 
@@ -2079,7 +2153,7 @@ impl BrowserApp {
         let Some(tab) = self.active_tab().cloned() else {
             return;
         };
-        let url = tab.url.trim().to_string();
+        let url = playground_server::persistent_url(tab.url.trim(), &self.playground_url).to_string();
         if url.is_empty() || url == "about:blank" || url == NEW_TAB_URL || self.is_favorites_tab(&tab)
         {
             return;
@@ -2141,7 +2215,7 @@ impl BrowserApp {
                     url: if self.is_favorites_tab(t) {
                         favorites::FAVORITES_ALIAS.to_string()
                     } else {
-                        t.url.clone()
+                        playground_server::persistent_url(&t.url, &self.playground_url).to_string()
                     },
                     title: t.title.clone(),
                     pinned: t.pinned,
@@ -2152,19 +2226,25 @@ impl BrowserApp {
         session.save(&self.session_path);
     }
 
-    fn sync_url_input_for_tab(&self, tab: &TabState, window: &mut Window, cx: &mut Context<Self>) {
-        let display = if tab.is_new_tab() {
-            String::new()
-        } else {
-            tab.url.clone()
-        };
+    fn reset_address_for_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.omnibox = OmniboxDropdown::default();
+        let display = self.active_tab()
+            .filter(|tab| !tab.is_new_tab())
+            .map(|tab| tab.url.clone())
+            .unwrap_or_default();
         self.url_input.update(cx, |s, cx| {
             s.set_value(display, window, cx);
         });
     }
 
-    fn set_search_engine(&mut self, engine: SearchEngine, cx: &mut Context<Self>) {
+    fn set_search_engine(&mut self, engine: SearchEngine, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.search_engine = engine;
+        self.url_input.update(cx, |s, cx| {
+            s.set_placeholder(format!("Search with {} or enter address", engine.label()), window, cx);
+        });
+        self.start_search_input.update(cx, |s, cx| {
+            s.set_placeholder(format!("Search with {} or enter a URL...", engine.label()), window, cx);
+        });
         self.save_settings();
         self.set_status_toast(format!("Search engine -> {}", engine.label()), false, cx);
     }
@@ -2174,15 +2254,24 @@ impl BrowserApp {
             self.set_status_toast("No recently closed tabs", false, cx);
             return;
         };
-        let url = closed.url.clone();
-        self.open_new_tab(url, window, cx);
-        if let Some(tab) = self.active_tab_mut() {
-            tab.pinned = closed.pinned;
-            if !closed.title.trim().is_empty() {
-                tab.title = closed.title;
-            }
+        self.restore_closed_tab(closed, false, window, cx);
+    }
+
+    fn restore_closed_tab(
+        &mut self,
+        closed: ClosedTab,
+        reuse_search: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if reuse_search && self.active_tab().is_some_and(|t| t.is_new_tab() && !t.pinned) {
+            self.navigate_active_to(&closed.url, window, cx);
+        } else {
+            self.open_new_tab(closed.url.clone(), window, cx);
         }
+        restore_tab_details(&mut self.tabs, self.active_tab_id, closed);
         self.save_session();
+        self.sync_mcp_hub();
         cx.notify();
     }
 
@@ -2247,7 +2336,7 @@ impl BrowserApp {
                 cx.notify();
             }
             PaletteAction::SetSearchEngine(engine) => {
-                self.set_search_engine(engine, cx);
+                self.set_search_engine(engine, window, cx);
             }
             PaletteAction::ToggleTheme => self.toggle_theme(window, cx),
             PaletteAction::ToggleDock => {
@@ -2376,7 +2465,10 @@ impl BrowserApp {
                 }
             }
             BrowserShortcut::Reload => {
-                if let Some(host) = &self.webview_host {
+                if let Some(tab) = self.active_tab().filter(|t| t.creation_error.is_some()) {
+                    let url = tab.url.clone();
+                    self.navigate_active_to(&url, window, cx);
+                } else if let Some(host) = &self.webview_host {
                     host.reload(active_id);
                 }
             }
@@ -2416,27 +2508,7 @@ impl BrowserApp {
     }
 
     fn open_inprivate_tab(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        let tab_id = TabId(self.next_tab_id);
-        self.next_tab_id += 1;
-        let resolved = self.resolve_url(&url);
-        let mut tab = TabState::new(tab_id, resolved.clone());
-        tab.is_inprivate = true;
-        tab.webview_created = true;
-
-        if let Some(host) = &self.webview_host {
-            host.create_tab_with_options(tab_id, resolved.clone(), true);
-            host.set_active_tab(tab_id);
-        }
-
-        self.tabs.push(tab);
-        self.active_tab_id = tab_id;
-        self.url_input.update(cx, |s, cx| {
-            s.set_value(resolved.clone(), window, cx);
-        });
-        self.sync_viewport_visibility();
-        self.sync_mcp_hub();
-        self.set_status_toast("Opened InPrivate tab (no history or cookies saved)", false, cx);
-        cx.notify();
+        self.open_tab(url, true, window, cx);
     }
 
     fn toggle_tab_mute(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
@@ -2467,17 +2539,8 @@ impl BrowserApp {
     }
 
     fn duplicate_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((url, is_inprivate)) = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .map(|t| (t.url.clone(), t.is_inprivate))
-        {
-            if is_inprivate {
-                self.open_inprivate_tab(url, window, cx);
-            } else {
-                self.open_new_tab(url, window, cx);
-            }
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+            self.open_tab(tab.url.clone(), tab.is_inprivate, window, cx);
         }
     }
 
@@ -2801,15 +2864,17 @@ impl BrowserApp {
         summary: impl Into<String>,
         detail: Option<serde_json::Value>,
     ) {
-        self.traces
-            .insert(0, TraceEvent::new(tab_id, kind, summary, detail));
-        if self.traces.len() > 250 {
-            self.traces.truncate(250);
-        }
+        record_tab_trace(
+            &self.tabs,
+            &mut self.traces,
+            TraceEvent::new(tab_id, kind, summary, detail),
+        );
     }
 
     /// Update the address bar predictions after the user edits the address bar.
     fn on_url_input_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.omnibox.editing = true;
+        self.omnibox.inline = None;
         let inserted = std::mem::take(&mut self.omnibox.last_edit_inserted);
         let (value, caret_at_end) = {
             let input = self.url_input.read(cx);
@@ -2832,7 +2897,6 @@ impl BrowserApp {
             OMNIBOX_SUGGESTION_LIMIT,
         );
         self.omnibox.suggestions = prediction.suggestions;
-        self.omnibox.inline = None;
         if inserted && caret_at_end {
             if let Some(mut inline) = prediction.inline {
                 let typed_len = value.trim_start().len();
@@ -2862,30 +2926,13 @@ impl BrowserApp {
         self.omnibox.pointer_inside = false;
         self.omnibox.selected = None;
         // Keep `inline`: Enter on the completed text after a blur must still open
-        // the visited URL. `omnibox_submit_target` only uses it while the text matches.
+        // the visited URL. `submit_target` only uses it while the text matches.
         self.omnibox.suggestions.clear();
         if self.omnibox.open {
             self.omnibox.open = false;
             self.sync_viewport_visibility();
             cx.notify();
         }
-    }
-
-    /// The URL to open when Enter is pressed in the address bar.
-    fn omnibox_submit_target(&self, raw: &str) -> String {
-        if let Some(row) = self
-            .omnibox
-            .selected
-            .and_then(|i| self.omnibox.suggestions.get(i))
-        {
-            return row.url.clone();
-        }
-        if let Some(inline) = &self.omnibox.inline {
-            if inline.text == raw {
-                return inline.url.clone();
-            }
-        }
-        raw.to_string()
     }
 
     /// Move the dropdown selection with the arrow keys and show the row's URL in the address bar.
@@ -2915,6 +2962,7 @@ impl BrowserApp {
 
     /// Escape in the address bar: close the dropdown and show what the user typed.
     fn cancel_omnibox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.omnibox.inline = None;
         let typed = self.omnibox.typed.clone();
         let changed = self.url_input.read(cx).value().as_ref() != typed.as_str();
         if changed {
@@ -2928,6 +2976,11 @@ impl BrowserApp {
     fn remove_history_entry(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.history.remove(url) {
             self.history.save(&self.history_path);
+        }
+        if self.omnibox.selected.is_some() || self.omnibox.inline.is_some() {
+            let typed = self.omnibox.typed.clone();
+            self.url_input.update(cx, |s, cx| s.set_value(typed, window, cx));
+            self.omnibox.inline = None;
         }
         self.omnibox.suggestions.retain(|s| s.url != url);
         self.omnibox.selected = None;
@@ -2954,15 +3007,15 @@ impl BrowserApp {
     }
 
     fn resolve_url(&self, raw: &str) -> String {
-        if let Some(url) = favorites::resolve_alias(raw, &self.favorites_base_url) {
+        if let Some(url) = favorites::resolve_alias(raw, &self.favorites_base_url)
+            .or_else(|| playground_server::resolve_alias(raw, &self.playground_url))
+        {
             return url;
         }
         resolve_omnibox_input(raw, self.settings.search_engine)
     }
 
     fn navigate_active_to(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_omnibox_dropdown(cx);
-        self.omnibox.inline = None;
         let url = self.resolve_url(raw_url);
         let tab_id = self.active_tab_id;
         self.cancel_pending_approvals_for_tab(
@@ -2978,6 +3031,7 @@ impl BrowserApp {
             is_inprivate = tab.is_inprivate;
             tab.url = url.clone();
             tab.loading = !is_nt;
+            tab.creation_error = None;
             tab.reset_tools();
             tab.pending_hitl = None;
             if is_nt {
@@ -2999,13 +3053,7 @@ impl BrowserApp {
             }
         }
 
-        self.url_input.update(cx, |s, cx| {
-            s.set_value(
-                if is_nt { String::new() } else { url.clone() },
-                window,
-                cx,
-            );
-        });
+        self.reset_address_for_active_tab(window, cx);
 
         if needs_dispose {
             if let Some(host) = &self.webview_host {
@@ -3034,15 +3082,32 @@ impl BrowserApp {
     }
 
     fn open_new_tab(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab(url, false, window, cx);
+    }
+
+    fn open_child_tab(
+        &mut self,
+        source: TabId,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(private) = tab_is_inprivate(&self.tabs, source) {
+            self.open_tab(url, private, window, cx);
+        }
+    }
+
+    fn open_tab(&mut self, url: String, private: bool, window: &mut Window, cx: &mut Context<Self>) {
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let resolved = self.resolve_url(&url);
         let is_nt = resolved == NEW_TAB_URL;
         let mut tab = TabState::new(tab_id, resolved.clone());
+        tab.is_inprivate = private;
 
         if !is_nt {
             if let Some(host) = &self.webview_host {
-                host.create_tab(tab_id, resolved.clone());
+                host.create_tab_with_options(tab_id, resolved.clone(), private);
                 host.set_active_tab(tab_id);
             }
             tab.webview_created = true;
@@ -3051,15 +3116,13 @@ impl BrowserApp {
         self.tabs.push(tab);
         self.active_tab_id = tab_id;
 
-        self.url_input.update(cx, |s, cx| {
-            s.set_value(
-                if is_nt { String::new() } else { resolved.clone() },
-                window,
-                cx,
-            );
-        });
+        self.reset_address_for_active_tab(window, cx);
         self.sync_viewport_visibility();
-        self.save_session();
+        if private {
+            self.set_status_toast("Opened InPrivate tab (no history or cookies saved)", false, cx);
+        } else {
+            self.save_session();
+        }
         self.sync_mcp_hub();
         self.push_trace(
             tab_id,
@@ -3098,17 +3161,17 @@ impl BrowserApp {
     }
 
     fn switch_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab_id == tab_id {
+        if self.active_tab_id == tab_id || !self.tabs.iter().any(|tab| tab.id == tab_id) {
             return;
         }
         self.active_tab_id = tab_id;
         if let Some(tab) = self.active_tab().cloned() {
-            if tab.webview_created {
+            if !tab.is_new_tab() {
                 if let Some(host) = &self.webview_host {
                     host.set_active_tab(tab_id);
                 }
             }
-            self.sync_url_input_for_tab(&tab, window, cx);
+            self.reset_address_for_active_tab(window, cx);
             if let Some(tool) = tab
                 .selected_tool
                 .as_ref()
@@ -3156,9 +3219,7 @@ impl BrowserApp {
                 *tab = TabState::new(fresh_id, NEW_TAB_URL.to_string());
                 self.active_tab_id = fresh_id;
             }
-            self.url_input.update(cx, |s, cx| {
-                s.set_value(String::new(), window, cx);
-            });
+            self.reset_address_for_active_tab(window, cx);
             self.sync_viewport_visibility();
             self.save_session();
             self.sync_mcp_hub();
@@ -3432,6 +3493,10 @@ impl BrowserApp {
     }
 
     fn export_report(&mut self, as_json: bool, cx: &mut Context<Self>) {
+        if tab_is_inprivate(&self.tabs, self.active_tab_id) != Some(false) {
+            self.set_status_toast("Reports are unavailable in InPrivate tabs.", true, cx);
+            return;
+        }
         let report = self.build_current_report();
         let reports_dir = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
@@ -4758,7 +4823,13 @@ impl BrowserApp {
             .tabs
             .iter()
             .find(|t| t.id == tab_id)
-            .map(|t| truncate_str(&t.title, 40))
+            .map(|t| {
+                if t.is_inprivate {
+                    "InPrivate".into()
+                } else {
+                    truncate_str(&t.title, 40)
+                }
+            })
             .unwrap_or_default();
         let action = if reload {
             "mcpbrowser reloaded it."
@@ -5780,6 +5851,16 @@ impl BrowserApp {
                     tab.ready = true;
                 }
             }
+            HostEvent::TabCreationFailed { tab_id, message } => {
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.webview_created = false;
+                    tab.ready = false;
+                    tab.loading = false;
+                    tab.creation_error = Some(format!("{message}. Press F5 to retry."));
+                    self.push_trace(tab_id, TraceKind::Error, message, None);
+                    self.sync_mcp_hub();
+                }
+            }
             HostEvent::NavigationStarting { tab_id, url } => {
                 self.cancel_pending_approvals_for_tab(
                     tab_id,
@@ -5797,10 +5878,8 @@ impl BrowserApp {
                     tab.in_flight_call_id = None;
                 }
                 self.sync_taskbar_attention(false);
-                if tab_id == self.active_tab_id {
-                    self.url_input.update(cx, |s, cx| {
-                        s.set_value(url.clone(), window, cx);
-                    });
+                if tab_id == self.active_tab_id && !self.omnibox.defer_url_change() {
+                    self.reset_address_for_active_tab(window, cx);
                 }
                 self.sync_mcp_hub();
             }
@@ -5852,10 +5931,8 @@ impl BrowserApp {
                         tab.origin = new_origin;
                     }
                 }
-                if tab_id == self.active_tab_id {
-                    self.url_input.update(cx, |s, cx| {
-                        s.set_value(url, window, cx);
-                    });
+                if tab_id == self.active_tab_id && !self.omnibox.defer_url_change() {
+                    self.reset_address_for_active_tab(window, cx);
                 }
                 self.save_session();
                 if scope_changed {
@@ -6000,15 +6077,15 @@ impl BrowserApp {
                             state,
                         },
                     );
-                    if self.downloads.len() > 25 {
-                        self.downloads.truncate(25);
-                    }
                 }
+                trim_downloads(&mut self.downloads);
                 if is_new {
                     self.downloads_open = true;
                     self.set_status_toast(format!("Downloading {filename}..."), false, cx);
                 } else if state == DownloadState::Completed {
                     self.set_status_toast(format!("Downloaded {filename}"), false, cx);
+                } else if state == DownloadState::Interrupted {
+                    self.set_status_toast(format!("Download interrupted: {filename}"), true, cx);
                 }
             }
             HostEvent::ContextMenuAction { tab_id, action } => {
@@ -6044,16 +6121,7 @@ impl BrowserApp {
                 source_tab_id,
                 url,
             } => {
-                let is_inprivate = self
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == source_tab_id)
-                    .is_some_and(|t| t.is_inprivate);
-                if is_inprivate {
-                    self.open_inprivate_tab(url, window, cx);
-                } else {
-                    self.open_new_tab(url, window, cx);
-                }
+                self.open_child_tab(source_tab_id, url, window, cx);
                 return;
             }
             HostEvent::CdpResult {
@@ -6119,6 +6187,13 @@ impl BrowserApp {
                 self.handle_process_failure(tab_id, kind, exit_code, cx);
             }
             HostEvent::TabError { tab_id, message } => {
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.loading = false;
+                    if self.active_tab_id == tab_id {
+                        self.set_status_toast(message.clone(), true, cx);
+                    }
+                    self.sync_mcp_hub();
+                }
                 self.push_trace(tab_id, TraceKind::Error, message, None);
             }
             HostEvent::BridgeMessage { tab_id, message } => {
@@ -6241,15 +6316,18 @@ impl BrowserApp {
     }
 
     fn open_favorites_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(private) = tab_is_inprivate(&self.tabs, self.active_tab_id) else {
+            return;
+        };
         if let Some(id) = self
             .tabs
             .iter()
-            .find(|t| !t.is_inprivate && self.is_favorites_tab(t))
+            .find(|t| t.is_inprivate == private && self.is_favorites_tab(t))
             .map(|t| t.id)
         {
             self.switch_tab(id, window, cx);
         } else {
-            self.open_new_tab(favorites::FAVORITES_ALIAS.to_string(), window, cx);
+            self.open_tab(favorites::FAVORITES_ALIAS.to_string(), private, window, cx);
         }
     }
 
@@ -6326,7 +6404,7 @@ impl BrowserApp {
                             request_id,
                             Ok(serde_json::json!({ "opened": url, "title": title, "newTab": true })),
                         );
-                        self.open_new_tab(url, window, cx);
+                        self.open_child_tab(tab_id, url, window, cx);
                     }
                     None => self.reply_internal(
                         tab_id,
@@ -6997,26 +7075,27 @@ impl BrowserApp {
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.switch_tab(id, window, cx);
                                         }))
-                                        .child(if let Some(fav) = favicon {
+                                        .when(inprivate, |d| {
+                                            d.child(
+                                                Icon::new(IconName::EyeOff)
+                                                    .size(px(12.0))
+                                                    .text_color(theme.primary),
+                                            )
+                                        })
+                                        .when_some(favicon.clone(), |d, fav| d.child(
                                             img(fav)
                                                 .size(px(13.0))
-                                                .rounded_sm()
-                                                .into_any_element()
-                                        } else if inprivate {
-                                            Icon::new(IconName::EyeOff)
-                                                .size(px(12.0))
-                                                .text_color(theme.primary)
-                                                .into_any_element()
-                                        } else {
+                                                .rounded_sm(),
+                                        ))
+                                        .when(favicon.is_none() && !inprivate, |d| d.child(
                                             Icon::new(IconName::Globe)
                                                 .size(px(12.0))
                                                 .text_color(if is_active {
                                                     theme.primary
                                                 } else {
                                                     theme.muted_foreground
-                                                })
-                                                .into_any_element()
-                                        })
+                                                }),
+                                        ))
                                         .when(!pinned, |this| this.child(title))
                                         .when(playing_audio || muted, |this| {
                                             this.child(
@@ -7290,9 +7369,9 @@ impl BrowserApp {
                                                 m = m.item(
                                                     PopupMenuItem::new(eng.label())
                                                         .checked(engine == eng)
-                                                        .on_click(move |_, _, cx| {
+                                                        .on_click(move |_, window, cx| {
                                                             e.update(cx, |this, cx| {
-                                                                this.set_search_engine(eng, cx);
+                                                                this.set_search_engine(eng, window, cx);
                                                             });
                                                         }),
                                                 );
@@ -7545,14 +7624,16 @@ impl BrowserApp {
                                         .flex_wrap()
                                         .gap_2()
                                         .children(recent_closed.into_iter().enumerate().map(|(ix, closed)| {
-                                            let nav = closed.url.clone();
                                             Button::new(SharedString::from(format!("ntp-closed-{ix}")))
                                                 .xsmall()
                                                 .outline()
                                                 .icon(IconName::RotateCw)
                                                 .label(truncate_str(&closed.title, 26))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.navigate_active_to(&nav, window, cx);
+                                                    if let Some(index) = this.closed_tabs.iter().rposition(|t| t == &closed) {
+                                                        let item = this.closed_tabs.remove(index);
+                                                        this.restore_closed_tab(item, true, window, cx);
+                                                    }
                                                 }))
                                         })),
                                 ),
@@ -7762,10 +7843,8 @@ impl BrowserApp {
                             .ghost()
                             .icon(IconName::RotateCw)
                             .tooltip("Reload")
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                if let Some(host) = &this.webview_host {
-                                    host.reload(active_id);
-                                }
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.handle_shortcut(BrowserShortcut::Reload, window, cx);
                             })),
                     ),
             )
@@ -8179,17 +8258,21 @@ impl BrowserApp {
             .border_color(theme.border)
             .child(
                 div()
+                    .id("downloads-scroll")
                     .flex()
+                    .flex_1()
                     .items_center()
                     .flex_wrap()
                     .gap_2()
                     .min_w_0()
+                    .max_h(px(120.0))
+                    .overflow_y_scroll()
                     .child(
                         div()
                             .text_xs()
                             .font_semibold()
                             .text_color(theme.muted_foreground)
-                            .child("DOWNLOADS"),
+                            .child(format!("Downloads ({})", items.len())),
                     )
                     .when(items.is_empty(), |d| {
                         d.child(
@@ -8199,7 +8282,7 @@ impl BrowserApp {
                                 .child("No downloads in this session yet."),
                         )
                     })
-                    .children(items.into_iter().take(5).enumerate().map(|(ix, dl)| {
+                    .children(items.into_iter().map(|dl| {
                         let open_path = dl.path.clone();
                         let reveal_path = dl.path.clone();
                         let delete_id = dl.id.clone();
@@ -8208,7 +8291,8 @@ impl BrowserApp {
                             DownloadState::Interrupted => "Interrupted".to_string(),
                             DownloadState::InProgress => {
                                 if dl.total_bytes > 0 {
-                                    let pct = ((dl.received_bytes * 100) / dl.total_bytes).clamp(0, 100);
+                                    let pct = ((dl.received_bytes as i128 * 100) / dl.total_bytes as i128)
+                                        .clamp(0, 100);
                                     format!("{pct}%")
                                 } else {
                                     format!("{} KB", dl.received_bytes / 1024)
@@ -8243,16 +8327,17 @@ impl BrowserApp {
                             )
                             .when(dl.state == DownloadState::Completed, |d| {
                                 d.child(
-                                    Button::new(SharedString::from(format!("dl-open-{ix}")))
+                                    Button::new(SharedString::from(format!("dl-open-{}", dl.id)))
                                         .xsmall()
                                         .ghost()
                                         .label("Open")
+                                        .tooltip(dl.filename.clone())
                                         .on_click(move |_, _, _| {
                                             Self::open_download_file(&open_path);
                                         }),
                                 )
                                 .child(
-                                    Button::new(SharedString::from(format!("dl-folder-{ix}")))
+                                    Button::new(SharedString::from(format!("dl-folder-{}", dl.id)))
                                         .xsmall()
                                         .ghost()
                                         .icon(IconName::FolderOpen)
@@ -8264,7 +8349,7 @@ impl BrowserApp {
                             })
                             .when(dl.state != DownloadState::InProgress, |d| {
                                 d.child(
-                                    Button::new(SharedString::from(format!("dl-delete-{ix}")))
+                                    Button::new(SharedString::from(format!("dl-delete-{}", dl.id)))
                                         .xsmall()
                                         .ghost()
                                         .icon(IconName::Trash)
@@ -8281,6 +8366,7 @@ impl BrowserApp {
                     .xsmall()
                     .ghost()
                     .icon(IconName::X)
+                    .tooltip("Close downloads (Ctrl+J)")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.downloads_open = false;
                         cx.notify();
@@ -11646,7 +11732,12 @@ impl BrowserApp {
 
     fn render_trace_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let report_notice = self.report_notice.clone();
+        let private = tab_is_inprivate(&self.tabs, self.active_tab_id) != Some(false);
+        let report_notice = if private {
+            Some("InPrivate tabs are excluded from traces and reports.".to_string())
+        } else {
+            self.report_notice.clone()
+        };
 
         div()
             .flex()
@@ -11673,6 +11764,7 @@ impl BrowserApp {
                             .gap_1()
                             .child(
                                 Button::new("btn-export-md")
+                                    .disabled(private)
                                     .xsmall()
                                     .outline()
                                     .icon(IconName::Download)
@@ -11683,6 +11775,7 @@ impl BrowserApp {
                             )
                             .child(
                                 Button::new("btn-export-json")
+                                    .disabled(private)
                                     .xsmall()
                                     .outline()
                                     .label("JSON")
@@ -11692,11 +11785,15 @@ impl BrowserApp {
                             )
                             .child(
                                 Button::new("btn-copy-report")
+                                    .disabled(private)
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::Copy)
                                     .tooltip("Copy Markdown Report")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        if tab_is_inprivate(&this.tabs, this.active_tab_id) != Some(false) {
+                                            return;
+                                        }
                                         let md = this.build_current_report().to_markdown();
                                         cx.write_to_clipboard(ClipboardItem::new_string(md));
                                         this.report_notice =
@@ -11721,7 +11818,11 @@ impl BrowserApp {
                     ),
             )
             .when_some(report_notice, |d, note| {
-                d.child(div().text_xs().text_color(theme.success).child(note))
+                d.child(div().text_xs().text_color(if private {
+                    theme.muted_foreground
+                } else {
+                    theme.success
+                }).child(note))
             })
             .child(
                 div()
@@ -12115,9 +12216,9 @@ impl BrowserApp {
                                     TabBar::new("set-search-engine-tabs")
                                         .segmented()
                                         .selected_index(engine_idx)
-                                        .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                                        .on_click(cx.listener(|this, idx: &usize, window, cx| {
                                             if let Some(&eng) = SearchEngine::ALL.get(*idx) {
-                                                this.set_search_engine(eng, cx);
+                                                this.set_search_engine(eng, window, cx);
                                             }
                                         }))
                                         .children(
@@ -14417,7 +14518,9 @@ impl Render for BrowserApp {
         }
         let theme = cx.theme().clone();
         let webview_host = self.webview_host.clone();
-        let host_error = self.host_error.clone();
+        let host_error = self.host_error.clone().or_else(|| {
+            self.active_tab().and_then(|tab| tab.creation_error.clone())
+        });
         let env_ready = self.env_ready;
 
         let is_new_tab = self.active_tab_is_new_tab();
@@ -14980,6 +15083,96 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn reopened_pinned_tab_goes_back_in_the_pinned_group() {
+        let mut tabs = vec![
+            TabState::new(TabId(1), "https://first.test".into()),
+            TabState::new(TabId(2), NEW_TAB_URL.into()),
+            TabState::new(TabId(3), "https://reopened.test".into()),
+        ];
+        tabs[0].pinned = true;
+        let closed = ClosedTab {
+            url: tabs[2].url.clone(),
+            title: "Reopened".into(),
+            pinned: true,
+        };
+        restore_tab_details(&mut tabs, TabId(3), closed);
+        assert_eq!(tabs.iter().map(|t| t.id.0).collect::<Vec<_>>(), [1, 3, 2]);
+        assert_eq!(tabs[1].title, "Reopened");
+        assert!(tabs[1].pinned);
+    }
+
+    #[::core::prelude::v1::test]
+    fn downloads_keep_active_transfers_even_after_many_newer_files() {
+        let mut items: Vec<_> = (0..30).map(|id| DownloadItem {
+            id: id.to_string(),
+            filename: "file".into(),
+            path: String::new(),
+            received_bytes: 0,
+            total_bytes: 0,
+            state: DownloadState::Completed,
+        }).collect();
+        items[29].state = DownloadState::InProgress;
+        trim_downloads(&mut items);
+        assert_eq!(items.len(), 26);
+        assert_eq!(items[24].id, "24");
+        assert_eq!(items[25].id, "29");
+        items[25].state = DownloadState::Interrupted;
+        trim_downloads(&mut items);
+        assert_eq!(items.len(), 25);
+    }
+
+    #[::core::prelude::v1::test]
+    fn omnibox_preserves_active_edits_and_never_submits_a_stale_row() {
+        let mut dropdown = OmniboxDropdown {
+            open: true,
+            editing: true,
+            typed: "intra".into(),
+            inline: Some(InlineCompletion {
+                text: "intranet".into(),
+                url: "http://intranet".into(),
+            }),
+            suggestions: vec![UrlSuggestion {
+                title: "Previous tab".into(),
+                url: "https://previous.test/".into(),
+            }],
+            selected: Some(0),
+            ..Default::default()
+        };
+        assert!(dropdown.defer_url_change());
+        assert!(dropdown.deferred_url_change);
+        assert_eq!(dropdown.submit_target("https://new.test/"), "https://new.test/");
+        assert_eq!(dropdown.submit_target("intranet"), "http://intranet");
+        dropdown.editing = false;
+        assert!(!dropdown.defer_url_change());
+    }
+
+    #[::core::prelude::v1::test]
+    fn child_tabs_inherit_source_privacy_and_late_events_never_become_regular() {
+        let regular = TabState::new(TabId(1), "https://regular.test".into());
+        let mut private = TabState::new(TabId(2), "https://private.test".into());
+        private.is_inprivate = true;
+        let mut tabs = vec![regular, private];
+        let mut traces = Vec::new();
+        let mut trace = |tabs: &[TabState], id, url: &str| {
+            record_tab_trace(
+                tabs,
+                &mut traces,
+                TraceEvent::new(id, TraceKind::Navigation, url, Some(serde_json::json!({ "url": url }))),
+            );
+        };
+        assert_eq!(tab_is_inprivate(&tabs, TabId(1)), Some(false));
+        assert_eq!(tab_is_inprivate(&tabs, TabId(2)), Some(true));
+        trace(&tabs, TabId(1), &tabs[0].url);
+        trace(&tabs, TabId(2), &tabs[1].url);
+        tabs.pop();
+        assert_eq!(tab_is_inprivate(&tabs, TabId(2)), None);
+        trace(&tabs, TabId(2), "https://private.test/late");
+        let exported = serde_json::to_string(&traces).unwrap();
+        assert!(exported.contains("regular.test"));
+        assert!(!exported.contains("private.test"));
+    }
+
+    #[::core::prelude::v1::test]
     fn startup_selects_search_with_canvas_second_when_no_page_is_open() {
         for saved in [
             SavedSession::default(),
@@ -14992,7 +15185,7 @@ mod tests {
                 active_index: 0,
             },
         ] {
-            let (tabs, active) = startup_tabs(saved, "");
+            let (tabs, active) = startup_tabs(saved, "", "");
             assert_eq!(tabs.len(), 2);
             assert_eq!(active, 0);
             assert_eq!(tabs[0].id, TabId(1));
@@ -15014,7 +15207,7 @@ mod tests {
             tabs: vec![favorites, saved_tab(""), saved_tab("https://example.org/")],
             active_index: 2,
         };
-        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:5123/");
+        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:5123/", "");
         assert_eq!(tabs.len(), 2);
         assert_eq!(active, 1);
         assert_eq!(tabs[0].url, "http://127.0.0.1:5123/favorites");
@@ -15031,11 +15224,28 @@ mod tests {
                 tabs: urls.iter().map(|url| saved_tab(url)).collect(),
                 active_index: urls.len() - 1,
             };
-            let (tabs, active) = startup_tabs(saved, "");
+            let (tabs, active) = startup_tabs(saved, "", "");
             assert_eq!(tabs.len(), urls.len());
             assert_eq!(active, urls.len() - 1);
             assert_eq!(tabs[active].url, CANVAS_URL);
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn playground_reopens_on_the_new_port_without_remapping_other_local_servers() {
+        let old = "http://127.0.0.1:1234/";
+        let new = "http://127.0.0.1:2345/";
+        let other = "http://127.0.0.1:12345/";
+        let alias = playground_server::persistent_url(old, old);
+        assert_eq!(alias, playground_server::PLAYGROUND_ALIAS);
+        assert_eq!(playground_server::persistent_url(other, old), other);
+        let saved = SavedSession {
+            tabs: vec![saved_tab(other), saved_tab(alias)],
+            active_index: 1,
+        };
+        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:3456/", new);
+        assert_eq!(tabs[0].url, other);
+        assert_eq!(tabs[active].url, new);
     }
 
     #[::core::prelude::v1::test]
