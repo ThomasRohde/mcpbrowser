@@ -8,9 +8,19 @@ From the repository root with Node 24 or newer, run `node tests/canvas/server.mj
 
 ![Start writing, sketch, import data or choose an illustrated example](screenshots/gallery.png)
 
+## Open a link
+
+Links to examples and saved documents open in **Preview**. Visiting the app without a fragment resumes the last saved canvas. Blank canvases and recovered drafts go straight to editing. Choosing a canvas from the file menu or an example from the in-app gallery also opens the editor.
+
+![An interactive ferry budget in link preview](screenshots/link-preview.png)
+
+- Try [The island line](http://127.0.0.1:4178/canvas/#example=ferry). Move the fare slider. **Reset** brings back the original inputs. **Export** downloads the current result. The example URL stays shareable and opens with the original inputs for each reader.
+- Choose **Edit a copy** to keep an example or a scenario with changed inputs. For a saved document with unchanged inputs, **Edit** opens the original. Press **E** outside a form field for the same action. Use the eye button or the Preview command to return to preview.
+- Links with `#doc=` work only in the browser profile that owns the document. Share the example link, an exported HTML file or the editable JSON instead. To skip preview, append `&mode=edit` to a document or example fragment, as in [this editor link](http://127.0.0.1:4178/canvas/#example=ferry&mode=edit).
+
 ## Try a handoff
 
-1. Open [The island line](http://127.0.0.1:4178/canvas/#example=ferry). Each example link creates an editable copy. The URL changes to the saved document ID.
+1. Open [The island line](http://127.0.0.1:4178/canvas/#example=ferry) and choose **Edit a copy**. The URL changes to the saved document ID.
 2. Select a July bar and ask a connected agent **Why does this month earn more than June? Show me the source rows and propose a caption.** The page waits for a tool call. It cannot initiate a chat.
 3. Choose **Review** and **Preview**. Try a different fare. Preview inputs are temporary. Accepting commits the proposed operations and resets those trial inputs.
 4. Set the fare to €11 on the saved page. Annual profit should rise from €122,110 to €214,000. Select that number and press **C**. Leave a question about higher port fees.
@@ -38,7 +48,7 @@ The alternate [Night trains artifact](examples/night-trains.json) came from two 
 
 The examples use fictional, simulated or synthetic material. All illustrations are embedded SVG images and all behavior lives in ordinary blocks.
 
-| Open a fresh local copy | Try it | Evidence |
+| Preview an example | Try it | Evidence |
 | --- | --- | --- |
 | [The island line](http://127.0.0.1:4178/canvas/#example=ferry) | Price a 72-seat ferry, change demand and examine every month’s capacity cap and costs. | [Budget](screenshots/ferry.png) |
 | [A second life](http://127.0.0.1:4178/canvas/#example=repair) | Follow the dependencies of a repair promise. Change the funding stage and compare against budget. | [Capability map](screenshots/repair.png) |

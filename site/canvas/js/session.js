@@ -1,5 +1,5 @@
-// The only writer. A revision combines the document id and its monotonically
-// increasing timestamp. Compare it before planning and again inside IndexedDB.
+// The only writer. Saved revisions combine id and monotonically increasing
+// timestamp. Temporary preview inputs have their own in-memory revision.
 import * as store from "./store.js";
 import {
   Tx, clone, contentOf, fromExport, migrate, migrateChange, newDoc, newId, rebaseInverse,
@@ -26,6 +26,8 @@ function observations(model, requested) {
 
 export class Session {
   doc = null;
+  example = null;
+  trial = null;
   pending = [];
   queue = Promise.resolve();
   onChange = () => {};
@@ -52,8 +54,39 @@ export class Session {
   }
 
   announce(id = this.doc.id) { this.channel?.postMessage({ docId: id }); }
-  get revision() { return revision(this.doc); }
+  get temporary() { return !!(this.example || this.trial); }
+  get revision() { return this.trial?.revision ?? revision(this.doc); }
   check(expected) { if (expected !== this.revision) throw conflict(); }
+
+  // A URL preview can explore an example or vary saved inputs without
+  // touching storage. Keep reads, validation and exports on the visible model.
+  tryInput(id, props) {
+    const doc = this.doc;
+    return this.run(() => {
+      if (doc.id !== this.doc.id) throw conflict();
+      const {doc: next} = prepare(this.doc, [{action:"update",id,props}]);
+      const original = this.trial?.original ?? this.doc;
+      this.trial = {original,revision:newId("trial")};
+      this.doc = next;
+      this.onChange({previous:doc});
+    });
+  }
+
+  resetInputs() {
+    return this.run(() => {
+      if (!this.trial) return;
+      const previous = this.doc;
+      this.doc = this.trial.original;
+      this.trial = null;
+      this.onChange({previous});
+    });
+  }
+
+  requireSaved() {
+    if (this.temporary) throw Object.assign(Error("This is an unsaved preview."), {
+      code:"preview", recover:"Call canvas_open with the current id to edit a local copy with these inputs. Use the returned revision.",
+    });
+  }
 
   async guard(fn) {
     try { return await fn(); }
@@ -74,21 +107,22 @@ export class Session {
     this.pending = await store.listProposals(latest.id);
     if (latest.updatedAt !== old.updatedAt) {
       this.doc = migrate(latest);
+      if (this.trial) this.onMessage("Saved canvas changed in another tab. Preview inputs reset.");
+      this.trial = null;
       this.onChange({ remote: true, previous: old });
     } else this.onChange({ library: true });
   }
 
-  start(id) { return this.run(() => this.startNow(id)); }
-  async startNow(id) {
+  async startNow(preview = false) {
     const list = await store.listDocs();
-    for (const item of list.sort((a,b)=>Number(b.id===id)-Number(a.id===id))) {
-      try { return await this.openNow(item.id); }
+    for (const item of list) {
+      try { return await this.openNow(item.id, preview); }
       catch (err) { if (err.code !== "incompatible") throw err; }
     }
     return this.createNow();
   }
 
-  async openNow(id) {
+  async openNow(id, preview = false) {
     const stored = await store.getDoc(id);
     let d;
     try { d = migrate(stored); }
@@ -97,10 +131,31 @@ export class Session {
       throw Object.assign(Error("Could not open this canvas. The original is unchanged."),{code:"incompatible"});
     }
     if (!d) throw Error("No saved canvas with that id in this browser.");
-    this.pending = await store.listProposals(id);
+    return this.show(d, await store.listProposals(id), preview);
+  }
+
+  show(d, pending, preview, example = null) {
+    this.example = example;
+    this.trial = null;
+    this.pending = pending;
     this.doc = d;
-    this.onChange({ opened: true });
-    return { id, title: d.title, revision: this.revision, elements: d.blocks.length };
+    this.onChange({ opened: true, preview });
+    return { id:d.id, title: d.title, revision: this.revision, elements: d.blocks.length };
+  }
+
+  openLink({id, example, preview}) {
+    return this.run(async () => {
+      if (example && preview) return this.show({...newDoc(),...fromExport(example)}, [], true, example.id);
+      if (example) return this.createNow(null,example);
+      if (id) return this.openNow(id,preview);
+      return this.startNow(preview);
+    });
+  }
+
+  editCopyNow() {
+    if (!this.temporary) throw conflict();
+    const title = this.doc.title + (this.example ? "" : " copy");
+    return this.createNow(title,{...contentOf(this.doc),title});
   }
 
   open(id) { return this.run(() => this.openNow(id)); }
@@ -117,6 +172,7 @@ export class Session {
 
   remove(expected) {
     return this.run(() => this.guard(async () => {
+      this.requireSaved();
       this.check(expected);
       await store.deleteDoc(this.doc.id, this.doc.updatedAt);
       this.announce();
@@ -173,6 +229,7 @@ export class Session {
     return this.run(() => this.guard(async () => {
       if (docId !== this.doc.id) throw conflict();
       if (actor === "agent" || options.revision) this.check(options.revision);
+      if (mode !== "validate") this.requireSaved();
       if (!["validate","propose","apply"].includes(mode)) throw Error("Mode must be apply, validate or propose.");
       const tx = prepare(this.doc, operations, actor);
       const label = String(options.summary || summary(tx)).slice(0, 180);
@@ -213,6 +270,7 @@ export class Session {
   review(id, accept) {
     return this.run(() => this.guard(async () => {
       if (accept) {
+        this.requireSaved();
         const { item, tx } = this.preview(id);
         return this.save(tx, { actor: "agent", tool: "proposal", proposalId: id, summary: item.summary });
       }
@@ -231,6 +289,7 @@ export class Session {
   step(kind, { seq, actor = "user", revision: expected, signal } = {}) {
     const id = this.doc.id;
     return this.run(() => this.guard(async () => {
+      this.requireSaved();
       if (id !== this.doc.id) throw conflict();
       if (actor === "agent" || expected) this.check(expected);
       if (actor === "agent" && this.reviewOnly) throw Error("The author has restricted changes to proposals. Ask them to change history.");
@@ -272,6 +331,7 @@ export class Session {
 
   snapshot(name, expected = this.revision) {
     return this.run(() => this.guard(async () => {
+      this.requireSaved();
       this.check(expected);
       const s = {
         version: 2, id: newId("s"), docId: this.doc.id,
@@ -293,6 +353,7 @@ export class Session {
 
   restore(id, expected) {
     return this.run(() => this.guard(async () => {
+      this.requireSaved();
       this.check(expected);
       const tx = new Tx(clone(this.doc));
       tx.apply({ op: "replace", value: await this.snapshotContent(id) });

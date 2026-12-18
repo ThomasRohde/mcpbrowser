@@ -75,6 +75,7 @@ test("from a blank page, write and format, compose, group, copy and navigate",as
   await p.reload();
   await expect(p.locator(".cv-root > section")).toHaveCount(4);
   await expect(p.locator("#page strong")).toHaveCount(3);
+  await click(p,"Edit");
   await block(p,"text").click();
   await p.keyboard.press("f");
   await expect(p.locator("#top")).toBeHidden();
@@ -133,6 +134,7 @@ test("draw a rough layout, mark an empty region, return to its pin and insert th
   await expect(p.locator("[data-thread]")).toContainText("comparison");
   await click(p,"Close panel");
   await p.reload();
+  await click(p,"Edit");
   await click(p,"Show note 1");
   await expect(p.locator(".region")).toBeVisible();
   await click(p,"Close panel");
@@ -171,6 +173,9 @@ test("each example fits a phone, deck has guided steps and desktop charts remain
   for (const {id,title} of GALLERY) {
     await p.goto("./#example="+id);
     await expect(p.locator("#title")).toHaveValue(title);
+    await expect(p.locator("body")).toHaveAttribute("data-mode","preview");
+    await expect(p.locator("#dock")).toBeHidden();
+    await expect(p.getByRole("button",{name:"Edit a copy"})).toBeVisible();
     await expect(p.locator("#page .cv-block").first()).toBeVisible();
     const overflow = await p.evaluate(()=>["html","#top","#stage","#page"].filter(s=>{
       const n = document.querySelector(s);
@@ -187,6 +192,7 @@ test("each example fits a phone, deck has guided steps and desktop charts remain
   await expect(p.locator("#present")).toContainText("2 / 4");
   await expect(p.locator(".cv-root > .cv-block:visible")).toHaveCount(1);
   await p.keyboard.press("Escape");
+  await expect(p.locator("body")).toHaveAttribute("data-mode","preview");
   await expect(p.locator(".cv-root > .cv-block:visible")).toHaveCount(4);
   await p.goto("./#example=signal");
   await expect(block(p,"inkRate")).toContainText("8.8%");
@@ -206,6 +212,7 @@ test("an inline draft survives reload, remains local until saved and Escape disc
   await expect(p.locator("#save")).toHaveText("Saved locally");
   await p.reload();
   await expect(editor(p)).toHaveCount(0);
+  await click(p,"Edit");
   await block(p,"text").dblclick();
   await editor(p).fill("Throw this away");
   await editor(p).press("Escape");
@@ -215,7 +222,7 @@ test("an inline draft survives reload, remains local until saved and Escape disc
 });
 
 test("resize uses pointer delta and ignores clicks, including captions and legends",async({page:p})=>{
-  await p.goto("./#example=ferry");
+  await p.goto("./#example=ferry&mode=edit");
   const chart=block(p,"cashflow");
   await chart.getByText("Monthly operating profit (€)").click();
   await chart.evaluate(n=>n.scrollIntoView({block:"center"}));
@@ -265,6 +272,7 @@ test("phone selection tools clear the dock and presentation preserves focus and 
   for (const [width,height] of [[390,844],[375,667],[650,768]]) {
     await p.setViewportSize({width,height});
     await p.goto("./#example=air");
+    await click(p,"Edit a copy");
     await block(p,"cover").click();
     const bar=await p.locator("#toolbar").boundingBox(),dock=await p.locator("#dock").boundingBox();
     expect(bar.y+bar.height).toBeLessThan(dock.y);
@@ -295,4 +303,97 @@ test("phone selection tools clear the dock and presentation preserves focus and 
   await expect(block(p,"profit")).toContainText("€214,000");
   await p.keyboard.press("Escape");
   await expect(p.locator("#top")).toBeVisible();
+});
+
+test("linked examples stay shareable, interactive and unsaved until Edit a copy",async({page:p,context})=>{
+  const link = "./#example=ferry";
+  await p.goto(link);
+  const fare = p.getByRole("slider",{name:"One-way fare"});
+  await expect(p.locator("#save")).toHaveText("Preview");
+  await expect(p).toHaveURL(/#example=ferry$/);
+  await p.keyboard.press("Tab");
+  await expect(p.getByRole("link",{name:"Skip to canvas"})).toBeFocused();
+  await p.keyboard.press("Enter");
+  await expect(p.locator("#stage")).toBeFocused();
+  await expect(p).toHaveURL(/#example=ferry$/);
+  await expect(p.locator("#title")).toBeDisabled();
+  await expect(p.locator("#append")).toBeHidden();
+  await block(p,"brief").dblclick();
+  await expect(editor(p)).toHaveCount(0);
+  await expect(p.locator("#toolbar")).toBeHidden();
+  await fare.press("ArrowRight");
+  await expect(block(p,"profit")).toContainText("€214,000");
+  expect(JSON.parse(await save(p,"Canvas JSON")).canvas.blocks.find(b=>b.id==="fare").props.value).toBe(11);
+  await click(p,"Reset preview inputs");
+  await expect(fare).toHaveValue("10");
+  await expect(block(p,"profit")).toContainText("€122,110");
+  await p.reload();
+  await expect(p).toHaveURL(/#example=ferry$/);
+  await click(p,"Canvases and files");
+  await expect(p.getByRole("button",{name:"Open The island line"})).toHaveCount(0);
+  await expect(p.getByRole("button",{name:"Delete canvas"})).toHaveCount(0);
+  await click(p,"Close");
+  await fare.press("ArrowRight");
+  await click(p,"Edit a copy");
+  await expect(p).toHaveURL(/#doc=c_/);
+  await expect(p.locator("#dock")).toBeVisible();
+  await expect(p.locator("#title")).toBeEnabled();
+  await expect(fare).toHaveValue("11");
+  const saved = p.url();
+  const other = await context.newPage();
+  await other.goto(saved);
+  await expect(other.locator("#save")).toHaveText("Preview");
+  await expect(block(other,"profit")).toContainText("€214,000");
+  await other.goto(link);
+  await expect(block(other,"profit")).toContainText("€122,110");
+  await click(other,"Canvases and files");
+  await expect(other.getByRole("button",{name:"Open The island line"})).toHaveCount(1);
+});
+
+test("saved links and the last page open in preview, direct editing stays available",async({page:p})=>{
+  await click(p,"Open example The island line");
+  await expect(block(p,"profit")).toContainText("€122,110");
+  await expect(p.locator("#dock")).toBeVisible();
+  const url = p.url();
+  await p.reload();
+  await expect(p.locator("#save")).toHaveText("Preview");
+  await click(p,"Presentation (Ctrl+Enter)");
+  await p.getByRole("slider",{name:"One-way fare"}).press("ArrowRight");
+  await p.keyboard.press("Escape");
+  await expect(p.locator("body")).toHaveAttribute("data-mode","preview");
+  await expect(block(p,"profit")).toContainText("€214,000");
+  await click(p,"Edit a copy");
+  await expect(p).not.toHaveURL(url);
+  await expect(p.locator("#title")).toHaveValue("The island line copy");
+  await expect(block(p,"profit")).toContainText("€214,000");
+  await p.goto(url);
+  await expect(block(p,"profit")).toContainText("€122,110");
+  await p.keyboard.press("e");
+  await expect(p.locator("#dock")).toBeVisible();
+  await expect(p).toHaveURL(url);
+  await click(p,"Preview");
+  await expect(p.locator("#dock")).toBeHidden();
+  await click(p,"Edit");
+  await expect(p.locator("#dock")).toBeVisible();
+  await p.goto("./");
+  await expect(p.locator("#title")).toHaveValue("The island line copy");
+  await expect(p.locator("#save")).toHaveText("Preview");
+  await p.goto(url+"&mode=edit");
+  await expect(p.locator("#dock")).toBeVisible();
+  await expect(block(p,"profit")).toContainText("€122,110");
+  await p.reload();
+  await expect(p.locator("#dock")).toBeVisible();
+  await p.goto("./?mode=edit#example=waves");
+  await expect(p.locator("#title")).toHaveValue("The vanishing wave");
+  await expect(p.locator("#dock")).toBeVisible();
+});
+
+test("a missing local document never silently shows a different saved canvas",async({page:p})=>{
+  await click(p,"Open example The island line");
+  await expect(block(p,"profit")).toBeVisible();
+  await p.goto("about:blank");
+  await p.goto("./#doc=unavailable");
+  await expect(p.getByRole("status").filter({hasText:"No saved canvas"})).toBeVisible();
+  await expect(p.locator("#welcome")).toBeVisible();
+  await expect(block(p,"profit")).toHaveCount(0);
 });

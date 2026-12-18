@@ -1,6 +1,6 @@
 # Verifying WebMCP Canvas
 
-These results are for the branch served on loopback. The [deployed site](https://thomasrohde.github.io/mcpbrowser/canvas/) was the baseline. Production user data, the Pages deployment and the desktop browser binaries were left alone.
+These results are for the branch served on loopback. The [deployed site](https://thomasrohde.github.io/mcpbrowser/canvas/) was the baseline. The test scripts use isolated profiles and leave the deployed site and desktop browser binaries alone.
 
 ## Reproduce the checks
 
@@ -28,8 +28,8 @@ On Windows the browser suite uses installed Chrome by default. To repeat in Edge
 | Check | Observed result |
 | --- | --- |
 | Node 25.9.0 | 31 passed. Expressions, transactions, migrations, limits, reference remapping, the gallery, agent handoffs and public examples. |
-| Chrome | 54 Playwright tests passed. Direct editing, rendering, storage, the page tool contract, responsive layouts and offline files. |
-| Edge | The same 54 tests passed. |
+| Chrome | 59 Playwright tests passed. Link previews, direct editing, rendering, storage, the page tool contract, responsive layouts and offline files. |
+| Edge | The same 59 tests passed. |
 | MCP Browser and WebView2 | 11 tools discovered through the actual stdio bridge. Rebuilt all six examples from blank documents and completed the handoff below. |
 | ChatGPT in-app browser | Native discovery and invocation of page tools, round trip between UI and agent, proposal, selective revert, reopen, export and a separate chart selection test. |
 | Downloaded artifacts | All six gallery files and two agent handoffs opened offline via `file:`. All block counts matched the editable files, with no error blocks. The two handoffs responded to input changes. |
@@ -49,6 +49,10 @@ pwsh -NoProfile -File ./tests/canvas/native.ps1 -Journey
 Pass `-Exe` to choose another installed executable. The tested local binary matched the local distribution build and differed in size from the v1.11.0 release asset. Its SHA-256 was `F658BF830C283419300135425B9363BBC3A542114A26351C969AB219FA3B23ED`. The downloadable release binary was not separately exercised.
 
 The [runner](../../tests/canvas/native.ps1) starts a separate profile under the ignored test directory, approves only the preview origin in that profile and verifies the loopback listener’s owner. [The MCP client](../../tests/canvas/native.mjs) discovers and calls tools through the executable’s `--mcp-stdio-bridge`. With `-Journey`, Playwright drives the human actions and takes screenshots through a temporary loopback debugging port belonging to the isolated WebView2 child. Run that test in a trusted local environment. The default run closes that instance at the end. Profiles, screenshots and exports remain under `tests/canvas/output/native-*`.
+
+### Link preview
+
+The browser suite checks direct and same-tab links, the blank page, saved and unavailable IDs, draft recovery, opt-in editing, presentation return, export, original history and concurrent changes. The native WebView2 journey also opens a ferry link, changes the fare to €11 in preview and checks that WebMCP sees €214,000 profit while the library stays unchanged. Opening the temporary ID through WebMCP creates an editable copy with the same profit.
 
 ### One continuous handoff
 
@@ -80,6 +84,7 @@ The available browser identified itself as **ChatGPT in-app browser** (`iab`). I
 - Built a print-run model from a blank document, changed the heading, edited the brief directly and retrieved the selection and attribution. Proposed a break-even explanation. The preview showed 65 copies covering setup and €250 surplus at 100 copies.
 - Accepted, changed copies to 110 with the keyboard and observed €780 cost and €320 surplus. Reverting the earlier heading preserved the human brief, new quantity and accepted explanation. Reopening returned seven blocks and the same surplus. HTML export returned a populated file.
 - After refinement, selected **Search** on [the cover chart](http://127.0.0.1:4178/canvas/#example=signal) by keyboard. Context reported the Ink series, value 6 and original source row 1. Validating 150 opens in place of 90 returned rates of 10% and 7%. The revision remained unchanged. A single guide call returned both requested schemas and formula documentation.
+- Opened the ferry example by URL in the new preview. The UI and native WebMCP both reported €214,000 after a fare adjustment. **Reset** restored €122,110 and the initial revision. The example URL stayed the same and history stayed empty.
 
 The in-app browser was available to the main session. Fresh agent sessions could not access that same browser, so independent continuation used WebView2. The separate Windows ChatGPT application shell and its chat composer were not automated. No claim is made about other desktop versions or host permission prompts.
 

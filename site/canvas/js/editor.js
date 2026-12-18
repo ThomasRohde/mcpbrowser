@@ -223,6 +223,9 @@ function format(ui, token) {
 // A draft is private to the tab and is never part of a document, history,
 // export or agent read until committed. Recover only against identical input.
 const draftKey = docId => "canvas-draft-" + docId;
+export function hasDraft(id) {
+  try { return !!sessionStorage.getItem(draftKey(id)); } catch { return false; }
+}
 function forgetDraft(docId) {
   try { sessionStorage.removeItem(draftKey(docId)); } catch {}
 }
@@ -442,6 +445,12 @@ function shortcuts(ui,e) {
   if (ui.preview) { if (e.key === "Escape") ui.command("dismiss"); return; }
   const key = e.key.toLowerCase();
   const mod = e.ctrlKey || e.metaKey;
+  if (ui.mode === "preview") {
+    if (e.target.closest("input,textarea,select") || e.altKey) return;
+    if (mod && key === "enter") { e.preventDefault(); ui.command("present"); }
+    if (!mod && key === "e") { e.preventDefault(); ui.command("author"); }
+    return;
+  }
   if (ui.mode !== "edit" && key==="escape" && !e.target.closest("select")) {
     e.preventDefault();
     return ui.command("exit");
