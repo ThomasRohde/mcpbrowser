@@ -4,6 +4,12 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Choose where downloads are saved. In **Settings > General & Omnibox**, the **Download folder** row shows the current folder. Click **Change...** to pick a folder, or **Use default** to go back to the system Downloads folder. The system Downloads folder is the default.
+- A bin icon on each finished or failed download in the downloads bar. It moves the file to the Recycle Bin and removes it from the bar. You can restore the file from the Recycle Bin.
+
 ## [1.10.1] - 2026-12-18
 
 ### Changed

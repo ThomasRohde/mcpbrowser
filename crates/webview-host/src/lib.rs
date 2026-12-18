@@ -288,7 +288,14 @@ mod win {
         GetKeyState, SetFocus, VK_CONTROL, VK_F5, VK_F12, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT,
         VK_TAB,
     };
-    use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_NOPROGRESS, TBPF_PAUSED, TaskbarList};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use anyhow::bail;
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FOLDERID_Downloads, ITaskbarList3, KF_FLAG_DEFAULT, SHFILEOPSTRUCTW, SHFileOperationW,
+        SHGetKnownFolderPath, TBPF_NOPROGRESS, TBPF_PAUSED, TaskbarList,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, FLASHW_STOP,
         FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetCursorPos,
@@ -326,6 +333,8 @@ mod win {
         viewport_visible: bool,
         taskbar: Option<ITaskbarList3>,
         last_taskbar_attention: TaskbarAttention,
+        /// Folder for new downloads. `None` means the system Downloads folder.
+        download_folder: Option<PathBuf>,
         event_tx: mpsc::UnboundedSender<HostEvent>,
     }
 
@@ -360,6 +369,7 @@ mod win {
                 viewport_visible: true,
                 taskbar: None,
                 last_taskbar_attention: TaskbarAttention::None,
+                download_folder: None,
                 event_tx: event_tx.clone(),
             }));
 
@@ -921,6 +931,19 @@ mod win {
             }
         }
 
+        /// Save new downloads in `folder` for every tab, now and later.
+        /// `None` restores the system Downloads folder.
+        pub fn set_download_folder(&self, folder: Option<PathBuf>) {
+            let webviews: Vec<ICoreWebView2> = {
+                let mut guard = self.inner.borrow_mut();
+                guard.download_folder = folder.clone();
+                guard.tabs.values().map(|t| t.webview.clone()).collect()
+            };
+            for wv in webviews {
+                apply_webview_download_folder(&wv, folder.as_deref());
+            }
+        }
+
         /// Display a native Win32 popup menu anchored at physical client coordinates
         /// (or the current cursor position when `None`). Because Win32 popup menus use a
         /// top-level `#32768` HWND, they float cleanly above WebView2 child HWNDs without
@@ -1045,6 +1068,8 @@ mod win {
                 configure_webview(&webview);
                 let dark_mode = inner_cb.borrow().dark_mode;
                 apply_webview_color_scheme(&webview, dark_mode);
+                let download_folder = inner_cb.borrow().download_folder.clone();
+                apply_webview_download_folder(&webview, download_folder.as_deref());
                 attach_controller_events(inner_cb.clone(), tab_id, &controller);
                 attach_webview_events(inner_cb.clone(), tab_id, &webview, &env_for_menu);
 
@@ -1295,6 +1320,50 @@ mod win {
                 let _ = unsafe { profile.SetPreferredColorScheme(scheme) };
             }
         }
+    }
+
+    fn apply_webview_download_folder(webview: &ICoreWebView2, folder: Option<&Path>) {
+        let Some(folder) = folder
+            .map(Path::to_path_buf)
+            .or_else(system_downloads_folder)
+        else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&folder);
+        let folder = HSTRING::from(folder.to_string_lossy().as_ref());
+        if let Ok(wv13) = webview.cast::<ICoreWebView2_13>() {
+            if let Ok(profile) = unsafe { wv13.Profile() } {
+                let _ = unsafe { profile.SetDefaultDownloadFolderPath(PCWSTR(folder.as_ptr())) };
+            }
+        }
+    }
+
+    /// The user's Downloads folder (the Windows known folder, so a moved folder is found too).
+    pub fn system_downloads_folder() -> Option<PathBuf> {
+        let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) }.ok()?;
+        let path = take_pwstr(raw);
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    }
+
+    /// Move a file to the Recycle Bin, so the user can restore it.
+    pub fn move_to_recycle_bin(path: &Path) -> Result<()> {
+        // pFrom must end with two NULs.
+        let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+        from.extend([0, 0]);
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(from.as_ptr()),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+            ..Default::default()
+        };
+        let code = unsafe { SHFileOperationW(&mut op) };
+        if code != 0 {
+            bail!("SHFileOperationW failed with code {code}");
+        }
+        if op.fAnyOperationsAborted.as_bool() {
+            bail!("the delete was cancelled");
+        }
+        Ok(())
     }
 
     fn attach_controller_events(
@@ -2204,7 +2273,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::WebViewHost;
+pub use win::{WebViewHost, move_to_recycle_bin, system_downloads_folder};
 
 #[cfg(all(test, windows))]
 mod tests {
