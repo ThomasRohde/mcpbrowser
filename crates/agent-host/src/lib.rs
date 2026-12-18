@@ -134,20 +134,37 @@ impl DirectApiConfig {
         anthropic::is_anthropic_base_url(&self.base_url)
     }
 
-    /// Resolve API key from config, falling back to `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`
-    /// or `OPENAI_API_KEY` depending on the base URL.
+    /// Editing the path on the same origin keeps a key. Changing providers does not.
+    pub fn same_origin(first: &str, second: &str) -> bool {
+        let (Ok(a), Ok(b)) = (reqwest::Url::parse(first.trim()), reqwest::Url::parse(second.trim())) else {
+            return false;
+        };
+        matches!(a.scheme(), "http" | "https") && a.origin() == b.origin()
+    }
+
+    fn key_variable(base_url: &str) -> Option<&'static str> {
+        let url = reqwest::Url::parse(base_url.trim()).ok()?;
+        if url.scheme() != "https" || url.port().is_some()
+            || !url.username().is_empty() || url.password().is_some()
+        {
+            return None;
+        }
+        match url.host_str()? {
+            "api.anthropic.com" => Some("ANTHROPIC_API_KEY"),
+            "generativelanguage.googleapis.com" => Some("GEMINI_API_KEY"),
+            "api.openai.com" => Some("OPENAI_API_KEY"),
+            _ => None,
+        }
+    }
+
+    /// Unknown providers and local servers only get explicitly configured keys.
     pub fn effective_api_key(&self) -> Option<String> {
         let trimmed = self.api_key.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
-        if self.is_claude() {
-            std::env::var("ANTHROPIC_API_KEY").ok().filter(|s| !s.trim().is_empty())
-        } else if self.base_url.contains("generativelanguage.googleapis.com") {
-            std::env::var("GEMINI_API_KEY").ok().filter(|s| !s.trim().is_empty())
-        } else {
-            std::env::var("OPENAI_API_KEY").ok().filter(|s| !s.trim().is_empty())
-        }
+        std::env::var(Self::key_variable(&self.base_url)?).ok()
+            .map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
     }
 }
 
@@ -421,6 +438,10 @@ pub fn spawn_agent_session_with_preferences(
 ) -> Result<(AgentSessionHandle, mpsc::UnboundedReceiver<AgentEvent>)> {
     if kind == AgentKind::DirectApi {
         let config = direct_api.unwrap_or_default();
+        let url = reqwest::Url::parse(config.base_url.trim()).context("Check the Direct API base URL")?;
+        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+            anyhow::bail!("Use an HTTP or HTTPS base URL without embedded credentials.");
+        }
         if config.is_claude() {
             return anthropic::spawn_claude_api_session(config, mcp_hub);
         }
@@ -1408,6 +1429,7 @@ fn spawn_direct_api_session(
 
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(90))
             .build()
         {
@@ -1834,6 +1856,26 @@ pub fn resolve_cli_command(bin: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_keys_are_scoped_to_their_https_origin() {
+        let variable = DirectApiConfig::key_variable;
+        assert_eq!(variable("https://API.OPENAI.COM:443/v1"), Some("OPENAI_API_KEY"));
+        assert_eq!(variable("https://generativelanguage.googleapis.com/v1beta/openai"), Some("GEMINI_API_KEY"));
+        assert_eq!(variable("https://api.anthropic.com/v1"), Some("ANTHROPIC_API_KEY"));
+        for base in [
+            "http://localhost:11434/v1", "http://api.openai.com", "https://api.openai.com:8443",
+            "https://api.anthropic.com.example.org", "https://example.org/generativelanguage.googleapis.com",
+            "https://api.anthropic.com:443@example.org", "https://openrouter.ai/api/v1", "bad URL",
+        ] {
+            assert_eq!(variable(base), None, "{base}");
+        }
+        assert!(DirectApiConfig::same_origin("https://EXAMPLE.org/v1", "https://example.org/v2"));
+        assert!(!DirectApiConfig::same_origin("https://example.org/v1", "http://example.org/v1"));
+        assert!(!DirectApiConfig::same_origin("http://localhost:1", "http://localhost:2"));
+        let custom = DirectApiConfig { base_url: "http://localhost:1".into(), api_key: "explicit".into(), ..Default::default() };
+        assert_eq!(custom.effective_api_key().as_deref(), Some("explicit"));
+    }
 
     #[test]
     fn agent_kind_metadata() {

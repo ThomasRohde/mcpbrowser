@@ -642,6 +642,8 @@ pub struct BrowserApp {
     direct_url_input: Entity<InputState>,
     direct_model_input: Entity<InputState>,
     direct_key_input: Entity<InputState>,
+    direct_key_url: String,
+    direct_session_config: Option<agent_host::DirectApiConfig>,
     cookie_paste_input: Entity<TextareaState>,
     skill_editor_input: Entity<TextareaState>,
     site_skill_editor_input: Entity<TextareaState>,
@@ -910,8 +912,16 @@ impl BrowserApp {
         let direct_key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("Optional (falls back to ANTHROPIC_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY)")
+                .placeholder("Optional for local servers or configured provider keys")
                 .default_value(settings.direct_api.api_key.clone())
+        });
+
+        let direct_key_url = settings.direct_api.base_url.clone();
+        let direct_url_sub = cx.subscribe_in(&direct_url_input, window, |this, input, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                let url = input.read(cx).value().to_string();
+                this.clear_key_on_provider_change(&url, window, cx);
+            }
         });
 
         let cookie_paste_input = cx.new(|cx| {
@@ -1127,6 +1137,8 @@ impl BrowserApp {
             direct_url_input,
             direct_model_input,
             direct_key_input,
+            direct_key_url,
+            direct_session_config: None,
             cookie_paste_input,
             skill_editor_input,
             site_skill_editor_input,
@@ -1139,6 +1151,7 @@ impl BrowserApp {
             command_palette_open: false,
             omnibox: OmniboxDropdown::default(),
             _subscriptions: vec![
+                direct_url_sub,
                 url_sub,
                 url_edits_sub,
                 start_search_sub,
@@ -3417,10 +3430,22 @@ impl BrowserApp {
         }
     }
 
-    /// Fill the Direct API fields with the native Claude API preset and save them.
-    /// The API key field is left as is (empty falls back to `ANTHROPIC_API_KEY`).
+    fn clear_key_on_provider_change(
+        &mut self, to: &str, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !self.direct_key_input.read(cx).value().is_empty()
+            && !agent_host::DirectApiConfig::same_origin(&self.direct_key_url, to)
+        {
+            self.direct_key_input.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            self.set_status_toast("API key cleared for the new provider", false, cx);
+        }
+        self.direct_key_url = to.to_owned();
+    }
+
+    /// Programmatic field changes do not emit InputEvent::Change.
     fn apply_claude_direct_api_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let preset = agent_host::DirectApiConfig::claude();
+        self.clear_key_on_provider_change(&preset.base_url, window, cx);
         self.direct_url_input
             .update(cx, |s, cx| s.set_value(preset.base_url.clone(), window, cx));
         self.direct_model_input
@@ -5236,6 +5261,7 @@ impl BrowserApp {
     // --- Embedded Agent Session Control ---
 
     fn teardown_agent_session(&mut self, cancel_reason: &str) {
+        self.direct_session_config = None;
         self.agent_session_gen = self.agent_session_gen.wrapping_add(1);
         if let Some(handle) = self.agent_session.take() {
             handle.shutdown();
@@ -5310,6 +5336,7 @@ impl BrowserApp {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let custom_prof = self.custom_profile_from_inputs(cx);
         let direct_api = self.direct_api_from_inputs(cx);
+        self.direct_session_config = (kind == AgentKind::DirectApi).then(|| direct_api.clone());
         self.remember_session_pickers =
             kind != AgentKind::CustomAcp || self.settings.matches_custom_agent(&custom_prof);
         if !self.remember_session_pickers {
@@ -5449,6 +5476,12 @@ impl BrowserApp {
             cx,
         );
 
+        // Never send the next prompt to a previous provider after editing Settings.
+        if self.settings.selected_agent == AgentKind::DirectApi && self.agent_session.is_some()
+            && self.direct_session_config.as_ref() != Some(&self.direct_api_from_inputs(cx))
+        {
+            self.teardown_agent_session("Direct API settings changed");
+        }
         // Wait for the agent to confirm its model and effort before the first turn.
         if self.agent_connected_name.is_none() {
             self.queued_prompt = Some((id, trimmed));

@@ -40,19 +40,7 @@ not retry the same call; tell the user what you wanted to do.\n\
 
 /// True when `base_url` points at the Claude API, so the native Messages runner applies.
 pub fn is_anthropic_base_url(base_url: &str) -> bool {
-    let rest = base_url
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    host == "api.anthropic.com"
+    DirectApiConfig::key_variable(base_url) == Some("ANTHROPIC_API_KEY")
 }
 
 /// Messages endpoint for a base URL such as `https://api.anthropic.com`, `.../v1` or `.../v1/messages`.
@@ -637,6 +625,9 @@ pub(crate) fn spawn_claude_api_session(
     config: DirectApiConfig,
     mcp_hub: mcp_hub::McpHubHandle,
 ) -> anyhow::Result<(AgentSessionHandle, mpsc::UnboundedReceiver<AgentEvent>)> {
+    let api_key = config.effective_api_key().ok_or_else(|| anyhow::anyhow!(
+        "No Claude API key. Add it under Settings > Direct API Key, or set ANTHROPIC_API_KEY."
+    ))?;
     let endpoint = messages_endpoint(&config.base_url);
     let model = match config.model.trim() {
         "" => DEFAULT_CLAUDE_MODEL.to_string(),
@@ -654,6 +645,7 @@ pub(crate) fn spawn_claude_api_session(
         // No total timeout: a streamed answer can run for minutes. Guard the connection
         // and the gap between chunks instead.
         let client = match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(30))
             .read_timeout(Duration::from_secs(300))
             .build()
@@ -665,13 +657,6 @@ pub(crate) fn spawn_claude_api_session(
                 return;
             }
         };
-        let api_key = config.effective_api_key();
-        if api_key.is_none() {
-            let _ = ev_tx.send(AgentEvent::Error(
-                "No Claude API key. Add it under Settings > Direct API Key, or set ANTHROPIC_API_KEY."
-                    .to_string(),
-            ));
-        }
 
         let _ = ev_tx.send(AgentEvent::SessionReady {
             agent: AgentKind::DirectApi,
@@ -699,7 +684,7 @@ pub(crate) fn spawn_claude_api_session(
                 let msg = match run_step(
                     &client,
                     &endpoint,
-                    api_key.as_deref(),
+                    Some(&api_key),
                     &body,
                     &ev_tx,
                     &mut cmd_rx,
