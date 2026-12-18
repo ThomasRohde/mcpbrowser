@@ -176,8 +176,12 @@ async function createSnapshot(name) {
 
 async function restoreSnapshot(id, actor = "user") {
   const s = await store.getSnapshot(id);
-  if (!s || s.docId !== doc.id) throw new Error(`No snapshot '${id}' on this canvas.`);
-  return commit({ tool: "restore_snapshot", actor, summary: `restored snapshot '${s.name}'` }, (tx) => tx.apply({ op: "replace", value: s.canvas }));
+  if (!s) throw new Error(`No snapshot '${id}'.`);
+  return commit({ tool: "restore_snapshot", actor, summary: `restored snapshot '${s.name}'` }, (tx) => {
+    // Checked in the queue: another canvas may have been opened meanwhile.
+    if (s.docId !== tx.doc.id) throw new Error(`Snapshot '${id}' belongs to another canvas.`);
+    tx.apply({ op: "replace", value: s.canvas });
+  });
 }
 
 function importJson(data, actor = "user") {

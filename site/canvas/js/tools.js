@@ -208,8 +208,9 @@ export function buildTools(api) {
       annotations: RW,
       execute: async ({ operations, summary }) => {
         if (!Array.isArray(operations) || !operations.length) throw new Error("'operations' must be a non-empty array.");
-        const ids = [];
+        let ids = [];
         const r = await write("batch_apply", summary, (tx) => {
+          ids = []; // the builder can run again after a cross-tab retry
           operations.forEach((o, i) => {
             const fn = ACTIONS[o && o.action];
             if (!fn) throw new Error(`operations[${i}]: unknown action '${o && o.action}'.`);
