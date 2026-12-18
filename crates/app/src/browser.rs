@@ -938,7 +938,7 @@ impl BrowserApp {
         });
 
         let prompt_sub = cx.subscribe_in(&prompt_input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) && !this.settings_sheet_open {
                 this.send_agent_prompt(None, window, cx);
             }
         });
@@ -14050,7 +14050,18 @@ impl BrowserApp {
 }
 
 impl Render for BrowserApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The settings sheet covers the agent chat, so the hidden composer must not
+        // keep keyboard focus: typing or Enter there would send a prompt unseen.
+        if self.settings_sheet_open
+            && self
+                .prompt_input
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        {
+            self.root_focus.focus(window, cx);
+        }
         let theme = cx.theme().clone();
         let webview_host = self.webview_host.clone();
         let host_error = self.host_error.clone();
