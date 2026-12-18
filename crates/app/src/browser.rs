@@ -602,6 +602,7 @@ pub struct BrowserApp {
 
     profile_name: String,
     settings_path: PathBuf,
+    settings_save_failed: bool,
     history_path: PathBuf,
     session_path: PathBuf,
     chats_path: PathBuf,
@@ -1091,6 +1092,7 @@ impl BrowserApp {
             app_logo,
             profile_name,
             settings_path,
+            settings_save_failed: false,
             history_path,
             session_path,
             chats_path,
@@ -1237,8 +1239,16 @@ impl BrowserApp {
         app
     }
 
-    fn save_settings(&self) {
-        self.settings.save_to(&self.settings_path);
+    fn save_settings(&mut self) -> bool {
+        self.settings_save_failed = match self.settings.save_to(&self.settings_path) {
+            Ok(()) => false,
+            Err(error) => {
+                tracing::warn!(%error, "Settings could not be saved");
+                self.settings_saved_notice = None;
+                true
+            }
+        };
+        !self.settings_save_failed
     }
 
     fn set_approval_timeout_secs(&mut self, secs: u64, cx: &mut Context<Self>) {
@@ -1673,15 +1683,14 @@ impl BrowserApp {
 
     fn save_chat_history(&mut self) {
         self.chat_save_scheduled = false;
-        if let Some(parent) = self.chats_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let store = PersistedChats {
             active_entries: self.chat_entries.clone(),
             history: self.chat_history.clone(),
         };
         if let Ok(json) = serde_json::to_string(&store) {
-            let _ = std::fs::write(&self.chats_path, json);
+            if let Err(error) = storage::write_profile_file(&self.chats_path, json) {
+                tracing::warn!(%error, "Chat history could not be saved");
+            }
         }
     }
 
@@ -2066,7 +2075,11 @@ impl BrowserApp {
         }
         if let Some(pos) = self.settings.bookmarks.iter().position(|b| b.url == url) {
             let removed = self.settings.bookmarks.remove(pos);
-            self.save_settings();
+            if !self.save_settings() {
+                self.settings.bookmarks.insert(pos, removed);
+                cx.notify();
+                return;
+            }
             self.favorites_changed_elsewhere(cx);
             self.set_status_toast(format!("Removed bookmark · {}", removed.title), false, cx);
         } else {
@@ -2078,7 +2091,11 @@ impl BrowserApp {
             self.settings
                 .bookmarks
                 .push(Bookmark::new(title.clone(), url, None, true));
-            self.save_settings();
+            if !self.save_settings() {
+                self.settings.bookmarks.pop();
+                cx.notify();
+                return;
+            }
             self.favorites_changed_elsewhere(cx);
             self.set_status_toast(format!("Bookmarked · {title}"), false, cx);
         }
@@ -2535,13 +2552,19 @@ impl BrowserApp {
         if clean.is_empty() {
             return;
         }
-        let _ = std::fs::create_dir_all(storage::profile_dir(&clean));
         let default_path = AppSettings::default_path();
         let mut root_settings = AppSettings::load_from(&default_path);
         root_settings.active_profile = clean.clone();
-        root_settings.save_to(&default_path);
-        self.settings.active_profile = clean.clone();
-        self.save_settings();
+        if let Err(error) = std::fs::create_dir_all(storage::profile_dir(&clean))
+            .and_then(|_| root_settings.save_to(&default_path))
+        {
+            self.set_status_toast(format!("Couldn't select {clean}: {error}"), true, cx);
+            return;
+        }
+        // Keep the live Default settings in sync with the startup choice.
+        if self.settings_path == default_path {
+            self.settings.active_profile = clean.clone();
+        }
         self.set_status_toast(
             format!("Profile '{clean}' selected — restart mcpbrowser to switch WebView2 session"),
             false,
@@ -3471,7 +3494,10 @@ impl BrowserApp {
             }
         }
         self.settings.direct_api = self.direct_api_from_inputs(cx);
-        self.save_settings();
+        if !self.save_settings() {
+            cx.notify();
+            return;
+        }
         self.settings_saved_notice = Some("Settings saved".to_string());
         self.set_status_toast("Settings saved", false, cx);
     }
@@ -6274,7 +6300,7 @@ impl BrowserApp {
                 let result = if items.is_empty() {
                     Err("No favorites found in that file. Export bookmarks as HTML from the other browser and pick that file.".to_string())
                 } else {
-                    Ok(self.apply_favorites_import(&name, items, cx))
+                    self.apply_favorites_import(&name, items, cx)
                 };
                 self.reply_internal(tab_id, request_id, result);
             }
@@ -6300,8 +6326,13 @@ impl BrowserApp {
             "undo" => {
                 let result = match self.favorites_undo.pop() {
                     Some(previous) => {
-                        self.settings.bookmarks = previous;
-                        self.save_settings();
+                        let current = std::mem::replace(&mut self.settings.bookmarks, previous);
+                        if !self.save_settings() {
+                            self.favorites_undo.push(std::mem::replace(&mut self.settings.bookmarks, current));
+                            self.reply_internal(tab_id, request_id, Err("Could not save favorites. Try again.".into()));
+                            cx.notify();
+                            return;
+                        }
                         self.notify_favorites_changed(cx);
                         Ok(serde_json::json!({
                             "undone": true,
@@ -6323,16 +6354,28 @@ impl BrowserApp {
                     chrono::Utc::now(),
                 );
                 if matches!(&result, Ok(out) if out.changed) {
-                    self.favorites_undo.push(before);
-                    if self.favorites_undo.len() > FAVORITES_UNDO_LIMIT {
-                        self.favorites_undo.remove(0);
+                    if let Err(error) = self.commit_favorites(before, cx) {
+                        self.reply_internal(tab_id, request_id, Err(error));
+                        return;
                     }
-                    self.save_settings();
-                    self.notify_favorites_changed(cx);
                 }
                 self.reply_internal(tab_id, request_id, result.map(|o| o.result));
             }
         }
+    }
+
+    fn commit_favorites(&mut self, before: Vec<Bookmark>, cx: &mut Context<Self>) -> Result<(), String> {
+        if !self.save_settings() {
+            self.settings.bookmarks = before;
+            cx.notify();
+            return Err("Could not save favorites. Check profile permissions and free space.".into());
+        }
+        self.favorites_undo.push(before);
+        if self.favorites_undo.len() > FAVORITES_UNDO_LIMIT {
+            self.favorites_undo.remove(0);
+        }
+        self.notify_favorites_changed(cx);
+        Ok(())
     }
 
     /// Add imported favorites (skipping ones already present) as one undoable change.
@@ -6341,7 +6384,7 @@ impl BrowserApp {
         source_label: &str,
         items: Vec<edge_import::ImportedBookmark>,
         cx: &mut Context<Self>,
-    ) -> serde_json::Value {
+    ) -> Result<serde_json::Value, String> {
         let found = items.len();
         let before = self.settings.bookmarks.clone();
         let counts = favorites::merge_imported(
@@ -6357,14 +6400,9 @@ impl BrowserApp {
                 .collect(),
         );
         if counts.added > 0 {
-            self.favorites_undo.push(before);
-            if self.favorites_undo.len() > FAVORITES_UNDO_LIMIT {
-                self.favorites_undo.remove(0);
-            }
-            self.save_settings();
-            self.notify_favorites_changed(cx);
+            self.commit_favorites(before, cx)?;
         }
-        serde_json::json!({
+        Ok(serde_json::json!({
             "source": source_label,
             "found": found,
             "added": counts.added,
@@ -6372,7 +6410,7 @@ impl BrowserApp {
             "addedToBar": counts.on_bar,
             "total": self.settings.bookmarks.len(),
             "note": "undo_favorites_change removes this import again.",
-        })
+        }))
     }
 
     /// List the browser profiles on this PC that have favorites to import, with counts.
@@ -6442,7 +6480,7 @@ impl BrowserApp {
                 .await
                 .unwrap_or_else(|err| Err(format!("Import failed: {err}")));
             let _ = this.update(cx, |app, cx| {
-                let result = outcome.map(|(label, items)| app.apply_favorites_import(&label, items, cx));
+                let result = outcome.and_then(|(label, items)| app.apply_favorites_import(&label, items, cx));
                 app.reply_internal(tab_id, request_id, result);
             });
         })
@@ -13810,7 +13848,11 @@ impl BrowserApp {
             TabExposurePolicy::ActiveTabOnly => "Active Tab",
             TabExposurePolicy::AllTabsNamespaced => "All Tabs",
         };
-        let center_text = if let Some((msg, is_err)) = &self.status_toast {
+        let center_text = if self.settings.load_failed {
+            Some(("Can't read settings.json. Original kept. Repair the file and restart.".to_string(), true))
+        } else if self.settings_save_failed {
+            Some(("Settings not saved. Check profile permissions and free space.".to_string(), true))
+        } else if let Some((msg, is_err)) = &self.status_toast {
             Some((msg.clone(), *is_err))
         } else {
             self.last_action_summary

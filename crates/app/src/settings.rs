@@ -156,6 +156,9 @@ impl Default for AutoUpdateConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    /// Never replace an unreadable settings file with fallback defaults.
+    #[serde(skip)]
+    pub load_failed: bool,
     #[serde(default = "default_true")]
     pub dark_mode: bool,
     #[serde(default)]
@@ -274,6 +277,7 @@ fn default_agent_kind() -> AgentKind {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            load_failed: false,
             dark_mode: true,
             theme_preset: ThemePreset::default(),
             search_engine: SearchEngine::default(),
@@ -371,14 +375,16 @@ impl AppSettings {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(raw) => {
-                let mut s: Self = serde_json::from_str(&raw).unwrap_or_default();
-                s.ensure_bookmark_ids();
-                s
-            }
-            Err(_) => Self::default(),
-        }
+        let mut settings: Self = match std::fs::read(path) {
+            Ok(raw) => match serde_json::from_slice(&raw) {
+                Ok(settings) => settings,
+                Err(_) => return Self { load_failed: true, ..Self::default() },
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => return Self { load_failed: true, ..Self::default() },
+        };
+        settings.ensure_bookmark_ids();
+        settings
     }
 
     /// Give every bookmark a unique id (idempotent; fixes missing and duplicate ids).
@@ -400,13 +406,11 @@ impl AppSettings {
         changed
     }
 
-    pub fn save_to(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if self.load_failed {
+            return Err(std::io::Error::other("Could not read the original settings.json"));
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
-        }
+        storage::save_json(path, self)
     }
 }
 
@@ -415,17 +419,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unreadable_settings_are_not_overwritten_with_defaults() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let file = dir.join("settings.json");
+        let broken = r#"{"bookmarks":[{"title":"keep this"}"#;
+        storage::write_profile_file(&file, broken).unwrap();
+        let fallback = AppSettings::load_from(&file);
+        assert!(fallback.load_failed);
+        assert!(fallback.save_to(&file).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn active_profile_drives_theme_and_ignores_nested_profile_choices() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let path = |name: &str| dir.join(format!("{name}.json"));
         let mut root = AppSettings::default();
         root.active_profile = "Work".into();
         root.dark_mode = true;
-        root.save_to(&path("Default"));
+        root.save_to(&path("Default")).unwrap();
         let mut work = AppSettings::default();
         work.dark_mode = false;
         work.active_profile = "Another".into();
-        work.save_to(&path("Work"));
+        work.save_to(&path("Work")).unwrap();
         let (name, settings) = AppSettings::load_active(path);
         assert_eq!(name, "Work");
         assert_eq!(settings.active_profile, name);
@@ -454,7 +471,7 @@ mod tests {
             effort: "high".into(),
         }.selectors();
         assert!(settings.remember_agent_selectors(&copilot));
-        settings.save_to(&path);
+        settings.save_to(&path).unwrap();
         let mut restored = AppSettings::load_from(&path);
         assert_eq!(restored.selected_agent, AgentKind::GitHubCopilot);
         assert_eq!(restored.cached_agent_selectors(), copilot);
