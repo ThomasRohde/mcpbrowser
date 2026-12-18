@@ -73,8 +73,8 @@ export class StaleError extends Error {
 
 /**
  * Save a doc and append its change record in one transaction. Fails with
- * StaleError, and writes nothing, if the stored doc's updatedAt is no longer
- * `baseUpdatedAt`. `onSeq(seq, doc)` runs once the change has its sequence
+ * StaleError, and writes nothing, if the stored doc is gone or its updatedAt
+ * is no longer `baseUpdatedAt`. `onSeq(seq, doc)` runs once the change has its sequence
  * number, before the doc is written, so undo/redo stacks can reference it.
  */
 export async function commit(doc, change, baseUpdatedAt, onSeq) {
@@ -85,7 +85,8 @@ export async function commit(doc, change, baseUpdatedAt, onSeq) {
   const check = tx.objectStore("docs").get(doc.id);
   check.onsuccess = () => {
     const cur = check.result;
-    if (cur && cur.updatedAt !== baseUpdatedAt) {
+    // A missing doc was deleted in another tab: never recreate it here.
+    if (!cur || cur.updatedAt !== baseUpdatedAt) {
       stale = true;
       tx.abort();
       return;

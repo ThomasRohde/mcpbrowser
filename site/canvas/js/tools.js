@@ -265,9 +265,13 @@ export function buildTools(api) {
       },
       annotations: RW,
       execute: async ({ reset, ...patch }) => {
-        const base = reset ? {} : api.doc().theme;
-        const theme = normalizeTheme({ ...base, ...patch });
-        const r = await write("set_theme", null, (tx) => tx.apply({ op: "meta", key: "theme", value: theme }));
+        normalizeTheme({ ...api.doc().theme, ...patch }); // fail fast on bad input
+        let theme;
+        // Merge inside the transaction, so concurrent patches build on each other.
+        const r = await write("set_theme", null, (tx) => {
+          theme = normalizeTheme({ ...(reset ? {} : tx.doc.theme), ...patch });
+          tx.apply({ op: "meta", key: "theme", value: theme });
+        });
         return { ...r, theme };
       },
     },

@@ -358,6 +358,16 @@ channel?.addEventListener("message", (e) => {
       if (d) {
         doc = d;
         render();
+      } else {
+        // Deleted in another tab: move to another canvas, or start a new one.
+        const rest = await store.listDocs();
+        if (rest.length) await open(rest[0].id);
+        else {
+          const fresh = newDoc("Untitled canvas");
+          await store.putDoc(fresh);
+          await open(fresh.id);
+        }
+        toast("That canvas was deleted in another tab.");
       }
     }
     await refreshPanel();
