@@ -471,6 +471,26 @@ struct RunnerField {
     _edit: Option<Subscription>,
 }
 
+/// Kept only in memory while another tab is active. Preserve the controls and
+/// raw JSON, since an in-progress edit may not be valid tool arguments yet.
+struct RunnerDraft {
+    tool: ToolDescriptor,
+    mode: RunnerMode,
+    json: String,
+    fields: Vec<RunnerField>,
+    error: Option<String>,
+}
+
+impl RunnerDraft {
+    fn take_for(
+        drafts: &mut HashMap<TabId, Self>,
+        tab_id: TabId,
+        tool: &ToolDescriptor,
+    ) -> Option<Self> {
+        drafts.remove(&tab_id).filter(|draft| &draft.tool == tool)
+    }
+}
+
 impl RunnerField {
     fn new(
         field: Field,
@@ -778,6 +798,7 @@ pub struct BrowserApp {
     runner_mode: RunnerMode,
     form_fields: Vec<RunnerField>,
     runner_error: Option<String>,
+    runner_drafts: HashMap<TabId, RunnerDraft>,
 
     // Tools inspector disclosure state
     tool_runner_collapsed: bool,
@@ -1265,6 +1286,7 @@ impl BrowserApp {
             runner_mode: RunnerMode::Form,
             form_fields: Vec::new(),
             runner_error: None,
+            runner_drafts: HashMap::new(),
             tool_runner_collapsed: false,
             tool_schema_open: false,
             tool_code_open: false,
@@ -1903,6 +1925,24 @@ impl BrowserApp {
         }
     }
 
+    fn save_runner_draft(&mut self, cx: &App) {
+        let Some(tool) = self.active_tab().and_then(|tab| {
+            let name = tab.selected_tool.as_ref()?;
+            tab.tools.iter().find(|tool| &tool.name == name).cloned()
+        }) else {
+            self.form_fields.clear();
+            self.runner_error = None;
+            return;
+        };
+        self.runner_drafts.insert(self.active_tab_id, RunnerDraft {
+            tool,
+            mode: self.runner_mode,
+            json: self.args_input.read(cx).value().to_string(),
+            fields: std::mem::take(&mut self.form_fields),
+            error: self.runner_error.take(),
+        });
+    }
+
     fn set_tool_arguments(
         &mut self,
         tool: &ToolDescriptor,
@@ -2466,6 +2506,7 @@ impl BrowserApp {
     }
 
     fn open_inprivate_tab(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_runner_draft(cx);
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let resolved = self.resolve_url(&url);
@@ -3074,6 +3115,7 @@ impl BrowserApp {
     }
 
     fn open_new_tab(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_runner_draft(cx);
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let resolved = self.resolve_url(&url);
@@ -3141,6 +3183,7 @@ impl BrowserApp {
         if self.active_tab_id == tab_id {
             return;
         }
+        self.save_runner_draft(cx);
         self.active_tab_id = tab_id;
         if let Some(tab) = self.active_tab().cloned() {
             if tab.webview_created {
@@ -3154,7 +3197,14 @@ impl BrowserApp {
                 .as_ref()
                 .and_then(|name| tab.tools.iter().find(|t| &t.name == name))
             {
-                self.set_tool_arguments(tool, &tool.sample_arguments(), window, cx);
+                if let Some(draft) = RunnerDraft::take_for(&mut self.runner_drafts, tab_id, tool) {
+                    self.args_input.update(cx, |s, cx| s.set_value(draft.json, window, cx));
+                    self.runner_mode = draft.mode;
+                    self.form_fields = draft.fields;
+                    self.runner_error = draft.error;
+                } else {
+                    self.set_tool_arguments(tool, &tool.sample_arguments(), window, cx);
+                }
             } else {
                 self.form_fields.clear();
                 self.runner_error = None;
@@ -4239,14 +4289,15 @@ impl BrowserApp {
                 .selected_tool
                 .as_ref()
                 .and_then(|name| effective.iter().find(|t| &t.name == name));
+            if previous != current {
+                self.runner_drafts.remove(&tab_id);
+            }
             if current.is_none() {
                 tab.selected_tool = effective.first().map(|t| t.name.clone());
                 if is_active_tab {
                     auto_selected_tool = effective.first().cloned();
                 }
-            } else if is_active_tab
-                && previous.map(|t| &t.input_schema) != current.map(|t| &t.input_schema)
-            {
+            } else if is_active_tab && previous != current {
                 auto_selected_tool = current.cloned();
             }
             // Do not show a result for a withdrawn registration under a new
@@ -4626,6 +4677,11 @@ impl BrowserApp {
     ) -> usize {
         let mut stopped = 0;
         if context_destroyed {
+            self.runner_drafts.remove(&tab_id);
+            if self.active_tab_id == tab_id {
+                self.form_fields.clear();
+                self.runner_error = None;
+            }
             self.expired_custom_execs.retain(|_, t| *t != tab_id);
         }
         let custom_ids: Vec<String> = self
@@ -15110,6 +15166,30 @@ mod tests {
         assert!(tab.uses_pack(pinned));
         tab.is_inprivate = true;
         assert!(!tab.uses_pack(pinned));
+    }
+
+    #[::core::prelude::v1::test]
+    fn runner_drafts_preserve_unfinished_json_only_for_the_original_registration() {
+        let mut tool: ToolDescriptor = serde_json::from_value(serde_json::json!({
+            "name": "lookup", "description": "test", "source": "imperativeDocument",
+            "inputSchema": {"type":"object", "properties":{"k":{"type":"string"}}}
+        })).unwrap();
+        let draft = |tool: &ToolDescriptor| RunnerDraft {
+            tool: tool.clone(),
+            mode: RunnerMode::Json,
+            json: "{\"k\":".into(),
+            fields: Vec::new(),
+            error: Some("unfinished".into()),
+        };
+        let mut drafts = HashMap::from([(TabId(1), draft(&tool)), (TabId(2), draft(&tool))]);
+        assert!(RunnerDraft::take_for(&mut drafts, TabId(3), &tool).is_none());
+        let saved = RunnerDraft::take_for(&mut drafts, TabId(1), &tool).unwrap();
+        assert_eq!(saved.json, "{\"k\":");
+        assert_eq!(saved.error.as_deref(), Some("unfinished"));
+        assert_eq!(saved.mode, RunnerMode::Json);
+        tool.input_schema["properties"]["k"]["type"] = "integer".into();
+        assert!(RunnerDraft::take_for(&mut drafts, TabId(2), &tool).is_none());
+        assert!(drafts.is_empty());
     }
 
     #[::core::prelude::v1::test]
