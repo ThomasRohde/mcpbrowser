@@ -3,7 +3,8 @@ name: Canvas
 on:
   pull_request:
     paths:
-      - "site/canvas/**"
+      - "site/**"
+      - ".github/workflows/pages.yml"
       - "tests/canvas/**"
       - "docs/canvas/examples/**"
       - ".github/workflows/canvas.yml"

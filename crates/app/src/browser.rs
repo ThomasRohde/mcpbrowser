@@ -733,6 +733,41 @@ pub struct BrowserApp {
     webview_browser_exited: bool,
 }
 
+const CANVAS_URL: &str = "https://thomasrohde.github.io/mcpbrowser/canvas/";
+
+fn startup_tabs(saved: SavedSession, favorites_base_url: &str) -> (Vec<TabState>, usize) {
+    let mut tabs = Vec::new();
+    let mut active = 0;
+    for (index, saved_tab) in saved.tabs.into_iter().enumerate() {
+        if saved_tab.url.trim().is_empty() {
+            continue;
+        }
+        if index == saved.active_index {
+            active = tabs.len();
+        }
+        // The Favorites page is saved by alias because the local port changes per run.
+        let url = favorites::resolve_alias(&saved_tab.url, favorites_base_url)
+            .unwrap_or(saved_tab.url);
+        let mut tab = TabState::new(TabId(tabs.len() as u64 + 1), url);
+        if !saved_tab.title.trim().is_empty() {
+            tab.title = saved_tab.title;
+        }
+        tab.pinned = saved_tab.pinned;
+        tabs.push(tab);
+    }
+
+    if tabs.is_empty() {
+        tabs.push(TabState::new(TabId(1), NEW_TAB_URL.to_string()));
+    }
+    // Closing the last page also leaves one native Search tab in the saved session.
+    if tabs.len() == 1 && tabs[0].is_new_tab() {
+        let mut canvas = TabState::new(TabId(2), CANVAS_URL.to_string());
+        canvas.title = "WebMCP Canvas".to_string();
+        tabs.push(canvas);
+    }
+    (tabs, active)
+}
+
 impl BrowserApp {
     pub fn new(
         playground_url: String,
@@ -946,43 +981,13 @@ impl BrowserApp {
         let (webview_host, host_error, event_rx) =
             init_webview_host(window, &profile_name, settings.bridge_config.clone());
 
-        // Restore previous session if enabled and non-empty; otherwise start on a clean New Tab page.
-        let mut initial_tabs: Vec<TabState> = Vec::new();
-        let mut next_tab_id: u64 = 1;
-        let mut active_tab_index: usize = 0;
-
-        if settings.restore_session {
-            let saved = SavedSession::load(&session_path);
-            let mut mapped_active: Option<usize> = None;
-            for (orig_idx, st) in saved.tabs.into_iter().enumerate() {
-                if st.url.trim().is_empty() {
-                    continue;
-                }
-                if orig_idx == saved.active_index {
-                    mapped_active = Some(initial_tabs.len());
-                }
-                let tid = TabId(next_tab_id);
-                next_tab_id += 1;
-                // The Favorites page is saved by its alias because the local port changes per run.
-                let url = favorites::resolve_alias(&st.url, &favorites_base_url).unwrap_or(st.url);
-                let mut tab = TabState::new(tid, url);
-                if !st.title.trim().is_empty() {
-                    tab.title = st.title;
-                }
-                tab.pinned = st.pinned;
-                initial_tabs.push(tab);
-            }
-            if !initial_tabs.is_empty() {
-                active_tab_index = mapped_active.unwrap_or(0).min(initial_tabs.len() - 1);
-            }
-        }
-
-        if initial_tabs.is_empty() {
-            let tid = TabId(next_tab_id);
-            next_tab_id += 1;
-            initial_tabs.push(TabState::new(tid, NEW_TAB_URL.to_string()));
-            active_tab_index = 0;
-        }
+        let saved = if settings.restore_session {
+            SavedSession::load(&session_path)
+        } else {
+            SavedSession::default()
+        };
+        let (mut initial_tabs, active_tab_index) = startup_tabs(saved, &favorites_base_url);
+        let next_tab_id = initial_tabs.len() as u64 + 1;
 
         let active_tab_id = initial_tabs[active_tab_index].id;
         let active_initial_url = initial_tabs[active_tab_index].url.clone();
@@ -14785,6 +14790,73 @@ fn ui_link_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn saved_tab(url: &str) -> SavedTab {
+        SavedTab {
+            url: url.to_string(),
+            title: String::new(),
+            pinned: false,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn startup_selects_search_with_canvas_second_when_no_page_is_open() {
+        for saved in [
+            SavedSession::default(),
+            SavedSession {
+                tabs: vec![saved_tab("  ")],
+                active_index: 4,
+            },
+            SavedSession {
+                tabs: vec![saved_tab(NEW_TAB_URL)],
+                active_index: 0,
+            },
+        ] {
+            let (tabs, active) = startup_tabs(saved, "");
+            assert_eq!(tabs.len(), 2);
+            assert_eq!(active, 0);
+            assert_eq!(tabs[0].id, TabId(1));
+            assert!(tabs[0].is_new_tab());
+            assert_eq!(tabs[1].id, TabId(2));
+            assert_eq!(tabs[1].url, CANVAS_URL);
+            assert_eq!(tabs[1].title, "WebMCP Canvas");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn startup_restores_the_session_without_adding_or_reordering_tabs() {
+        let favorites = SavedTab {
+            title: "My favorites".to_string(),
+            pinned: true,
+            ..saved_tab(favorites::FAVORITES_ALIAS)
+        };
+        let saved = SavedSession {
+            tabs: vec![favorites, saved_tab(""), saved_tab("https://example.org/")],
+            active_index: 2,
+        };
+        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:5123/");
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(active, 1);
+        assert_eq!(tabs[0].url, "http://127.0.0.1:5123/favorites");
+        assert_eq!(tabs[0].title, "My favorites");
+        assert!(tabs[0].pinned);
+        assert_eq!(tabs[1].id, TabId(2));
+        assert_eq!(tabs[1].url, "https://example.org/");
+    }
+
+    #[::core::prelude::v1::test]
+    fn restarting_with_canvas_open_preserves_the_active_tab_without_duplicates() {
+        for urls in [vec![CANVAS_URL], vec![NEW_TAB_URL, CANVAS_URL]] {
+            let saved = SavedSession {
+                tabs: urls.iter().map(|url| saved_tab(url)).collect(),
+                active_index: urls.len() - 1,
+            };
+            let (tabs, active) = startup_tabs(saved, "");
+            assert_eq!(tabs.len(), urls.len());
+            assert_eq!(active, urls.len() - 1);
+            assert_eq!(tabs[active].url, CANVAS_URL);
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn ui_links_open_web_pages_in_app() {

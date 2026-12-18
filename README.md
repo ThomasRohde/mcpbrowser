@@ -86,7 +86,9 @@ The runner fills in required samples and schema defaults. Leave other optional f
 
 ### WebMCP Canvas
 
-[Open the deployed Canvas](https://thomasrohde.github.io/mcpbrowser/canvas/) or [run this branch locally](docs/canvas/README.md). The Pages site follows `main`.
+[Open WebMCP Canvas](https://thomasrohde.github.io/mcpbrowser/) or [run this branch locally](docs/canvas/README.md). GitHub Pages serves Canvas directly. Existing `/canvas/` links still work, and old `/playground/` bookmarks now open Canvas. The WebMCP Playground remains available inside MCP Browser through **Ctrl+K** or Settings.
+
+On a fresh start MCP Browser selects **Search** in the first tab and loads **Canvas** in the second. This also happens when session restore is off or the previous session contains only a single New Tab. If there are pages to restore, MCP Browser keeps their order and the active tab. **Ctrl+T** still opens just one Search tab.
 
 A human and a WebMCP agent can work on the same live document. Try **The island line**, change the fare, select a month on the profit chart and ask a connected agent to explain it. The agent can test a change without saving, propose a revision or make an attributed edit. In an ordinary browser you can work directly with the page, its data and the formulas.
 
@@ -216,7 +218,7 @@ mcpbrowser/
 ├── extensions/edge-handoff/   # Bundled Manifest V3 Microsoft Edge Companion Extension
 ├── docs/screenshots/          # README screenshots
 ├── fixtures/playground/       # Bundled WebMCP test fixture (accessible via Ctrl+K or Settings)
-├── site/                      # GitHub Pages: WebMCP Canvas demo (site/canvas/)
+├── site/                      # GitHub Pages for WebMCP Canvas (site/canvas/)
 ├── installer/                 # Lightweight Inno Setup 6 Windows installer script
 └── .github/workflows/         # Windows CI & tag-triggered GitHub Release workflows
 ```

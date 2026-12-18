@@ -5,7 +5,6 @@ on:
     branches: [main]
     paths:
       - "site/**"
-      - "fixtures/playground/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -20,7 +19,7 @@ concurrency:
 
 jobs:
   deploy:
-    name: Deploy WebMCP demos to GitHub Pages
+    name: Deploy WebMCP Canvas to GitHub Pages
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -29,19 +28,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Assemble site
-        run: |
-          mkdir -p _site/playground
-          cp -r site/. _site/
-          cp fixtures/playground/index.html _site/playground/index.html
-
       - name: Configure Pages
         uses: actions/configure-pages@v5
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: _site
+          path: site
 
       - name: Deploy
         id: deployment
