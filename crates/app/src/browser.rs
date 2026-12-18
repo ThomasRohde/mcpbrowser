@@ -2546,7 +2546,7 @@ impl BrowserApp {
                 );
                 return;
             }
-            self.set_status_toast(format!("Moved {} to the Recycle Bin", item.filename), false, cx);
+            self.set_status_toast(format!("Deleted {}", item.filename), false, cx);
         }
         self.downloads.remove(ix);
         cx.notify();

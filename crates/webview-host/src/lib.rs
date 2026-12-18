@@ -292,7 +292,7 @@ mod win {
     use std::path::Path;
     use anyhow::bail;
     use windows::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_WANTNUKEWARNING,
         FOLDERID_Downloads, ITaskbarList3, KF_FLAG_DEFAULT, SHFILEOPSTRUCTW, SHFileOperationW,
         SHGetKnownFolderPath, TBPF_NOPROGRESS, TBPF_PAUSED, TaskbarList,
     };
@@ -1345,7 +1345,9 @@ mod win {
         (!path.is_empty()).then(|| PathBuf::from(path))
     }
 
-    /// Move a file to the Recycle Bin, so the user can restore it.
+    /// Move a file to the Recycle Bin, so the user can restore it. If Windows cannot
+    /// recycle it (a drive with no Recycle Bin, or a file too large for it), Windows asks
+    /// before it deletes the file for good; if the user says no, this returns an error.
     pub fn move_to_recycle_bin(path: &Path) -> Result<()> {
         // pFrom must end with two NULs.
         let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -1353,7 +1355,10 @@ mod win {
         let mut op = SHFILEOPSTRUCTW {
             wFunc: FO_DELETE,
             pFrom: PCWSTR(from.as_ptr()),
-            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+            // FOF_WANTNUKEWARNING overrides FOF_NOCONFIRMATION when the file
+            // would be deleted for good instead of recycled.
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI)
+                .0 as u16,
             ..Default::default()
         };
         let code = unsafe { SHFileOperationW(&mut op) };
