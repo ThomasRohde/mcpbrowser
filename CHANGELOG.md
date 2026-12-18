@@ -6,8 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-18
+
 ### Changed
 - The chat composer remembers each agent’s model and effort in your browser profile. Choose from the saved menu before connecting, or use **Connect to load models** to see a new agent’s options without sending a greeting. If a saved choice is unavailable, the browser holds your first message for review.
+- On fresh starts, the second tab now opens [Canvas home](https://thomasrohde.github.io/mcpbrowser/canvas/). Try the ferry fare slider, explore five more examples, import JSON or reopen saved work from **Your canvases**. Visiting the introduction leaves your library unchanged.
+- Restored document links still open the saved canvas. To return to the introduction, press **Esc** to leave Present, then choose **Canvas → Home**.
 
 ## [1.12.0] - 2026-12-18
 
