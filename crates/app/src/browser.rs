@@ -869,6 +869,7 @@ pub struct BrowserApp {
     url_input: Entity<InputState>,
     start_search_input: Entity<InputState>,
     find_input: Entity<InputState>,
+    _find_subscription: Subscription,
     find_bar_open: bool,
     downloads: Vec<DownloadItem>,
     downloads_open: bool,
@@ -1099,9 +1100,7 @@ impl BrowserApp {
                 ))
         });
 
-        let find_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Find in page...")
-        });
+        let (find_input, find_sub) = Self::new_find_input(window, cx);
 
         let args_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1232,12 +1231,6 @@ impl BrowserApp {
                 }
             },
         );
-
-        let find_sub = cx.subscribe_in(&find_input, window, |this, _, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.run_find_in_page(false, cx);
-            }
-        });
 
         let args_sub = cx.subscribe(&args_input, |this, _, event, cx| {
             this.on_runner_edit(event, cx);
@@ -1388,6 +1381,7 @@ impl BrowserApp {
             url_input,
             start_search_input,
             find_input,
+            _find_subscription: find_sub,
             find_bar_open: false,
             downloads: Vec::new(),
             downloads_open: false,
@@ -1418,7 +1412,6 @@ impl BrowserApp {
                 url_sub,
                 url_edits_sub,
                 start_search_sub,
-                find_sub,
                 args_sub,
                 prompt_sub,
                 window_bounds_sub,
@@ -2822,6 +2815,27 @@ impl BrowserApp {
         self.set_status_toast(format!("Zoom {}%", (next_zoom * 100.0).round() as i32), false, cx);
     }
 
+    fn new_find_input(window: &mut Window, cx: &mut Context<Self>) -> (Entity<InputState>, Subscription) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in page..."));
+        let subscription = cx.subscribe(&input, |this, _, event, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.run_find_in_page(false, cx);
+            }
+        });
+        (input, subscription)
+    }
+
+    fn leave_find_context(&mut self, next_private: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_bar_open {
+            self.close_find_bar(window, cx);
+        }
+        if next_private || self.active_tab().is_some_and(|tab| tab.is_inprivate) {
+            // Replace the editor as well as its visible value so Ctrl+Z cannot
+            // resurrect a private query after switching, including after Escape.
+            (self.find_input, self._find_subscription) = Self::new_find_input(window, cx);
+        }
+    }
+
     fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab_is_new_tab() {
             return;
@@ -3268,7 +3282,9 @@ impl BrowserApp {
         let url = self.resolve_url(raw_url);
         let tab_id = self.active_tab_id;
         let is_nt = url == NEW_TAB_URL;
-        if !is_nt {
+        if is_nt {
+            self.leave_find_context(false, window, cx);
+        } else {
             self.save_runner_draft(cx);
         }
         self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", is_nt, cx);
@@ -3349,6 +3365,7 @@ impl BrowserApp {
     }
 
     fn open_tab(&mut self, url: String, private: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_find_context(private, window, cx);
         self.save_runner_draft(cx);
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
@@ -3414,6 +3431,7 @@ impl BrowserApp {
         if self.active_tab_id == tab_id || !self.tabs.iter().any(|tab| tab.id == tab_id) {
             return;
         }
+        self.leave_find_context(tab_is_inprivate(&self.tabs, tab_id) == Some(true), window, cx);
         self.save_runner_draft(cx);
         self.active_tab_id = tab_id;
         if let Some(tab) = self.active_tab().cloned() {
@@ -3441,6 +3459,9 @@ impl BrowserApp {
     }
 
     fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab_id == tab_id {
+            self.leave_find_context(false, window, cx);
+        }
         self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab was closed", true, cx);
         self.attached_tab_ids.retain(|id| *id != tab_id);
         if self.tabs.len() <= 1 {
