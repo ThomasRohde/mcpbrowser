@@ -292,7 +292,8 @@ mod win {
     use std::path::Path;
     use anyhow::bail;
     use windows::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_WANTNUKEWARNING,
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+        FOF_WANTNUKEWARNING,
         FOLDERID_Downloads, ITaskbarList3, KF_FLAG_DEFAULT, SHFILEOPSTRUCTW, SHFileOperationW,
         SHGetKnownFolderPath, TBPF_NOPROGRESS, TBPF_PAUSED, TaskbarList,
     };
@@ -1357,7 +1358,11 @@ mod win {
             pFrom: PCWSTR(from.as_ptr()),
             // FOF_WANTNUKEWARNING overrides FOF_NOCONFIRMATION when the file
             // would be deleted for good instead of recycled.
-            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI)
+            fFlags: (FOF_ALLOWUNDO
+                | FOF_NOCONFIRMATION
+                | FOF_WANTNUKEWARNING
+                | FOF_NOERRORUI
+                | FOF_NO_CONNECTED_ELEMENTS)
                 .0 as u16,
             ..Default::default()
         };
