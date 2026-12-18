@@ -3,7 +3,7 @@
 
 import * as store from "./store.js";
 import {
-  Tx, newDoc, newId, clone, summarize, touchedIds, toExport, fromExport, scopeCss,
+  Tx, newDoc, newId, clone, summarize, touchedIds, toExport, fromExport, scopeCss, rebaseInverse,
 } from "./model.js";
 import { renderDoc } from "./render.js";
 import { buildTools } from "./tools.js";
@@ -34,17 +34,20 @@ function serial(fn) {
 /**
  * Build a change on a copy of the doc with `build(tx)`, then save the doc and
  * its change record together. Throws (and changes nothing) if `build` throws.
+ * Must run inside `serial`. If another tab saved the same canvas first, the
+ * doc is reloaded and `build` runs again on the fresh copy.
  */
-function commit({ tool, summary = null, actor = "agent", kind = "edit", ref = null, lenient = false }, build) {
-  return serial(async () => {
+async function commitNow({ tool, summary = null, actor = "agent", kind = "edit", ref = null, lenient = false }, build) {
+  for (let attempt = 0; ; attempt++) {
     const draft = clone(doc);
+    const base = doc.updatedAt;
     const tx = new Tx(draft, lenient);
     await build(tx);
     const stackOnly = kind === "undo" || kind === "redo";
     if (!tx.ops.length && !stackOnly) {
       return { changed: false, message: tx.skipped.length ? "Nothing could be applied." : "No change.", skipped: tx.skipped };
     }
-    draft.updatedAt = Date.now();
+    draft.updatedAt = Math.max(Date.now(), base + 1);
     const change = {
       docId: draft.id,
       at: draft.updatedAt,
@@ -56,44 +59,72 @@ function commit({ tool, summary = null, actor = "agent", kind = "edit", ref = nu
       ops: tx.ops,
       inverse: tx.inverse(),
     };
-    const seq = await store.commit(draft, change, (s, d) => {
-      if (kind === "undo") {
-        d.undo.pop();
-        d.redo.push(ref);
-      } else if (kind === "redo") {
-        d.redo.pop();
-        d.undo.push(ref);
-      } else {
-        d.undo.push(s);
-        d.undo = d.undo.slice(-UNDO_LIMIT);
-        d.redo = [];
-      }
-    });
+    let seq;
+    try {
+      seq = await store.commit(draft, change, base, (s, d) => {
+        if (kind === "undo") {
+          d.undo.pop();
+          d.redo.push(ref);
+        } else if (kind === "redo") {
+          d.redo.pop();
+          d.undo.push(ref);
+        } else {
+          d.undo.push(s);
+          d.undo = d.undo.slice(-UNDO_LIMIT);
+          d.redo = [];
+        }
+      });
+    } catch (err) {
+      if (!(err instanceof store.StaleError) || attempt >= 2) throw err;
+      const fresh = await store.getDoc(doc.id);
+      if (!fresh) throw new Error("This canvas was deleted in another tab.");
+      doc = fresh;
+      render();
+      continue;
+    }
     doc = draft;
     render(new Set(tx.ops.flatMap(touchedIds)));
     announce();
     return { changed: true, seq, summary: change.summary, ...(tx.skipped.length ? { skipped: tx.skipped } : {}) };
+  }
+}
+
+const commit = (meta, build) => serial(() => commitNow(meta, build));
+
+/** Undo or redo the top of a stack. Target lookup and write run as one serial step. */
+function step(kind, actor) {
+  return serial(async () => {
+    const stack = kind === "undo" ? "undo" : "redo";
+    const ref = doc[stack].at(-1);
+    if (ref === undefined) return { changed: false, message: `Nothing to ${kind}.` };
+    const c = await store.getChange(ref);
+    const ops = kind === "undo" ? c.inverse : c.ops;
+    return commitNow({ tool: kind, actor, kind, ref, lenient: true, summary: `${kind} #${ref}: ${c.summary}` }, (tx) => {
+      if (tx.doc[stack].at(-1) !== ref) throw new Error("History changed in another tab. Try again.");
+      ops.forEach((op) => tx.apply(op));
+    });
   });
 }
 
-async function undo(actor = "agent") {
-  const ref = doc.undo.at(-1);
-  if (ref === undefined) return { changed: false, message: "Nothing to undo." };
-  const c = await store.getChange(ref);
-  return commit({ tool: "undo", actor, kind: "undo", ref, lenient: true, summary: `undo #${ref}: ${c.summary}` }, (tx) => c.inverse.forEach((op) => tx.apply(op)));
-}
+const undo = (actor = "agent") => step("undo", actor);
+const redo = (actor = "agent") => step("redo", actor);
 
-async function redo(actor = "agent") {
-  const ref = doc.redo.at(-1);
-  if (ref === undefined) return { changed: false, message: "Nothing to redo." };
-  const c = await store.getChange(ref);
-  return commit({ tool: "redo", actor, kind: "redo", ref, lenient: true, summary: `redo #${ref}: ${c.summary}` }, (tx) => c.ops.forEach((op) => tx.apply(op)));
-}
-
-async function revert(seq, actor = "user") {
-  const c = await store.getChange(seq);
-  if (!c || c.docId !== doc.id) throw new Error(`No change #${seq} on this canvas.`);
-  return commit({ tool: "revert_change", actor, kind: "revert", ref: seq, lenient: true, summary: `revert #${seq}: ${c.summary}` }, (tx) => c.inverse.forEach((op) => tx.apply(op)));
+/**
+ * Revert one earlier change without undoing later ones. Updates are undone
+ * field by field: a field that changed again later is kept and reported.
+ */
+function revert(seq, actor = "user") {
+  return serial(async () => {
+    const c = await store.getChange(seq);
+    if (!c || c.docId !== doc.id) throw new Error(`No change #${seq} on this canvas.`);
+    const n = c.ops.length;
+    return commitNow({ tool: "revert_change", actor, kind: "revert", ref: seq, lenient: true, summary: `revert #${seq}: ${c.summary}` }, (tx) => {
+      c.inverse.forEach((inv, i) => {
+        const op = rebaseInverse(tx.doc, c.ops[n - 1 - i], inv, tx.skipped);
+        if (op) tx.apply(op);
+      });
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------

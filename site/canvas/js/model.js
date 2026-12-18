@@ -428,6 +428,57 @@ export function applyOp(doc, op) {
   }
 }
 
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/** Three-way merge of plain objects: undo fields that still hold `after`. */
+function mergeBack(current, before, after, label, conflicts) {
+  const out = { ...current };
+  for (const k of new Set([...Object.keys(before || {}), ...Object.keys(after || {})])) {
+    if (same(before?.[k], after?.[k])) continue;
+    if (same(current?.[k], after?.[k])) {
+      if (before?.[k] === undefined) delete out[k];
+      else out[k] = clone(before[k]);
+    } else conflicts.push(`${label}.${k} changed again later; kept the newer value.`);
+  }
+  return out;
+}
+
+/**
+ * Turn the inverse of an old op into one that fits the current doc, so a
+ * revert only undoes what that op changed. Returns null when nothing is left.
+ */
+export function rebaseInverse(doc, fwd, inv, conflicts) {
+  if (fwd.op === "update" && inv.op === "update") {
+    const cur = doc.blocks.find((b) => b.id === inv.block.id);
+    if (!cur) {
+      conflicts.push(`Element '${inv.block.id}' no longer exists.`);
+      return null;
+    }
+    const before = inv.block;
+    const after = fwd.block;
+    const block = clone(cur);
+    for (const k of ["type", "span"]) {
+      if (same(before[k], after[k])) continue;
+      if (same(cur[k], after[k])) block[k] = before[k];
+      else conflicts.push(`${cur.id}.${k} changed again later; kept the newer value.`);
+    }
+    block.props = mergeBack(cur.props, before.props, after.props, `${cur.id}.props`, conflicts);
+    block.style = mergeBack(cur.style, before.style, after.style, `${cur.id}.style`, conflicts);
+    return same(block, cur) ? null : { op: "update", block };
+  }
+  if (fwd.op === "meta" && inv.op === "meta") {
+    const cur = doc[inv.key];
+    if (inv.key === "theme") {
+      const theme = mergeBack(cur, inv.value, fwd.value, "theme", conflicts);
+      return same(theme, cur) ? null : { op: "meta", key: "theme", value: theme };
+    }
+    if (same(cur, fwd.value)) return inv;
+    conflicts.push(`${inv.key} changed again later; kept the newer value.`);
+    return null;
+  }
+  return inv;
+}
+
 /** Ids of blocks an op touches, for highlighting. */
 export const touchedIds = (op) =>
   op.op === "insert" || op.op === "update" ? [op.block.id] : op.op === "move" ? [op.id] : [];
