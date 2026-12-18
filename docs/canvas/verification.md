@@ -27,14 +27,14 @@ On Windows the browser suite uses installed Chrome by default. To repeat in Edge
 
 | Check | Observed result |
 | --- | --- |
-| Node 25.9.0 | 31 passed. Expressions, transactions, migrations, limits, reference remapping, the gallery, agent handoffs and public examples. |
-| Chrome | 56 Playwright tests passed. Presentation links, direct editing, rendering, storage, the page tool contract, responsive layouts and offline files. |
-| Edge | The same 56 tests passed. |
-| MCP Browser and WebView2 | 11 tools discovered through the actual stdio bridge. Rebuilt all six examples from blank documents and completed the handoff below. |
+| Node 25.9.0 | 37 passed. Expressions, transactions, migrations, limits, reference remapping, the gallery, agent handoffs and public examples. |
+| Chrome | 72 Playwright tests passed. Presentation links, direct editing, rendering, storage, the page tool contract, responsive layouts and offline files. |
+| Edge | The same 72 tests passed. |
+| MCP Browser and WebView2 | 12 tools discovered through the actual stdio bridge. Rebuilt all six examples from blank documents and completed the handoff below. |
 | ChatGPT in-app browser | Native discovery and invocation of page tools, round trip between UI and agent, proposal, selective revert, reopen, export and a separate chart selection test. |
-| Downloaded artifacts | All six gallery files and two agent handoffs opened offline via `file:`. All block counts matched the editable files, with no error blocks. The two handoffs responded to input changes. |
+| Downloaded artifacts | All six gallery files, two agent handoffs and Harbour Roast opened offline via `file:`. All block counts matched the editable files, with no error blocks. The two handoffs responded to input changes. |
 
-The browser tests include ordinary UI paths without any agent and a **test-only** registration harness in [journey.spec.mjs](../../tests/canvas/journey.spec.mjs). It captures the public descriptors so tests can interleave calls, UI input, navigation and injected failures. Only the two host checks below establish native WebMCP behavior.
+The browser tests include ordinary UI paths without any agent and a **test-only** registration harness in [contract.mjs](../../tests/canvas/contract.mjs). It captures the public descriptors so tests can interleave calls, UI input, navigation and injected failures. Only the two host checks below establish native WebMCP behavior.
 
 The model test accepts 2,000 elements and rejects the next. The browser test combines 1,000 elements with a 10,000-row table, edits both ends, selectively reverts and reloads. Other checks include malformed data, pre-commit cancellation, an IndexedDB abort between the history and document writes, retry, stale proposals, concurrent tabs, recovering an unsaved paragraph and narrow layouts. A real v1 database fixture exercises upgrade, old undo and redo, snapshots and later formulas. An incompatible record remains downloadable.
 
@@ -53,6 +53,14 @@ The [runner](../../tests/canvas/native.ps1) starts a separate profile under the 
 ### Present on open
 
 The browser tests check that links to examples and saved documents start in **Present**, including frame navigation on a phone. They verify that **Esc** and **Exit** return to the same editable document, input changes survive reloading, and blank pages and recovered drafts stay in the editor. The WebView2 journey checks both exit paths and uses WebMCP to verify the document ID and mode.
+
+### Board review
+
+The [Harbour Roast fixture](../../tests/canvas/board.mjs) builds 45 synthetic blocks covering all 18 types. The WebView2 test uses `canvas_scroll` to reveal the end of the document and return to the top without loading the external map. Plain inspection reads €30,446.94 profit. A proposed €2,100 staff increase per site with a reply survives an unrelated edit. Accepting changes profit to €15,746.94. Undo restores the prior figure and keeps the posted reply.
+
+![A pending reply in the installed MCP Browser](screenshots/board-review.png)
+
+The [board tests](../../tests/canvas/board.spec.mjs) also check all nine columns at seven grid spans, phone scrolling, formatted and raw cell values, CSV, link parsing, one-based text positions, nine simultaneous calculation faults, atomic multi-error reporting and a delayed IndexedDB write during Escape. [Review tests](../../tests/canvas/review.spec.mjs) cover acceptance and rejection, intervening edits, undo and redo, old records and a competing tab.
 
 ### One continuous handoff
 
@@ -79,7 +87,9 @@ The first sessions had trouble getting formulas alongside type schemas, testing 
 
 ## ChatGPT built-in browser
 
-The available browser identified itself as **ChatGPT in-app browser** (`iab`). Its native WebMCP capability returned the eleven descriptors with host-specific suffixes. The following test used fetched tool handles and normal browser controls. There was no registration shim in this lane.
+The available browser identified itself as **ChatGPT in-app browser** (`iab`). The feedback build exposed **12 tools** with host-specific suffixes on a separate local origin. The ferry example opened in Present. Plain inspection read 122110. Scrolling to `plan` brought the route budget into the screenshot and `y:0` returned to the top with the same revision. A dry run reported one syntax error at position 18. After Escape, a real edit folded the budget and displayed a downward arrow against a €150,000 target.
+
+The earlier handoff test used fetched tool handles and normal browser controls. There was no registration shim in this lane.
 
 - Built a print-run model from a blank document, changed the heading, edited the brief directly and retrieved the selection and attribution. Proposed a break-even explanation. The preview showed 65 copies covering setup and €250 surplus at 100 copies.
 - Accepted, changed copies to 110 with the keyboard and observed €780 cost and €320 surplus. Reverting the earlier heading preserved the human brief, new quantity and accepted explanation. Reopening returned seven blocks and the same surplus. HTML export returned a populated file.
@@ -95,7 +105,7 @@ The in-app browser was available to the main session. Fresh agent sessions could
 ## Remaining boundaries
 
 - Storage and tool access belong to the browser profile and origin. Two tabs can observe commits and reject conflicting writes. There is no network sync, remote presence or background agent. Shared work across profiles needs a portable copy.
-- Proposals target an exact revision. An intervening edit requires a new plan. Selective revert can skip conflicts. Diffs show up to 100 changes with excerpts. Inspect or export the full document for a large review. The undo stack retains 200 entries. Saved history consumes browser storage.
+- A proposal can survive independent edits. Conflicting fields, ambiguous positions and unavailable old revisions require a fresh proposal. Selective revert can skip conflicts. Diffs show up to 100 changes with excerpts. Inspect or export the full document for a large review. The undo stack retains 200 entries. Saved history consumes browser storage.
 - Inline text can recover in the same tab. Unapplied Properties and unsent note drafts live in memory. Apply or discard before leaving. Snapshot, history and proposal records stay in the local database. See [migration and rollback](decisions.md#trust-and-migration) before any deployment.
 - A document supports eight levels of nesting, 2,000 elements and 8 MiB of normalized source. See [calculation limits](calculations.md#diagnostics-and-limits). Search uses words and structure. Board placement snaps to a grid. Copies of groups are independent. There is no synchronized component library.
 - Standalone changes last for that viewing session. External content needs permission and connectivity. Large exports may exceed a host’s result limit, so use the page’s download controls. Testing used desktop Chromium engines and emulated narrow viewports. Physical touch devices, Firefox, Safari and a full screen-reader audit remain unverified.

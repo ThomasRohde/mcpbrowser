@@ -1,7 +1,7 @@
 // Both the UI and agents submit operations here. A draft can be inspected
 // without writing it, then committed once by the session.
 import {
-  BLOCK_TYPES, STYLE_DOC, THEME_DOC, Tx, blockSummary, cleanThread, clone, findIndex,
+  BLOCK_TYPES, STYLE_DOC, THEME_DOC, Tx, applyOp, blockSummary, cleanThread, clone, findIndex,
   newId, normalizeBlock, normalizeCss, normalizeTheme, resolvePosition, validateTree,
 } from "./model.js";
 import { calculate, remapProps } from "./calc.js";
@@ -77,6 +77,8 @@ const fieldsByAction = {
   comment: "text target quote region", reply: "id text", resolve: "id text resolved",
 };
 
+const issueLimit = 20;
+
 function run(tx, a, actor) {
   if (!a || typeof a.action !== "string" || !Object.hasOwn(fieldsByAction,a.action)) throw Error("Unknown action. Call canvas_guide for supported operations.");
   const allowed = fieldsByAction[a.action].split(" ");
@@ -105,15 +107,23 @@ function run(tx, a, actor) {
       if (!Array.isArray(a.cells) || !a.cells.length || a.cells.length>10000) throw Error("Send 1–10,000 cell edits.");
       const {columns} = current.props;
       const rows = clone(current.props.rows);
+      const failures = [];
       for (const [i,c] of a.cells.entries()) {
-        checkKeys(c,{row:1,column:1,value:1},"cell");
-        const col = typeof c.column === "string" ? columns.indexOf(c.column) : c.column;
-        if (!Number.isInteger(c.row) || !rows[c.row] || !Number.isInteger(col) || col<0 || col>=columns.length || !Object.hasOwn(c,"value")) {
-          throw Error("cells["+i+"]: use an existing zero-based source row, column name or index, and a scalar value.");
+        try {
+          checkKeys(c,{row:1,column:1,value:1},"cell");
+          const col = typeof c?.column === "string" ? columns.indexOf(c.column) : c?.column;
+          if (!Number.isInteger(c?.row) || !rows[c.row] || !Number.isInteger(col) || col<0 || col>=columns.length ||
+              !(c.value === null || typeof c.value === "string" || typeof c.value === "boolean" || Number.isFinite(c.value))) {
+            throw Error("Use an existing zero-based source row, column name or index, and a scalar value.");
+          }
+          if (typeof c.column==="string" && columns.lastIndexOf(c.column)!==col) throw Error("Ambiguous column name. Use its index.");
+          rows[c.row][col] = c.value;
+        } catch (error) {
+          failures.push({cell:i, message:error.message});
+          if (failures.length > issueLimit) break;
         }
-        if (typeof c.column==="string" && columns.lastIndexOf(c.column)!==col) throw Error("Ambiguous column name. Use its index.");
-        rows[c.row][col] = c.value;
       }
+      if (failures.length) throw Object.assign(Error("Invalid cells."), { failures });
       return changeBlock(tx,{props:{rows}},current);
     }
     case "move": {
@@ -155,11 +165,44 @@ function run(tx, a, actor) {
 export function prepare(doc, operations, actor = "user") {
   if (!Array.isArray(operations) || operations.length < 1 || operations.length > 2000) throw Error("Send 1–2,000 operations.");
   const tx = new Tx(clone(doc));
-  tx.ids = operations.map((a, i) => {
-    try { return run(tx, a, actor); }
-    catch (err) { throw Error("operations[" + i + "] (" + a?.action + "): " + err.message); }
-  });
-  validateTree(tx.doc);
+  tx.ids = [];
+  const issues = [], origins = new Map();
+  function report(message, operation, cell) {
+    if (issues.length > issueLimit) return;
+    const action = String(operations[operation]?.action || "unknown").slice(0,40);
+    const path = operation == null ? "document" : "operations[" + operation + "] (" + action + ")" +
+      (cell == null ? "" : ".cells[" + cell + "]");
+    issues.push({ operation, cell, path, message:message.slice(0,500) });
+  }
+  for (const [i,a] of operations.entries()) {
+    const checkpoint = tx.ops.length;
+    try {
+      const id = run(tx, a, actor);
+      tx.ids.push(id);
+      if (id) origins.set(id, i);
+    } catch (err) {
+      // A move can change a block before its position is checked. Roll back
+      // just this operation in the scratch document and keep checking.
+      while (tx.ops.length > checkpoint) {
+        applyOp(tx.doc, tx.inverses.pop());
+        tx.ops.pop();
+      }
+      if (err.failures) for (const item of err.failures) report(item.message, i, item.cell);
+      else report(err.message, i);
+      if (issues.length > issueLimit) break;
+    }
+  }
+  // Parents may be added after their children in the same batch.
+  if (issues.length <= issueLimit) {
+    try { validateTree(tx.doc, (message, id) => report(message, origins.get(id))); }
+    catch (err) { report(err.message); }
+  }
+  if (issues.length) {
+    const truncated = issues.length > issueLimit;
+    if (truncated) issues.pop();
+    const message = issues.map(issue => issue.path + ": " + issue.message).join("\n");
+    throw Object.assign(Error(message), { issues, truncated });
+  }
   return tx;
 }
 
@@ -197,15 +240,15 @@ function excerpts(before, after) {
 
 export function diffContent(a, b, limit = 100) {
   const diff = [];
-  const push = (id, field, before, after) => {
+  const push = (id, field, before, after, row) => {
     if (diff.length >= limit || same(before, after)) return;
     if (field === "rows" && Array.isArray(before) && Array.isArray(after)) {
       push(id, "Row count", before.length, after.length);
       for (let i=0; i<Math.max(before.length,after.length) && diff.length<limit; i++)
-        push(id,"Row " + (i+1),before[i],after[i]);
+        push(id,"Row " + (i+1),before[i],after[i],i);
       return;
     }
-    diff.push({ id, field, ...excerpts(before,after) });
+    diff.push({ id, field, ...(row != null && {row}), ...excerpts(before,after) });
   };
   const fields = (id, label, old, updated) => {
     for (const key of new Set([...Object.keys(old || {}), ...Object.keys(updated || {})])) {

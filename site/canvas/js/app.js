@@ -100,6 +100,7 @@ function renderPins() {
       await ui.openPanel("notes");
       $('[data-thread="' + t.id + '"]')?.scrollIntoView({block:"center"});
     },"","pin");
+    pin.dataset.target = t.target;
     pin.title = t.text;
     const offset = used.get(t.target)||0;
     const board = t.region && n.querySelector(".cv-board");
@@ -107,9 +108,10 @@ function renderPins() {
     const spatial = grid && board.clientWidth>570;
     const top = spatial ? grid.top+t.region.y*32*ui.zoom : rect.top;
     const right = spatial ? grid.left+grid.width*(t.region.x+t.region.w)/12 : rect.right;
-    pin.style.top = (top-origin.top)/ui.zoom + (spatial ? 0 : offset) + "px";
-    pin.style.left = Math.min(origin.width/ui.zoom-30,(right-origin.left)/ui.zoom-8)+"px";
-    used.set(t.target,offset+30);
+    const across = Math.max(1,Math.floor(rect.width/ui.zoom/30));
+    pin.style.top = (top-origin.top)/ui.zoom + (spatial ? 0 : Math.floor(offset/across)*30) + "px";
+    pin.style.left = Math.max(0,(right-origin.left)/ui.zoom-28-(spatial ? 0 : offset%across*30))+"px";
+    used.set(t.target,offset+1);
     pins.append(pin);
   }
   if (ui.region) {
@@ -144,7 +146,7 @@ function inputChanged(id,props) {
 }
 function paint(doc,preserve) {
   const view = renderDoc(page,$("#custom"),doc,{
-    editable:ui.mode==="edit" && !ui.preview, tables:ui.tables, preserve:preserve || ui.inline?.id,
+    editable:ui.mode==="edit" && !ui.preview, tables:ui.preview?.tables ?? ui.tables, preserve:preserve || ui.inline?.id,
     onInput:trial, onChange:inputChanged, onError:toast,
     onPoint:(b,detail)=>{
       if (ui.mode !== "edit" || ui.preview) return;
@@ -156,6 +158,13 @@ function paint(doc,preserve) {
   ui.model = view.model;
   if (doc === s.doc) ui.committed = view.model;
   if (ui.mode === "present") applyFrame();
+}
+
+function activity(message) {
+  const status = $("#top .space");
+  status.textContent = message;
+  clearTimeout(ui.activityTimer);
+  ui.activityTimer = setTimeout(()=>{status.textContent = "";},4800);
 }
 
 function render(event = {}) {
@@ -179,7 +188,7 @@ function render(event = {}) {
       n.classList.add("agent-edit");
       setTimeout(()=>n.classList.remove("agent-edit"),2000);
     }
-    toast("Agent · " + event.change.summary);
+    activity("Agent · " + event.change.summary);
   }
   sync();
   ui.refreshPanel();
@@ -187,6 +196,7 @@ function render(event = {}) {
 
 function onChange(event) {
   if (event.opened) {
+    $("#top .space").textContent = "";
     history.replaceState(null,"","#doc="+encodeURIComponent(s.doc.id));
     ui.selection.clear();
     ui.savedDrafts ??= new Map();
@@ -209,7 +219,7 @@ function onChange(event) {
     $("#review").hidden = true;
     toast("Page changed. Review the latest version.");
   }
-  if (event.proposal) toast("New proposal · " + event.proposal.summary);
+  if (event.proposal) activity("New proposal · " + event.proposal.summary);
   if (event.library) {
     if (ui.preview && !s.pending.some(p=>p.id === ui.preview.id)) dismiss();
     sync();
@@ -223,7 +233,7 @@ function onChange(event) {
 function showPreview(id) {
   const {item,tx} = s.preview(id);
   $("#toast").hidden = true;
-  ui.preview = { id, revision:s.revision, draft:tx.doc };
+  ui.preview = { id, revision:s.revision, draft:tx.doc, tables:Object.create(null) };
   const b = $("#review");
   b.hidden = false;
   b.replaceChildren(el("strong",{text:"Preview"}),el("span",{text:item.summary}),
@@ -242,6 +252,14 @@ function dismiss() {
 
 function frames() {
   return s.doc.blocks.filter(b=>!b.parent && b.type==="group" && b.props.frame);
+}
+
+function revealFrame(node) {
+  if (ui.mode !== "present" || node.getClientRects().length) return;
+  const index = frames().findIndex(b => ui.nodes.get(b.id)?.contains(node));
+  if (index < 0) throw Error("That element is outside the presentation frames. Exit Present to view it.");
+  ui.frame = index;
+  applyFrame();
 }
 
 function applyFrame() {
@@ -313,7 +331,7 @@ function zoom(factor) {
 async function review(accept) {
   if (!ui.preview) return;
   const id = ui.preview.id;
-  await s.review(id,accept);
+  await s.review(id,accept,ui.preview.revision);
   dismiss();
   ui.closePanel();
   toast(accept?"Proposal accepted":"Proposal rejected");
@@ -333,7 +351,14 @@ function command(k) {
       help,export:()=>exportMenu(ui),data:()=>pickFile(ui,"data"),"image-file":()=>pickFile(ui,"image"),
       undo:()=>s.step("undo"),redo:()=>s.step("redo"), draw,
       in:()=>zoom(ui.zoom+.1),out:()=>zoom(ui.zoom-.1),reset:()=>zoom(1),
-      focus:()=>mode("focus"),present:()=>mode("present"),exit:()=>mode("edit"),
+      focus:()=>mode("focus"),present:()=>mode("present"),
+      exit:()=>{
+        const id = s.doc.id;
+        // A number field commits on blur. Let queued input changes reach
+        // storage before showing the saved editor.
+        if (stage.contains(document.activeElement)) document.activeElement.blur();
+        return s.run(()=>{ if (s.doc.id === id) mode("edit"); });
+      },
       previous:()=>{ ui.frame--;applyFrame();stage.scrollTop=0; }, next:()=>{ui.frame++;applyFrame();stage.scrollTop=0;},
       accept:()=>review(true),reject:()=>review(false),dismiss,
       note:async()=>{await ui.openPanel("notes");$("#panelBody textarea")?.focus();},
@@ -403,6 +428,8 @@ function wire() {
   window.addEventListener("hashchange",()=>guard(()=>openLink(false)));
   window.addEventListener("canvas-upgrade-blocked",()=>{ $("#save").textContent="Close older Canvas tabs to finish upgrading"; });
   new ResizeObserver(()=>{renderPins();positionTools(ui);}).observe(stage);
+  new ResizeObserver(renderPins).observe($("#sheet"));
+  page.addEventListener("toggle",renderPins,true);
 }
 
 async function openLink(initial) {
@@ -430,7 +457,7 @@ async function openLink(initial) {
 }
 
 async function boot() {
-  Object.assign(ui,{command,render,sync,renderPins,showPreview,dismiss,saveStatus});
+  Object.assign(ui,{command,render,sync,renderPins,showPreview,dismiss,saveStatus,revealFrame});
   setupChrome();
   bindPanels(ui);
   bindEditing(ui);

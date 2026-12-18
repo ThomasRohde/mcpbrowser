@@ -25,9 +25,9 @@ try {
   }
   await page.goto(base);
   await expect(page.locator("#save")).toHaveText("Saved locally");
-  for (const example of [...GALLERY,"island-line","night-trains"]) {
+  for (const example of [...GALLERY,"island-line","night-trains","harbour-roast"]) {
     const imported=typeof example==="string";
-    const stem=imported ? example+"-handoff" : example.id;
+    const stem=imported ? (example === "harbour-roast" ? example : example+"-handoff") : example.id;
     if (imported) {
       await click("Canvases and files");
       const choose=page.waitForEvent("filechooser");
@@ -55,6 +55,12 @@ try {
     if (example==="night-trains") {
       await reader.getByRole("slider",{name:"Average fare"}).press("ArrowLeft");
       await expect(reader.locator('[data-id="ridersNeeded"]')).toContainText("279");
+    }
+    if (example==="harbour-roast") {
+      await expect(reader.locator('[data-id="profit"]')).toContainText("€30,446.94");
+      await expect(reader.locator('[data-id="shortlist"] tr')).toHaveCount(0);
+      await reader.getByLabel("Weekdays only").check();
+      await expect(reader.locator('[data-id="profit"]')).toContainText("▼");
     }
     console.log(stem,doc.blocks.length,"blocks opened offline");
   }

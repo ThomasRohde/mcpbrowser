@@ -10,6 +10,7 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const cap = str => str[0].toUpperCase() + str.slice(1);
 const title = b => b.props.label || b.props.title || b.props.caption || blockSummary(b) || cap(b.type);
 const fonts = [["sans", "Sans"], ["serif", "Serif"], ["mono", "Mono"], ["rounded", "Rounded"]];
+const numberChoices = [["plain", "As entered"], "number", "integer", "percent", ["usd", "US dollars"], ["eur", "Euros"]];
 const cols = (...children) => el("div", { class: "ip-cols" }, ...children);
 const stack = (...children) => el("div", { class: "ip-stack" }, ...children);
 const small = text => el("span", { class: "ip-label", text });
@@ -306,7 +307,7 @@ export function inspector(ui) {
     const input = item.querySelector("textarea");
     const refs = columns.map(c => [ref(c), "Row · " + c]);
     for (const b of base.blocks) {
-      if (b === one) continue;
+      if (b === one && key !== "trend") continue;
       const name = ref(b.id);
       if (b.type === "control" || b.type === "stat") {
         refs.push([(columns.includes(b.id) ? "$" : "") + name, title(b) + " · " + b.id]);
@@ -466,6 +467,17 @@ export function inspector(ui) {
           fold(p.columns.length + " columns · " + p.rows.length + " rows", false,
             ...p.columns.map((_, i) => field(p.columns, i, "Column " + (i + 1))))),
       expression(p, "filter", "Row filter", "filter", columns),
+      fold("Column formats", false,
+        hint("Only the display changes. Formulas and CSV use the original numbers."),
+        ...columns.map(name => {
+          const current = { format: Object.hasOwn(p.formats || {}, name) ? p.formats[name] : "" };
+          return pick(current, "format", "Format · " + name, [["", p.source ? "Inherit" : "Automatic"], ...numberChoices], {
+            after: value => {
+              p.formats = { ...p.formats, [name]: value };
+              if (!value) delete p.formats[name];
+            },
+          });
+        })),
       ...repeated(p.computed, "calculation", 128, i => ({ name: "Result " + (i + 1), formula: "" }),
         (c, i) => [field(c, "name", "Column name"), expression(c, "formula", "Formula", "column", columns.slice(0, source.length + i))]),
     ];
@@ -525,11 +537,18 @@ export function inspector(ui) {
         hint("Use a height of 0 for the original proportions."),
       ];
       case "spacer": return [number(p, "height", "Height (px)", 8, 400)];
-      case "stat": return [
-        name("label"), expression(p, "value", "Value or formula", "value"),
-        pick(p, "format", "Format", [["plain", "As entered"], "number", "integer", "percent", ["usd", "US dollars"], ["eur", "Euros"]]),
-        cols(name("prefix"), name("suffix")), cols(field(p, "delta", "Change label"), pick(p, "trend", "Trend", ["flat", "up", "down"])),
-      ];
+      case "stat": {
+        const mode = { trend: ["flat", "up", "down"].includes(p.trend) ? p.trend : "formula" };
+        return [
+          name("label"), expression(p, "value", "Value or formula", "value"),
+          pick(p, "format", "Format", numberChoices), cols(name("prefix"), name("suffix")),
+          cols(field(p, "delta", "Change label"), pick(mode, "trend", "Trend", ["flat", "up", "down", "formula"], {
+            redraw: true, after: value => { p.trend = value === "formula" ? "=" : value; },
+          })),
+          mode.trend === "formula" && stack(expression(p, "trend", "Trend formula", "value"),
+            hint("Start with = and compare this figure to a target. Positive points up, negative points down and zero hides the arrow.")),
+        ];
+      }
       case "group": return [field(p, "title", "Section title"), pick(p, "layout", "Layout type", ["grid", "board"]),
         !draft.parent && toggle(p, "frame", "Presentation frame")];
       case "diagram": return diagramFields();

@@ -98,10 +98,71 @@ test("history reflects a changed cell far beyond the first screen and an edit la
   const rows = structuredClone(original.blocks[1].props.rows);
   rows[450][0] = 9;
   const tx = prepare(original,[{action:"update",id:"data",props:{rows}}]);
-  assert.deepEqual(changeDiff({ops:tx.ops,inverse:tx.inverse()}),[{id:"data",field:"Row 451",before:"[450]",after:"[9]"}]);
+  assert.deepEqual(changeDiff({ops:tx.ops,inverse:tx.inverse()}),[{id:"data",field:"Row 451",row:450,before:"[450]",after:"[9]"}]);
   const para = prepare(base,[update({text:"a".repeat(300)+"old ending"})]).doc;
   const rewritten = prepare(para,[update({text:"a".repeat(300)+"new ending"})]);
   const [detail] = changeDiff({ops:rewritten.ops,inverse:rewritten.inverse()});
   assert.match(detail.before,/old ending/);
   assert.match(detail.after,/new ending/);
+});
+
+test("trend formulas can reference the figure, its variance or explicit directions without creating a value cycle",()=>{
+  const doc = prepare(newDoc(),[
+    add("cost","control",{kind:"number",value:9000}),
+    add("profit","stat",{value:"=10000-cost",trend:"=variance"}),
+    add("variance","stat",{value:"=profit-1000",trend:"=IF(variance<0,'down','up')"}),
+    add("direct","stat",{value:"=profit",trend:"=direct-500"}),
+  ]).doc;
+  const first = calculate(doc);
+  assert.deepEqual(Object.keys(first.errors),[]);
+  assert.equal(first.resolved.profit.trend,"flat");
+  assert.equal(first.resolved.variance.trend,"up");
+  assert.equal(first.resolved.direct.trend,"up");
+  assert.deepEqual(first.deps.direct,["profit"]);
+  assert.deepEqual(first.deps.profit,["cost","variance"]);
+  const lower = calculate(prepare(doc,[{action:"update",id:"cost",props:{value:10200}}]).doc);
+  assert.equal(lower.resolved.profit.trend,"down");
+  assert.equal(lower.resolved.variance.trend,"down");
+  const duplicate = copies(doc.blocks);
+  const out = calculate(prepare(doc,duplicate).doc);
+  assert.equal(out.resolved[duplicate[1].id].trend,"flat");
+  assert.deepEqual(out.deps[duplicate[1].id],[duplicate[0].id,duplicate[2].id]);
+  const bad = calculate(prepare(doc,[{action:"update",id:"profit",props:{trend:"='rising'"}}]).doc);
+  assert.match(bad.errors.profit,/Trend.*number/);
+  assert.equal(bad.values.variance,0);
+  assert.equal(bad.errors.variance,undefined);
+});
+
+test("column formats survive export and are inherited or overridden by column name, including unusual keys",()=>{
+  const formats = Object.fromEntries([["Fit-out","eur"],["constructor","integer"],["__proto__","plain"]]);
+  const doc = prepare(newDoc(),[
+    add("data","table",{columns:["Fit-out","constructor","__proto__"],rows:[[6100,4.7,7300]],formats}),
+    add("slice","table",{source:"data",columns:["constructor","Fit-out"],formats:{"Fit-out":"number"}}),
+    add("sum","stat",{value:"=SUM(slice.[Fit-out])"}),
+  ]).doc;
+  const model = calculate(fromExport(toExport(doc)));
+  assert.equal(model.resolved.slice.formats["Fit-out"],"number");
+  assert.equal(model.resolved.data.formats["Fit-out"],"eur");
+  assert.equal(model.resolved.slice.formats.constructor,"integer");
+  assert.equal(model.resolved.data.formats.__proto__,"plain");
+  assert.deepEqual(model.tables.slice.rows,[[4.7,6100]]);
+  assert.equal(model.values.sum,6100);
+  for (const invalid of ["eur",[],{Net:"unsupported"}]) {
+    assert.throws(()=>prepare(doc,[{action:"update",id:"data",props:{formats:invalid}}]),/formats/);
+  }
+});
+
+test("invalid moves are rolled back before validating subsequent operations and forward parents",()=>{
+  assert.throws(()=>prepare(base,[
+    {action:"move",id:"intro",parent:"missing",position:{after:"absent"}},
+    add("kid","heading",{text:"Child"},{parent:"later"}),
+    add("later","group",{}),
+    add("orphan","text",{text:"No parent"},{parent:"missing"}),
+    add("bad","text",{text:"Also missing"},{parent:"missing"}),
+  ]),error=>{
+    assert.deepEqual(error.issues.map(i=>i.operation),[0,3,4]);
+    assert.match(error.message,/absent/);
+    return true;
+  });
+  assert.equal(base.blocks[0].parent,"");
 });

@@ -167,3 +167,27 @@ test("chart and filter controls create real links to table columns", async ({ pa
   expect(chart.series[0].name).toBe("Net");
   expect(chart.series[0].values.every(n => n > 0)).toBe(true);
 });
+
+test("edit a column format and a live trend with a reference to the figure itself",async({page})=>{
+  await open(page,"ferry",["plan"]);
+  await page.getByText("Column formats",{exact:true}).click();
+  await field(page,"Format · Sales").selectOption("eur");
+  await field(page,"Format · Net").selectOption("integer");
+  await apply(page);
+  expect(await page.evaluate(()=>ui.s.doc.blocks.find(b=>b.id==="plan").props.formats)).toEqual({Sales:"eur",Net:"integer"});
+  await page.evaluate(()=>ui.select(["profit"]));
+  await field(page,"Trend").selectOption("formula");
+  await field(page,"Insert reference into Trend formula").selectOption("profit");
+  const formula = field(page,"Trend formula");
+  await expect(formula).toHaveValue("=profit");
+  await formula.fill("=profit - 150000");
+  await apply(page);
+  expect(await page.evaluate(()=>ui.model.resolved.profit.trend)).toBe("down");
+  await page.evaluate(()=>ui.s.edit([{action:"update",id:"fare",props:{value:11}}]));
+  expect(await page.evaluate(()=>ui.model.resolved.profit.trend)).toBe("up");
+  await page.evaluate(()=>ui.select(["plan"]));
+  await page.getByText("Column formats",{exact:true}).click();
+  await field(page,"Format · Sales").selectOption("");
+  await apply(page);
+  expect(await page.evaluate(()=>ui.s.doc.blocks.find(b=>b.id==="plan").props.formats)).toEqual({Net:"integer"});
+});

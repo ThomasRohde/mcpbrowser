@@ -48,6 +48,12 @@ This portable document uses **synthetic data**. Save it as JSON and import it as
 
 A control supplies a number, boolean, selected string or ISO date. A stat with a plain numeric literal such as `45.00` preserves its display while providing a number downstream. A code such as `0007` stays a string. `plain`, `number`, `integer`, `percent`, `usd` and `eur` are display formats. Prefix and suffix are display-only. The reader uses US English number conventions.
 
+To show a live arrow, select a figure, open **Properties → Trend → Formula** and enter `=profit - 3000`. A positive number points up, a negative number points down and zero hides the arrow. A formula can also return `'up'`, `'down'` or `'flat'`. Arrows run after the values, so `profit` can use its own value or a variance derived from it. The optional change label remains text.
+
+Choose **Column formats** in a table’s properties or send `"formats":{"Rent":"eur","Gross margin":"percent","Profit":"eur"}` in its props. Numeric cells default to grouped numbers with up to five decimal places. Pick `plain` to show the original numeric value without grouping. Text such as an account code stays text. Linked views inherit formats by name and can override them. Formulas, numeric sorting, direct cell edits and CSV use the underlying values.
+
+**Start folded** sets `collapsed:true`. A reader can expand the summary and keep that choice while inputs recalculate. Wide tables tighten their spacing, then offer horizontal controls when the columns still need more room.
+
 Use `literal: true` in stat or text props to keep formula-looking content verbatim. Version 1 documents use this when needed. Table cells are always literal data, even when they start with an equals sign.
 
 ## Names and operations
@@ -74,7 +80,7 @@ For data import, CSV and TSV use a header row. Quote fields containing line brea
 
 ## Diagnostics and limits
 
-A missing id, a circular dependency or division by zero reports an error on the affected block. Check an input's own error first. Row numbers in errors count from one in the original dataset, including rows hidden by filters.
+A missing id, a circular dependency or division by zero reports an error on the affected block. Check an input's own error first. Inline syntax errors count from the first character of the complete text field, starting at one. Row numbers in errors count from one in the original dataset, including rows hidden by filters.
 
 The [interpreter](../../site/canvas/js/calc.js) accepts a fixed grammar. Expressions cannot execute JavaScript, call the network, access object properties or mutate the document. The same code runs in the editor and in standalone HTML.
 

@@ -86,7 +86,7 @@ export class StaleError extends Error {
  * is no longer `baseUpdatedAt`. `onSeq(seq, doc)` runs once the change has its sequence
  * number, before the doc is written, so undo/redo stacks can reference it.
  */
-export async function commit(doc, change, baseUpdatedAt, onSeq, proposalId) {
+export async function commit(doc, change, baseUpdatedAt, onSeq, proposal) {
   const db = await open();
   const tx = db.transaction(["docs", "changes", "proposals"], "readwrite");
   let seq = null;
@@ -100,13 +100,15 @@ export async function commit(doc, change, baseUpdatedAt, onSeq, proposalId) {
       tx.abort();
       return;
     }
-    if (proposalId) {
-      const pending = tx.objectStore("proposals").get(proposalId);
+    if (proposal) {
+      const pending = tx.objectStore("proposals").get(proposal.id);
       pending.onsuccess = () => {
-        if (pending.result?.docId !== doc.id || pending.result.base !== baseUpdatedAt) {
+        // The immutable proposal may predate the revision being committed.
+        // Check both the reviewed proposal and the current document.
+        if (pending.result?.docId !== doc.id || pending.result.base !== proposal.base) {
           stale = true;
           tx.abort();
-        } else tx.objectStore("proposals").delete(proposalId);
+        } else tx.objectStore("proposals").delete(proposal.id);
       };
     }
     const req = tx.objectStore("changes").add(change);
@@ -130,20 +132,26 @@ export async function getChange(seq) {
   return result(db.transaction("changes").objectStore("changes").get(seq));
 }
 
-export async function listChanges(docId, limit = 50) {
+export async function visitChanges(docId, visit) {
   const db = await open();
   const index = db.transaction("changes").objectStore("changes").index("docId");
   return new Promise((resolve, reject) => {
-    const out = [];
     const req = index.openCursor(IDBKeyRange.only(docId), "prev");
     req.onsuccess = () => {
       const cur = req.result;
-      if (!cur || out.length >= limit) return resolve(out);
-      out.push(cur.value);
-      cur.continue();
+      try {
+        if (!cur || !visit(cur.value)) return resolve();
+        cur.continue();
+      } catch (error) { reject(error); }
     };
     req.onerror = () => reject(req.error);
   });
+}
+
+export async function listChanges(docId, limit = 50) {
+  const out = [];
+  if (limit > 0) await visitChanges(docId, change => out.push(change) < limit);
+  return out;
 }
 
 async function addAtRevision(store, record, updatedAt) {

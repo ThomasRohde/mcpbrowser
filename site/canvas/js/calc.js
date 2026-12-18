@@ -14,7 +14,7 @@ export const FORMULA_HELP = {
   syntax: "Start a stat value or chart series cell with =. Use {{expression}} inside heading, text, quote or callout text. Set literal:true for verbatim stat or text. Strings take single or double quotes and dates compare as ISO strings.",
   operators: "+ - * / % ^, = == != <> < <= > >=, && || !, AND OR NOT. Booleans true and false, blank null.",
   functions: "IF(test,yes,no), AND, OR, NOT, ROUND(n,digits=0), ABS, SQRT, POW, FLOOR, CEIL, LN, LOG10, EXP, SIN, COS, TAN, PI(), MIN, MAX, SUM, COUNT, AVERAGE, MEAN, MEDIAN, AT(table.column,1), WORDS(textId)",
-  stats: "plain, number, integer, percent (0.25 displays 25%), usd, eur. Display formatting never changes downstream calculations.",
+  stats: "plain, number, integer, percent (0.25 displays 25%), usd, eur. For a table use formats:{Margin:'percent',Net:'eur'}. For a stat set trend:'=profit - target' or return 'up', 'down' or 'flat'. Display formatting never changes downstream calculations.",
   rows: "Compute extra columns left to right, then filter. Use source to reference another table. Aggregate its visible rows with COUNT(orders) or SUM(orders.Total).",
   examples: ["=IF(units > 0, profit / units, 0)", "Profit: {{ROUND(profit, 2)}}", "region == 'All' || Region == region"],
 };
@@ -27,7 +27,7 @@ const PRECEDENCE = new Map([
 
 function fail(message) { throw new Error(message); }
 
-function parse(source) {
+function parse(source, offset = 0) {
   if (typeof source !== "string" || source.length > 2048) fail("Use a formula of at most 2,048 characters.");
   // A sticky lexer consumes a token only at the current position. Bracketed
   // names and strings escape the closing delimiter by doubling it.
@@ -47,7 +47,7 @@ function parse(source) {
         current = { op: "", start: source.length };
         return prior;
       }
-      fail(`Unexpected character at ${pos + 1}. Check quotes and use [brackets] for special names.`);
+      fail(`Unexpected character at ${offset + pos + source.slice(pos).search(/\S/) + 1}. Check quotes and use [brackets] for special names.`);
     }
     if (++count > 512) fail("Formula too complex. Split it into smaller steps.");
     const [, number, word, name, string, symbol] = match;
@@ -66,7 +66,7 @@ function parse(source) {
     return true;
   }
   function expect(op) {
-    if (!take(op)) fail(`Expected '${op}' at ${current.start + 1}.`);
+    if (!take(op)) fail(`Expected '${op}' at ${offset + current.start + 1}.`);
   }
   function primary(depth) {
     if (take("(")) {
@@ -80,7 +80,7 @@ function parse(source) {
     if ("literal" in current) return { kind: "literal", value: next().literal };
     const global = take("$");
     const { id, op, start, end } = next();
-    if (!id) fail(`Expected an input, value or function at ${start + 1}.`);
+    if (!id) fail(`Expected an input, value or function at ${offset + start + 1}.`);
     if (!global && KEYWORD.test(op)) return { kind: "literal", value: op === "NULL" ? null : op === "TRUE" };
     if (!global && op[0] !== "[" && take("(")) {
       const args = [];
@@ -111,7 +111,7 @@ function parse(source) {
   }
   next();
   const tree = expression(0, 0);
-  if (current.op) fail(`Unexpected '${current.op}' at ${current.start + 1}.`);
+  if (current.op) fail(`Unexpected '${current.op}' at ${offset + current.start + 1}.`);
   return { tree, refs };
 }
 
@@ -256,9 +256,9 @@ function localRef(ref, columns) {
 
 // Compile once per expression per calculation. A table may run it thousands of
 // times. Only row-dependent nodes should repeat, even for SUM(other.Sales).
-function bind(source, env, columns = []) {
+function bind(source, env, columns = [], offset = 0) {
   env.spend(1 + Math.ceil(source.length / 16));
-  const { tree, refs } = parse(source);
+  const { tree, refs } = parse(source, offset);
   const { spend, read, deps } = env;
   for (const ref of refs) {
     if (localRef(ref, columns)) ref.index = columnIndex(columns, ref.id);
@@ -316,6 +316,7 @@ function bind(source, env, columns = []) {
 }
 
 const FORMATS = new Map([
+  ["auto", { maximumFractionDigits: 5 }],
   ["integer", { maximumFractionDigits: 0 }],
   ["number", { maximumFractionDigits: 2 }],
   ["percent", { style: "percent", maximumFractionDigits: 1 }],
@@ -323,7 +324,7 @@ const FORMATS = new Map([
   ["eur", { style: "currency", currency: "EUR" }],
 ].map(([key, options]) => [key, new Intl.NumberFormat("en-US", options)]));
 
-function formatted(value, format) {
+export function formatted(value, format) {
   if (value === null) return "";
   return FORMATS.has(format) ? FORMATS.get(format).format(numeric(value)) : String(value);
 }
@@ -428,9 +429,9 @@ function formulaValue(v, env) {
 function interpolate(text, env) {
   if (!text?.includes("{{")) return text;
   let inserted = 0, count = 0;
-  return text.replace(INLINE, (_, formula) => {
+  return text.replace(INLINE, (_, formula, offset) => {
     if (++count > 128) fail("Use at most 128 inline expressions per block.");
-    const value = String(bind(formula, env)() ?? "");
+    const value = String(bind(formula, env, [], offset + 2)() ?? "");
     inserted += value.length;
     if (inserted > 32768) fail("Inline expressions added too much text. Shorten the inputs.");
     env.spend(value.length);
@@ -443,7 +444,7 @@ function interpolate(text, env) {
 export function calculate(doc) {
   const blocks = new Map(doc.blocks.map((b) => [b.id, b]));
   const [values, errors, deps, resolved, tables] = Array.from({ length: 5 }, () => Object.create(null));
-  const path = [];
+  const path = [], trends = [];
   let budget = 4000000;
   function read(id) {
     const block = blocks.get(id);
@@ -489,10 +490,12 @@ export function calculate(doc) {
         // Only unambiguous decimals should become numbers downstream.
         const parsed = !formula && typeof value === "string" ? parseCell(value) : value;
         values[id] = typeof parsed === "number" ? parsed : value;
+        if (p.trend?.startsWith("=")) trends.push({id,env});
       } else if (type === "table") {
         const table = tableData(p, env);
         tables[id] = table;
-        props = { ...p, columns: table.columns, rows: table.rows };
+        const formats = { ...(p.source && resolved[p.source]?.formats), ...p.formats };
+        props = { ...p, columns: table.columns, rows: table.rows, formats };
       } else if (type === "chart") props = chartData(p, env);
       else if (TEXT_TYPES.has(type) && !p.literal) props.text = interpolate(p.text, env);
       resolved[id] = props;
@@ -505,6 +508,25 @@ export function calculate(doc) {
     }
   }
   for (const block of doc.blocks) visit(block);
+  // Arrows are display calculations. A figure may use its own value or a
+  // variance calculated from it, without introducing a value cycle. Collect
+  // errors separately so a broken arrow cannot invalidate another figure.
+  const trendErrors = Object.create(null);
+  for (const {id,env} of trends) {
+    const props = resolved[id];
+    try {
+      const direction = formulaValue(props.trend, env);
+      if (typeof direction === "number") props.trend = direction > 0 ? "up" : direction < 0 ? "down" : "flat";
+      else if (["up","down","flat"].includes(direction)) props.trend = direction;
+      else fail("Use a number or 'up', 'down' or 'flat'.");
+    } catch (error) {
+      props.trend = "flat";
+      trendErrors[id] = ("Trend: " + error.message).slice(0,320);
+    }
+    env.deps.delete(id);
+    deps[id] = [...env.deps];
+  }
+  Object.assign(errors,trendErrors);
   return { values, errors, deps, resolved, tables };
 }
 
@@ -535,6 +557,7 @@ export function remapProps(type, props, idMap, sourceColumns = []) {
   }
   const value = (v) => typeof v === "string" && v.startsWith("=") ? rewrite(v) : v;
   if (type === "stat" && !p.literal) p.value = value(p.value);
+  if (type === "stat" && p.trend) p.trend = value(p.trend);
   if (TEXT_TYPES.has(type) && !p.literal && p.text) p.text = p.text.replace(INLINE, (_, expr) => "{{" + rewrite(expr) + "}}");
   if (type === "chart") {
     if (p.target) p.target = rename(p.target);

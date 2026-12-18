@@ -54,20 +54,31 @@ function numArr(v, name) {
   });
 }
 
+const numberFormats = ["plain", "number", "integer", "percent", "usd", "eur"];
+function columnFormats(formats = {}) {
+  if (!formats || Array.isArray(formats) || typeof formats !== "object" || Object.keys(formats).length > 128) {
+    throw Error("Set formats to an object mapping up to 128 column names to display formats.");
+  }
+  return Object.fromEntries(Object.entries(formats).map(([name,value]) =>
+    [name, oneOf(value, numberFormats, "plain", "formats." + name)]));
+}
+
 /** Accepts https URLs (and http on localhost). Optionally data:image URLs. */
 export function safeUrl(v, { allowData = false, name = "url", allowSameOrigin = true } = {}) {
   const s = str(v).trim();
   if (!s) return "";
   if (allowData && /^data:image\/(png|jpe?g|gif|webp|svg\+xml)[;,]/i.test(s)) return s;
+  const invalid = () => Error(`'${name}' must be an https:// URL` +
+    (allowData ? " or a data:image/ URL (PNG, JPEG, GIF, WebP or SVG)." : "."));
   let u;
   try {
     u = new URL(s);
   } catch {
-    throw new Error(`'${name}' is not a valid URL.`);
+    throw invalid();
   }
   const local = u.hostname === "localhost" || u.hostname === "127.0.0.1";
   if (u.username || u.password || (u.protocol !== "https:" && !(u.protocol === "http:" && local))) {
-    throw new Error(`'${name}' must be an https:// URL.`);
+    throw invalid();
   }
   if (!allowSameOrigin && u.origin === globalThis.location?.origin) {
     throw new Error(`'${name}' must not point at this site.`);
@@ -167,7 +178,7 @@ export const BLOCK_TYPES = {
   },
   table: {
     summary: "Data table.",
-    props: { columns: "string[]", rows: "scalar[][]", caption: "string", striped: "boolean", source: "optional table id for a linked view", filter: "row expression, e.g. Region == region", computed: "array of {name,formula}", collapsed: "boolean" },
+    props: { columns: "string[]", rows: "scalar[][]", caption: "string", striped: "boolean", source: "optional table id for a linked view", filter: "row expression, e.g. Region == region", computed: "array of {name,formula}", collapsed: "boolean", formats: "column name → plain | number | integer | percent | usd | eur, e.g. {Net:'eur'}" },
     example: { columns: ["Name", "Score"], rows: [["Ada", "9"], ["Linus", "7"]] },
     normalize: (p) => {
       if (p.rows !== undefined && !Array.isArray(p.rows)) throw new Error("'rows' must be an array of arrays.");
@@ -178,6 +189,7 @@ export const BLOCK_TYPES = {
           return r.slice();
         }),
         source: str(p.source), filter: str(p.filter), collapsed: bool(p.collapsed),
+        formats: columnFormats(p.formats),
         computed: (p.computed ?? []).map(c => ({ name: required(c.name, "name"), formula: required(c.formula, "formula") })),
         caption: str(p.caption),
         striped: bool(p.striped, true),
@@ -217,15 +229,15 @@ export const BLOCK_TYPES = {
   },
   stat: {
     summary: "Big number with a label, good for KPI rows (use span 3 or 4).",
-    props: { value: "string or =expression", format: "plain | number | integer | percent | usd | eur", prefix: "string", suffix: "string", label: "string", delta: "string, e.g. '+12%'", trend: "up | down | flat" },
+    props: { value: "string or =expression", format: "plain | number | integer | percent | usd | eur", prefix: "string", suffix: "string", label: "string", delta: "string, e.g. '+12%'", trend: "up | down | flat or =expression returning a signed number or one of these words" },
     example: { value: "42k", label: "Monthly users", delta: "+8%", trend: "up" },
     normalize: (p) => ({
       value: required(p.value, "value"),
-      format: oneOf(p.format, ["plain", "number", "integer", "percent", "usd", "eur"], "plain", "format"),
+      format: oneOf(p.format, numberFormats, "plain", "format"),
       prefix: str(p.prefix), suffix: str(p.suffix),
       label: str(p.label),
       delta: str(p.delta),
-      trend: oneOf(p.trend, ["up", "down", "flat"], "flat", "trend"),
+      trend: typeof p.trend === "string" && p.trend.startsWith("=") ? p.trend : oneOf(p.trend, ["up", "down", "flat"], "flat", "trend"),
     }),
   },
   callout: {
@@ -432,7 +444,7 @@ export const publicDoc = (d) => ({
 
 export function findIndex(doc, id) {
   const i = doc.blocks.findIndex((b) => b.id === id);
-  if (i < 0) throw new Error(`No element with id '${id}'. Call list_elements to see ids.`);
+  if (i < 0) throw new Error(`No element with id '${id}'. Call canvas_inspect to see ids.`);
   return i;
 }
 
@@ -680,7 +692,7 @@ export function cleanThread(t) {
   };
 }
 
-export function validateTree(doc) {
+export function validateTree(doc, report = message => { throw Error(message); }) {
   if (doc.blocks.length > 2000) throw Error("Use up to 2,000 elements per document.");
   const byId = new Map(doc.blocks.map(b => [b.id, b]));
   if (byId.size !== doc.blocks.length) throw Error("Every element needs a unique id.");
@@ -689,15 +701,22 @@ export function validateTree(doc) {
   for (const block of doc.blocks) {
     let b = block;
     for (let depth = 1; b.parent; depth++) {
-      if (depth > 8) throw Error("Circular group or nesting deeper than 8 levels at " + block.id + ".");
+      if (depth > 8) {
+        report("Circular group or nesting deeper than 8 levels at " + block.id + ".", block.id);
+        break;
+      }
       const parent = byId.get(b.parent);
-      if (parent?.type !== "group") throw Error("Missing group '" + b.parent + "' for " + b.id + ".");
-      if (parent.props.layout === "board" && b.box && b.box.x + b.span > 12) throw Error("Block " + b.id + " extends beyond the board. Use box.x + span ≤ 12.");
+      if (parent?.type !== "group") {
+        if (block === b) report("Missing group '" + b.parent + "' for " + b.id + ".", b.id);
+        break;
+      }
+      if (block === b && parent.props.layout === "board" && b.box && b.box.x + b.span > 12)
+        report("Block " + b.id + " extends beyond the board. Use box.x + span ≤ 12.", b.id);
       b = parent;
     }
     if (block.type === "table") {
       const { columns, rows, computed = [] } = block.props;
-      if (rows.length > 10000 || columns.length + computed.length > 128) throw Error("Tables support 10,000 rows and 128 columns.");
+      if (rows.length > 10000 || columns.length + computed.length > 128) report("Tables support 10,000 rows and 128 columns.", block.id);
       for (const r of rows) cells += Math.max(r.length, columns.length) + computed.length;
     }
   }

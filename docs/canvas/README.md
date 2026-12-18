@@ -29,6 +29,16 @@ Opening Canvas without a fragment resumes the last saved document. Blank pages, 
 
 The alternate [Night trains artifact](examples/night-trains.json) came from two unfamiliar agent sessions. Use **Canvas → Import JSON**. Check why the minimum jumps from 275 to 305 as you slide the original fare from €80 to €73. This comparison discounts the chosen fare by €10 against a fixed €3,200 profit target.
 
+## Try a board review
+
+Import [Harbour Roast](examples/harbour-roast.json) through **Canvas → Import canvas JSON**. The 45-block example uses fictional leases. It includes a linked shortlist, six charts, a launch timeline, a supply diagram, a risk board and an appendix.
+
+1. At a €6,500 rent ceiling, seven sites qualify and monthly profit totals €30,446.94. Open **Shortlist** and check Mill Lane’s €4,086.24. Choose **Weekdays only** to see the arrow change, then switch it off.
+2. Select the **Monthly profit** pin. Ask a connected agent to propose increasing **Staff per site** to €11,900 and include a reply to the note in the same proposal. The pending answer appears immediately.
+3. Edit an unrelated paragraph. Preview the proposal against the new page. Profit should fall to €15,746.94. Accept it, then undo the cost change. The reply remains in Notes.
+
+![Harbour Roast with aligned figures, an attached note, a nine-column table and a folded shortlist](screenshots/harbour-roast.png)
+
 ## Work without an agent
 
 - **Write** starts a paragraph. Double-click text or a table cell. Use Ctrl+B or Ctrl+I for inline emphasis, Ctrl+Enter to save and Escape to discard. Ctrl+S saves an active inline edit. A text draft can recover after a reload in that tab.
