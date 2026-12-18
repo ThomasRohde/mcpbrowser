@@ -6,9 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-18
+
+### Changed
+- On a fresh start, MCP Browser selects **Search** in the first tab and loads [WebMCP Canvas](https://thomasrohde.github.io/mcpbrowser/) in the second. This also applies when session restore is off or the only saved tab is a blank New Tab. Restored pages keep their order and the active tab. **Ctrl+T** still opens a single Search tab.
+- The GitHub Pages site and old Playground bookmarks open Canvas directly. The built-in WebMCP test fixture remains available through **Ctrl+K** and Settings.
+
 ### Added
-- **WebMCP Canvas** (`site/canvas/`), a demo page for GitHub Pages at `https://thomasrohde.github.io/mcpbrowser/canvas/`. It starts as a blank page. An agent builds it in real time through 27 WebMCP tools: headings, text, images, lists, tables, charts, stats, callouts, quotes, code, buttons, embeds, dividers and spacers in a 12-column grid, plus theme and scoped custom CSS. Every edit goes in a change log with a **Revert** button. Undo and redo, named snapshots, several canvases, and JSON and HTML export and import are also available. Canvases are saved in the browser's IndexedDB and are never sent to a server.
-- A `Pages` workflow publishes `site/` and the built-in WebMCP playground to GitHub Pages when they change on `main`.
+- Build interactive documents, dashboards and presentations with Canvas. Edit directly or work with an agent through 14 WebMCP tools. Preview proposed changes, keep unrelated edits and export an interactive HTML file. Documents are saved locally in the browser.
+- Links to examples and saved documents open in Present mode. Press **Esc** to return to the editor.
 
 ## [1.11.0] - 2026-12-18
 
