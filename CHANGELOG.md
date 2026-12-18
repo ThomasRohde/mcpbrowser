@@ -4,6 +4,12 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **WebMCP Canvas** (`site/canvas/`), a demo page for GitHub Pages at `https://thomasrohde.github.io/mcpbrowser/canvas/`. It starts as a blank page. An agent builds it in real time through 27 WebMCP tools: headings, text, images, lists, tables, charts, stats, callouts, quotes, code, buttons, embeds, dividers and spacers in a 12-column grid, plus theme and scoped custom CSS. Every edit goes in a change log with a **Revert** button. Undo and redo, named snapshots, several canvases, and JSON and HTML export and import are also available. Canvases are saved in the browser's IndexedDB and are never sent to a server.
+- A `Pages` workflow publishes `site/` and the built-in WebMCP playground to GitHub Pages when they change on `main`.
+
 ## [1.11.0] - 2026-12-18
 
 ### Added
