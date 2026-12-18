@@ -63,6 +63,10 @@ const SLOW_TOOL_NOTE_MS: u64 = 2_000;
 const AGENT_CHIPS_HEIGHT: f32 = 44.0;
 /// Height of the page tools and trace drawer when it is expanded.
 const DRAWER_HEIGHT: f32 = 320.0;
+/// Height of the drawer header, which stays visible when the drawer is collapsed.
+const DRAWER_HEADER_HEIGHT: f32 = 36.0;
+/// The agent chat keeps at least this height; the drawer shrinks first.
+const CHAT_MIN_HEIGHT: f32 = 260.0;
 /// At most one automatic reload per tab in this interval after a renderer crash or hang,
 /// so a page that crashes on load does not reload in a loop.
 const AUTO_RELOAD_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -8098,7 +8102,9 @@ impl BrowserApp {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_h_0()
+                    // Keep room for the agent header and composer. On a short window
+                    // the drawer shrinks instead.
+                    .min_h(px(CHAT_MIN_HEIGHT))
                     .overflow_hidden()
                     .child(self.render_agent_panel(cx)),
             )
@@ -8293,7 +8299,9 @@ impl BrowserApp {
         div()
             .flex()
             .flex_col()
-            .flex_none()
+            .flex_shrink(1.0)
+            .min_h(px(DRAWER_HEADER_HEIGHT))
+            .overflow_hidden()
             .bg(theme.background)
             .border_t_1()
             .border_color(theme.border)
@@ -8302,7 +8310,8 @@ impl BrowserApp {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .h(px(36.0))
+                    .flex_none()
+                    .h(px(DRAWER_HEADER_HEIGHT))
                     .px_2()
                     .child(tab_button(
                         "drawer-tab-tools",
@@ -8358,6 +8367,7 @@ impl BrowserApp {
                         .flex()
                         .flex_col()
                         .h(px(DRAWER_HEIGHT))
+                        .flex_shrink(1.0)
                         .min_h_0()
                         .overflow_hidden()
                         .border_t_1()
