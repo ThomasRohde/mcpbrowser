@@ -161,3 +161,23 @@ test("alternate endings forecast the exact result without editing the running sc
   assert.match(after.resolved.usher_time.text, /94 s$/);
   assert.equal(after.resolved.father_time.text, before.resolved.father_time.text);
 });
+
+test("portable handoffs and public starter examples stay executable",async()=>{
+  const {readFile}=await import("node:fs/promises");
+  const doc = path=>readFile(new URL("../../docs/canvas/"+path,import.meta.url),"utf8");
+  const ferry = fromExport(await doc("examples/island-line.json"));
+  const train = fromExport(await doc("examples/night-trains.json"));
+  assert.equal(run(ferry).values.profit,214000);
+  assert.equal(run(ferry).values.gain,91890);
+  assert.equal(run(train).values.ridersNeeded,275);
+  assert.equal(run(train,{fare:73}).values.ridersNeeded,305);
+  for (const artifact of [train,ferry]) {
+    assert.equal(artifact.threads[0].resolved,true);
+    assert.ok(artifact.threads[0].replies.length);
+  }
+  const batches=[...(await doc("webmcp.md")).matchAll(/```json\s*([\s\S]*?)```/g)].map(m=>JSON.parse(m[1]));
+  const first=prepare(newDoc(),batches[0].operations).doc;
+  const second=prepare(first,batches[1].operations).doc;
+  assert.equal(run(first).values.net,250);
+  assert.equal(run(second).values.net,320);
+});

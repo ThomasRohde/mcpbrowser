@@ -27,6 +27,7 @@ try {
     await page.locator("#page .cv-block").first().waitFor({timeout:5000});
   };
   for (const {id} of GALLERY) {
+    await page.emulateMedia({colorScheme:id==="waves"?"dark":"light",reducedMotion:"reduce"});
     await open(id);
     await shot(id);
     if (id==="air") {
@@ -45,6 +46,7 @@ try {
     }
   }
   await page.setViewportSize({width:390,height:844});
+  await page.emulateMedia({colorScheme:"dark",reducedMotion:"reduce"});
   await open("waves");
   await shot("phone");
 } finally {

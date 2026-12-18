@@ -33,3 +33,25 @@ A quiet work surface surrounds a strong authored page. Instrument Sans for the i
 ```
 
 A permanent activity feed consumed too much width in the original. Put it behind history, surface incoming proposals at the point of work and reserve space for an inspector only when asked. Give the empty page real starting material and original gallery illustrations instead of a marketing hero. Keep presentation and standalone output free of editing affordances.
+
+## How the pieces fit together
+
+- **One vocabulary.** [The registry](../../site/canvas/js/model.js) owns type names, examples, normalizers and field descriptions. The insertion menu, Properties forms, renderer and agent guide use those names. A group can flow, hold a placed grid or act as a presentation frame. Copying a composition remaps its internal references. Independent copies can evolve separately.
+- **One write path.** [Commands](../../site/canvas/js/commands.js) prepare a batch against a copy, then validate the whole tree. [Session](../../site/canvas/js/session.js) serializes work in one tab. [Storage](../../site/canvas/js/store.js) checks the base version inside the transaction that appends history, saves the new document and consumes any accepted proposal. BroadcastChannel prompts other tabs to reread. A failed comparison rejects stale intent. The caller must inspect current state before retrying.
+- **Two kinds of experimentation.** Validation can calculate named results without changing the open document. Interactive preview runs against a disposable candidate. Acceptance checks the base again and commits only proposed operations. Human and agent edits have the same inverse operations. Selective revert skips newer conflicting fields and refuses inverses that would introduce broken references.
+- **One calculation and rendering path.** [Calculations](calculations.md) resolve the graph without running source as code. Recoverable errors stay visible on the relevant block. [Rendering](../../site/canvas/js/render.js) reuses keyed elements for unchanged content. The [HTML writer](../../site/canvas/js/export.js) packages the shared modules, page, reader controls, fonts and licenses into one file. This keeps local control changes and keyboard interaction available offline.
+- **Progressive discovery.** Refocus 27 tools into 11. Keep initial reads small, expand by type or relationship, and ask for geometry only where useful. Examples can be constructed with ordinary operations. A client with cached PR 23 tool names needs to rediscover them. See the [tool migration notes](webmcp.md#transition-from-pr-23).
+
+## Trust and migration
+
+The page treats imported fields and agent content as data. It builds DOM nodes for a Markdown subset, keeps SVG illustrations in image elements, scopes a restricted set of CSS declarations to the page and gates remote images and sandboxed frames behind load buttons. An embed can run its own scripts in its sandbox. Review the displayed origin before loading external content. Standalone HTML applies a content security policy and omits the editor, history, proposals and threads. It still carries the source data needed for interaction, even when a view hides some rows.
+
+Imports and branches create new documents. The agent has no tool for permanent document deletion. Agent block deletion requires human review, and destructive history operations are restricted to the editor. Host permissions remain separate. Agent attribution records which path committed an edit. It cannot authenticate an individual or prove which model produced content.
+
+IndexedDB v2 adds a proposals store. Reading a v1 record converts it in memory. The first successful edit writes v2 under the existing ID. Snapshots and old history entries are converted when used. Text that resembles a new expression stays literal. Unsupported legacy styling remains in the editable source but is disabled. A document that cannot be read is left in storage and offered as a recovery download.
+
+**Deployment consideration.** Close older tabs if the database upgrade is blocked. Rolling back the website alone leaves a v2 database which the v1 client cannot open. Back up editable JSON before rollout and use a v2-capable client for recovery. No production migration is part of this branch.
+
+## Progress and review
+
+The implementation followed the roadmap above. An initial agent exercise exposed missing calculated previews and ambiguous note diffs. The next editor could then request schemas and formulas together, test outcomes by ID and see the reply and status in history. After the end-to-end handoff, two independent review rounds covered editing and data integrity, then keyboard, phone and presentation use. The [verification record](verification.md) details the fixes, evidence and remaining limits.
