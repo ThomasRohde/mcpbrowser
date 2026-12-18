@@ -373,6 +373,52 @@ mod win {
         controller: ICoreWebView2Controller,
         webview: ICoreWebView2,
         in_private: bool,
+        bridge_script: Rc<RefCell<BridgeScript>>,
+    }
+
+    /// Settings changes can arrive faster than WebView2 installs startup scripts.
+    /// Keep the last working script until the newer installation succeeds.
+    #[derive(Default)]
+    struct BridgeScript {
+        requested: u64,
+        installed: Option<(u64, String)>,
+    }
+
+    impl BridgeScript {
+        fn request(&mut self) -> u64 {
+            self.requested += 1;
+            self.requested
+        }
+
+        fn obsolete_id(&mut self, version: u64, id: String) -> Option<String> {
+            if self.installed.as_ref().is_some_and(|(current, _)| *current > version) {
+                return Some(id);
+            }
+            self.installed.replace((version, id)).map(|(_, old)| old)
+        }
+
+        fn installed(&mut self, view: &ICoreWebView2, version: u64, id: String) {
+            if let Some(old) = self.obsolete_id(version, id) {
+                let old = HSTRING::from(old.as_str());
+                if let Err(err) = unsafe {
+                    view.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(old.as_ptr()))
+                } {
+                    tracing::warn!("Could not retire the previous WebMCP startup script: {err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_order_bridge_installations_keep_the_latest_configuration() {
+        let mut scripts = BridgeScript::default();
+        let older = scripts.request();
+        let newer = scripts.request();
+        assert_eq!(scripts.obsolete_id(newer, "latest".into()), None);
+        assert_eq!(scripts.obsolete_id(0, "initial".into()).as_deref(), Some("initial"));
+        assert_eq!(scripts.obsolete_id(older, "old".into()).as_deref(), Some("old"));
+        let next = scripts.request();
+        assert_eq!(scripts.obsolete_id(next, "next".into()).as_deref(), Some("latest"));
     }
 
     struct HostInner {
@@ -1055,13 +1101,34 @@ mod win {
                 enable_legacy_navigator_compat: config.enable_legacy_navigator_compat,
                 enable_declarative_forms: config.enable_declarative_forms,
             };
-            let tab_ids: Vec<TabId> = {
+            let script = HSTRING::from(webmcp_bridge_js::build_init_script(&config).as_str());
+            let tabs: Vec<_> = {
                 let mut guard = self.inner.borrow_mut();
                 guard.config = config;
-                guard.tabs.keys().copied().collect()
+                guard.tabs.iter().map(|(&id, tab)| {
+                    (id, tab.webview.clone(), tab.bridge_script.clone())
+                }).collect()
             };
-            for tab_id in tab_ids {
+            for (tab_id, webview, state) in tabs {
                 let _ = self.send_bridge_message(tab_id, &msg);
+                // PostWebMessage updates only the current document. Replace the
+                // bootstrap too so navigation and reload use the new settings.
+                let version = state.borrow_mut().request();
+                let installed_view = webview.clone();
+                let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                    move |result, id| {
+                        match result {
+                            Ok(()) => state.borrow_mut().installed(&installed_view, version, id),
+                            Err(err) => tracing::warn!("Could not update WebMCP on {tab_id}: {err}"),
+                        }
+                        Ok(())
+                    },
+                ));
+                if let Err(err) = unsafe {
+                    webview.AddScriptToExecuteOnDocumentCreated(PCWSTR(script.as_ptr()), &handler)
+                } {
+                    tracing::warn!("Could not schedule WebMCP update on {tab_id}: {err}");
+                }
             }
         }
     }
@@ -1132,6 +1199,7 @@ mod win {
                 attach_controller_events(inner_cb.clone(), tab_id, &controller);
                 attach_webview_events(inner_cb.clone(), tab_id, &webview, &env_for_menu);
 
+                let bridge_script = Rc::new(RefCell::new(BridgeScript::default()));
                 let (is_active, bounds, config, event_tx, pending_cookies) = {
                     let mut guard = inner_cb.borrow_mut();
                     let is_active = guard.viewport_visible && guard.active_tab == Some(tab_id);
@@ -1149,6 +1217,7 @@ mod win {
                             controller: controller.clone(),
                             webview: webview.clone(),
                             in_private,
+                            bridge_script: bridge_script.clone(),
                         },
                     );
                     (is_active, bounds, config, tx, pending_cookies)
@@ -1176,7 +1245,7 @@ mod win {
 
                 let script_handler =
                     AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
-                        move |res, _script_id| {
+                        move |res, script_id| {
                             let Some(url_for_nav) = request_for_nav
                                 .finish(&mut inner_for_nav.borrow_mut().pending_tabs)
                             else {
@@ -1189,6 +1258,8 @@ mod win {
                                         "AddScriptToExecuteOnDocumentCreated failed: {err}"
                                     ),
                                 });
+                            } else {
+                                bridge_script.borrow_mut().installed(&webview_for_nav, 0, script_id);
                             }
                             let _ = tx_for_script.send(HostEvent::TabReady { tab_id });
                             if !url_for_nav.is_empty() {
@@ -1989,7 +2060,14 @@ mod win {
             env.cast::<ICoreWebView2Environment9>(),
         ) {
             let tx = tx.clone();
+            let host = Rc::downgrade(&inner);
             let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_wv, args| {
+                // Private selections must never enter a persisted agent conversation.
+                if !host.upgrade().is_some_and(|inner| {
+                    inner.borrow().tabs.get(&tab_id).is_some_and(|tab| !tab.in_private)
+                }) {
+                    return Ok(());
+                }
                 let Some(args) = args else {
                     return Ok(());
                 };

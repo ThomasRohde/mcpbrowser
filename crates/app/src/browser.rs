@@ -261,6 +261,10 @@ impl TabState {
         self.url == NEW_TAB_URL
     }
 
+    fn can_attach(&self) -> bool {
+        !self.is_inprivate && !self.is_new_tab()
+    }
+
     fn discovery(&self) -> ToolDiscovery {
         ToolDiscovery {
             loading: self.loading,
@@ -289,6 +293,31 @@ impl TabState {
         self.selected_tool = None;
         self.last_result = None;
     }
+}
+
+/// A pending first turn must not silently follow a tab switch or navigation
+/// during connection. Never hold a private URL or title in the queued message.
+#[derive(Debug, PartialEq, Eq)]
+struct PromptTargets {
+    active: Option<(TabId, String)>,
+    attached: Vec<(TabId, String)>,
+}
+
+impl PromptTargets {
+    fn capture(active: Option<&TabState>, tabs: &[TabState], attached: &[TabId]) -> Self {
+        Self {
+            active: active.filter(|t| !t.is_inprivate).map(|t| (t.id, t.url.clone())),
+            attached: attached.iter().filter_map(|id| {
+                tabs.iter().find(|t| t.id == *id && t.can_attach()).map(|t| (t.id, t.url.clone()))
+            }).collect(),
+        }
+    }
+}
+
+struct QueuedPrompt {
+    entry_id: usize,
+    text: String,
+    targets: PromptTargets,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -342,12 +371,58 @@ fn trim_downloads(items: &mut Vec<DownloadItem>) {
     });
 }
 
-struct PendingCustomExec {
+/// Both inspector and MCP calls belong to a specific tab and tool registration.
+/// A tab may have several concurrent MCP requests even though the runner shows one.
+struct PendingToolCall {
     call_id: String,
     tab_id: TabId,
-    tool_name: String,
+    tool: ToolDescriptor,
     started_at: std::time::Instant,
     response_tx: Option<oneshot::Sender<Result<ToolInvocationResult, String>>>,
+}
+
+impl PendingToolCall {
+    fn failure(&self, reason: &str) -> ToolInvocationResult {
+        failed_invocation(
+            self.call_id.clone(),
+            self.tool.name.clone(),
+            self.started_at.elapsed().as_millis() as u64,
+            reason.to_string(),
+        )
+    }
+
+    fn abandoned(&self) -> bool {
+        self.response_tx.as_ref().is_some_and(|tx| tx.is_closed())
+    }
+
+    fn matches(&self, tab_id: TabId, tool_name: &str) -> bool {
+        self.tab_id == tab_id && self.tool.name == tool_name
+    }
+
+    fn take_bridge_result(
+        pending: &mut HashMap<String, Self>,
+        tab_id: TabId,
+        result: &ToolInvocationResult,
+    ) -> Option<Self> {
+        let call = pending.get(&result.call_id)?;
+        if !call.matches(tab_id, &result.tool_name) {
+            return None;
+        }
+        pending.remove(&result.call_id)
+    }
+
+    fn bridge_ids_for_tab(pending: &HashMap<String, Self>, tab_id: TabId) -> Vec<String> {
+        pending.values()
+            .filter(|call| call.tab_id == tab_id)
+            .map(|call| call.call_id.clone())
+            .collect()
+    }
+}
+
+struct PendingCdpCall {
+    tab_id: TabId,
+    /// Only the inspector's explicit probe has no MCP recipient.
+    response_tx: Option<oneshot::Sender<Result<String, String>>>,
 }
 
 enum PendingApprovalAction {
@@ -420,6 +495,26 @@ struct RunnerField {
     field: Field,
     control: FormControl,
     _edit: Option<Subscription>,
+}
+
+/// Kept only in memory while another tab is active. Preserve the controls and
+/// raw JSON, since an in-progress edit may not be valid tool arguments yet.
+struct RunnerDraft {
+    tool: ToolDescriptor,
+    mode: RunnerMode,
+    json: String,
+    fields: Vec<RunnerField>,
+    error: Option<String>,
+}
+
+impl RunnerDraft {
+    fn take_for(
+        drafts: &mut HashMap<TabId, Self>,
+        tab_id: TabId,
+        tool: &ToolDescriptor,
+    ) -> Option<Self> {
+        drafts.remove(&tab_id).filter(|draft| &draft.tool == tool)
+    }
 }
 
 impl RunnerField {
@@ -717,9 +812,9 @@ pub struct BrowserApp {
     status_toast: Option<(String, bool)>,
 
     // MCP <-> WebView2 bridge routing & HITL
-    pending_mcp_calls: HashMap<String, oneshot::Sender<Result<ToolInvocationResult, String>>>,
-    pending_cdp_calls: HashMap<String, oneshot::Sender<Result<String, String>>>,
-    pending_custom_execs: HashMap<String, PendingCustomExec>,
+    pending_bridge_calls: HashMap<String, PendingToolCall>,
+    pending_cdp_calls: HashMap<String, PendingCdpCall>,
+    pending_custom_execs: HashMap<String, PendingToolCall>,
     /// Custom tools that hit the timeout but whose `Runtime.evaluate` has not settled yet.
     /// `Runtime.terminateExecution` cannot cancel pending timers or awaits, so the tab stays
     /// busy until the late reply arrives or the tab navigates. Maps request id to tab.
@@ -741,7 +836,7 @@ pub struct BrowserApp {
     remember_session_pickers: bool,
     agent_permissions: Vec<(Uuid, String, oneshot::Sender<bool>)>,
     agent_busy: bool,
-    queued_prompt: Option<(usize, String)>,
+    queued_prompt: Option<QueuedPrompt>,
     last_user_prompt: Option<String>,
     chat_entries: Vec<ChatEntry>,
     chat_history: Vec<SavedChatSession>,
@@ -753,6 +848,7 @@ pub struct BrowserApp {
     runner_mode: RunnerMode,
     form_fields: Vec<RunnerField>,
     runner_error: Option<String>,
+    runner_drafts: HashMap<TabId, RunnerDraft>,
 
     // Tools inspector disclosure state
     tool_runner_collapsed: bool,
@@ -1244,7 +1340,7 @@ impl BrowserApp {
             report_notice: None,
             last_action_summary: None,
             status_toast: None,
-            pending_mcp_calls: HashMap::new(),
+            pending_bridge_calls: HashMap::new(),
             pending_cdp_calls: HashMap::new(),
             pending_custom_execs: HashMap::new(),
             expired_custom_execs: HashMap::new(),
@@ -1271,6 +1367,7 @@ impl BrowserApp {
             runner_mode: RunnerMode::Form,
             form_fields: Vec::new(),
             runner_error: None,
+            runner_drafts: HashMap::new(),
             tool_runner_collapsed: false,
             tool_schema_open: false,
             tool_code_open: false,
@@ -1773,7 +1870,7 @@ impl BrowserApp {
     fn toggle_attached_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
         if let Some(pos) = self.attached_tab_ids.iter().position(|id| *id == tab_id) {
             self.attached_tab_ids.remove(pos);
-        } else {
+        } else if self.tabs.iter().any(|t| t.id == tab_id && t.can_attach()) {
             self.attached_tab_ids.push(tab_id);
         }
         cx.notify();
@@ -1809,6 +1906,7 @@ impl BrowserApp {
     }
 
     fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.attached_tab_ids.clear();
         let had_messages = !self.chat_entries.is_empty();
         self.archive_current_chat();
         self.expanded_tool_calls.clear();
@@ -1857,18 +1955,21 @@ impl BrowserApp {
         self.chat_scroller.update(cx, |scroller, cx| {
             scroller.reset(len, cx);
         });
+        // Even two chats with the same agent have distinct conversation state.
+        // Retire the old generation before it can append late replies here.
+        let was_connected = self.agent_session.is_some();
+        self.teardown_agent_session("Cancelled because you restored a different chat");
+        self.attached_tab_ids.clear();
         if restored.agent != self.settings.selected_agent {
-            let was_connected = self.agent_session.is_some();
-            self.teardown_agent_session("Cancelled because you restored a chat from another agent");
             self.settings.selected_agent = restored.agent;
             self.agent_selectors = self.settings.cached_agent_selectors();
             self.save_settings();
-            if was_connected {
-                self.connect_agent(window, cx);
-            }
+        }
+        if was_connected {
+            self.connect_agent(window, cx);
         }
         self.save_chat_history();
-        self.set_status_toast(format!("Restored chat · {}", restored.title), false, cx);
+        self.set_status_toast("Chat history restored. The agent starts with a fresh session.", false, cx);
     }
 
     fn toggle_tool_call_expanded(&mut self, entry_id: usize, row_ix: usize, cx: &mut Context<Self>) {
@@ -1910,6 +2011,24 @@ impl BrowserApp {
         if matches!(event, InputEvent::Change) && self.runner_error.take().is_some() {
             cx.notify();
         }
+    }
+
+    fn save_runner_draft(&mut self, cx: &App) {
+        let Some(tool) = self.active_tab().and_then(|tab| {
+            let name = tab.selected_tool.as_ref()?;
+            tab.tools.iter().find(|tool| &tool.name == name).cloned()
+        }) else {
+            self.form_fields.clear();
+            self.runner_error = None;
+            return;
+        };
+        self.runner_drafts.insert(self.active_tab_id, RunnerDraft {
+            tool,
+            mode: self.runner_mode,
+            json: self.args_input.read(cx).value().to_string(),
+            fields: std::mem::take(&mut self.form_fields),
+            error: self.runner_error.take(),
+        });
     }
 
     fn set_tool_arguments(
@@ -2070,9 +2189,11 @@ impl BrowserApp {
         }
     }
 
-    fn stop_agent_turn(&mut self, cx: &mut Context<Self>) {
+    fn stop_agent_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.agent_permissions.clear();
-        if self.queued_prompt.take().is_some() {
+        if self.queued_prompt.is_some() {
+            let text = self.recover_queued_prompt("Stopped while connecting.".into(), window, cx);
+            self.set_status_toast(text, false, cx);
             self.agent_busy = false;
         } else if let Some(handle) = &self.agent_session {
             handle.cancel_turn();
@@ -2425,7 +2546,7 @@ impl BrowserApp {
             return;
         }
         if self.agent_busy {
-            self.stop_agent_turn(cx);
+            self.stop_agent_turn(window, cx);
         }
     }
 
@@ -3018,10 +3139,7 @@ impl BrowserApp {
     fn navigate_active_to(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let url = self.resolve_url(raw_url);
         let tab_id = self.active_tab_id;
-        self.cancel_pending_approvals_for_tab(
-            tab_id,
-            "Cancelled because the tab navigated before approval completed",
-        );
+        self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", true, cx);
         let is_nt = url == NEW_TAB_URL;
         let mut needs_create = false;
         let mut needs_dispose = false;
@@ -3098,6 +3216,7 @@ impl BrowserApp {
     }
 
     fn open_tab(&mut self, url: String, private: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_runner_draft(cx);
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let resolved = self.resolve_url(&url);
@@ -3164,6 +3283,7 @@ impl BrowserApp {
         if self.active_tab_id == tab_id || !self.tabs.iter().any(|tab| tab.id == tab_id) {
             return;
         }
+        self.save_runner_draft(cx);
         self.active_tab_id = tab_id;
         if let Some(tab) = self.active_tab().cloned() {
             if !tab.is_new_tab() {
@@ -3177,7 +3297,14 @@ impl BrowserApp {
                 .as_ref()
                 .and_then(|name| tab.tools.iter().find(|t| &t.name == name))
             {
-                self.set_tool_arguments(tool, &tool.sample_arguments(), window, cx);
+                if let Some(draft) = RunnerDraft::take_for(&mut self.runner_drafts, tab_id, tool) {
+                    self.args_input.update(cx, |s, cx| s.set_value(draft.json, window, cx));
+                    self.runner_mode = draft.mode;
+                    self.form_fields = draft.fields;
+                    self.runner_error = draft.error;
+                } else {
+                    self.set_tool_arguments(tool, &tool.sample_arguments(), window, cx);
+                }
             } else {
                 self.form_fields.clear();
                 self.runner_error = None;
@@ -3190,10 +3317,8 @@ impl BrowserApp {
     }
 
     fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_pending_approvals_for_tab(
-            tab_id,
-            "Cancelled because the tab was closed before approval completed",
-        );
+        self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab was closed", true, cx);
+        self.attached_tab_ids.retain(|id| *id != tab_id);
         if self.tabs.len() <= 1 {
             // Closing the last tab disposes its live WebView2 controller (stopping scripts/audio)
             // and resets the slot to a clean regular New Tab page.
@@ -3291,72 +3416,37 @@ impl BrowserApp {
         self.runner_error = None;
 
         let call_id = Uuid::new_v4().to_string();
-        let is_custom = tab
-            .tools
-            .iter()
-            .find(|t| t.name == tool_name)
-            .is_some_and(|t| t.source.is_custom());
-
-        if is_custom {
-            self.dispatch_custom_tool_call(
-                call_id,
-                tab.id,
-                tool_name,
-                parsed_args,
-                None,
-                cx,
-            );
-            cx.notify();
-            return;
-        }
-
-        let msg = HostToBridgeMessage::InvokeTool {
-            call_id: call_id.clone(),
-            tool_name: tool_name.clone(),
-            arguments: parsed_args.clone(),
-        };
-
-        if let Some(host) = &self.webview_host {
-            match host.send_bridge_message(tab.id, &msg) {
-                Ok(()) => {
-                    if let Some(t) = self.tab_mut(tab.id) {
-                        t.in_flight_call_id = Some(call_id);
-                        t.pending_hitl = None;
-                    }
-                    self.push_trace(
-                        tab.id,
-                        TraceKind::InvocationStart,
-                        format!("Manual invoke '{tool_name}'"),
-                        Some(parsed_args),
-                    );
-                }
-                Err(err) => {
-                    self.push_trace(
-                        tab.id,
-                        TraceKind::Error,
-                        format!("Failed to invoke '{tool_name}': {err}"),
-                        None,
-                    );
-                }
-            }
-        }
+        self.dispatch_page_tool(call_id, tab.id, tool_name, parsed_args, None, cx);
         cx.notify();
     }
 
     fn cancel_in_flight(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab().cloned() else {
-            return;
-        };
-        let Some(call_id) = tab.in_flight_call_id.clone() else {
-            return;
-        };
-        if let Some(host) = &self.webview_host {
-            let _ = host.send_bridge_message(
-                tab.id,
-                &HostToBridgeMessage::CancelInvocation { call_id },
-            );
+        if let Some(id) = self.active_tab().and_then(|t| t.in_flight_call_id.clone()) {
+            self.cancel_tool_call(&id, "Cancelled in Page tools", cx);
         }
         cx.notify();
+    }
+
+    fn cancel_tool_call(&mut self, id: &str, reason: &str, cx: &mut Context<Self>) {
+        let pending = if let Some(call) = self.pending_bridge_calls.remove(id) {
+            if let Some(host) = &self.webview_host {
+                let _ = host.send_bridge_message(
+                    call.tab_id,
+                    &HostToBridgeMessage::CancelInvocation { call_id: id.into() },
+                );
+            }
+            call
+        } else {
+            let Some(request) = self.pending_custom_execs.iter()
+                .find_map(|(key, p)| (p.call_id == id).then(|| key.clone())) else {
+                return;
+            };
+            let Some(call) = self.pending_custom_execs.remove(&request) else { return };
+            self.terminate_custom_exec(call.tab_id, request);
+            call
+        };
+        let res = pending.failure(reason);
+        self.finish_tool_invocation(pending, res, cx);
     }
 
     fn refresh_active_tools(&mut self, cx: &mut Context<Self>) {
@@ -3446,12 +3536,9 @@ impl BrowserApp {
         })
         .to_string();
 
-        host.call_devtools_protocol_method(
-            tab_id,
-            Uuid::new_v4().to_string(),
-            "Runtime.evaluate",
-            &params,
-        );
+        let id = Uuid::new_v4().to_string();
+        self.pending_cdp_calls.insert(id.clone(), PendingCdpCall { tab_id, response_tx: None });
+        host.call_devtools_protocol_method(tab_id, id, "Runtime.evaluate", &params);
         self.push_trace(
             tab_id,
             TraceKind::BridgeInit,
@@ -3724,6 +3811,9 @@ impl BrowserApp {
     fn handle_mcp_command(&mut self, cmd: McpCommand, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             McpCommand::Navigate { url, response_tx } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 if self.active_tab().is_some_and(|t| t.is_inprivate) {
                     let _ = response_tx.send(Err(
                         "MCP tools cannot navigate or control InPrivate tabs.".to_string(),
@@ -3746,6 +3836,9 @@ impl BrowserApp {
                 tab_id,
                 response_tx,
             } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     if tab.is_inprivate {
                         let _ = response_tx.send(Err(
@@ -3828,6 +3921,9 @@ impl BrowserApp {
                 params_json,
                 response_tx,
             } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 let Some(target_tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
                     let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
                     return;
@@ -3898,7 +3994,7 @@ impl BrowserApp {
                 }
             }
             McpCommand::PruneAbandonedApprovals => {
-                self.prune_abandoned_approvals();
+                self.prune_abandoned_calls(cx);
                 cx.notify();
             }
             McpCommand::InvokePageTool {
@@ -4310,14 +4406,15 @@ impl BrowserApp {
                 .selected_tool
                 .as_ref()
                 .and_then(|name| effective.iter().find(|t| &t.name == name));
+            if previous != current {
+                self.runner_drafts.remove(&tab_id);
+            }
             if current.is_none() {
                 tab.selected_tool = effective.first().map(|t| t.name.clone());
                 if is_active_tab {
                     auto_selected_tool = effective.first().cloned();
                 }
-            } else if is_active_tab
-                && previous.map(|t| &t.input_schema) != current.map(|t| &t.input_schema)
-            {
+            } else if is_active_tab && previous != current {
                 auto_selected_tool = current.cloned();
             }
             // Do not show a result for a withdrawn registration under a new
@@ -4584,20 +4681,26 @@ impl BrowserApp {
             .values()
             .find(|p| p.tab_id == tab_id)
         {
+            let error = format!(
+                "Custom tool '{}' is still running on this tab ({} s so far). Wait for it to finish before you call '{tool_name}'.",
+                busy.tool.name,
+                busy.started_at.elapsed().as_secs()
+            );
             if let Some(tx) = response_tx {
-                let _ = tx.send(Err(format!(
-                    "Custom tool '{}' is still running on this tab ({} s so far). Wait for it to finish before you call '{tool_name}'.",
-                    busy.tool_name,
-                    busy.started_at.elapsed().as_secs()
-                )));
+                let _ = tx.send(Err(error));
+            } else {
+                self.runner_error = Some(error);
             }
             return;
         }
         if self.expired_custom_execs.values().any(|t| *t == tab_id) {
+            let error = format!(
+                "An earlier custom tool on this tab was stopped but still has pending work. Reload the tab before running '{tool_name}' again."
+            );
             if let Some(tx) = response_tx {
-                let _ = tx.send(Err(format!(
-                    "An earlier custom tool on this tab timed out and its async work has not stopped yet, so '{tool_name}' was not run. Reload the tab (browser_navigate to the same URL) to reset the page, then try again."
-                )));
+                let _ = tx.send(Err(error));
+            } else {
+                self.runner_error = Some(error);
             }
             return;
         }
@@ -4618,10 +4721,10 @@ impl BrowserApp {
         let req_id = Uuid::new_v4().to_string();
         self.pending_custom_execs.insert(
             req_id.clone(),
-            PendingCustomExec {
+            PendingToolCall {
                 call_id: call_id.clone(),
                 tab_id,
-                tool_name: tool_name.clone(),
+                tool: spec.to_descriptor(&site_scope),
                 started_at: std::time::Instant::now(),
                 response_tx,
             },
@@ -4652,8 +4755,6 @@ impl BrowserApp {
         self.expired_custom_execs.insert(req_id, tab_id);
         if let Some(host) = self.webview_host.clone() {
             let terminate_id = Uuid::new_v4().to_string();
-            let (term_tx, _) = oneshot::channel();
-            self.pending_cdp_calls.insert(terminate_id.clone(), term_tx);
             host.call_devtools_protocol_method(
                 tab_id,
                 terminate_id,
@@ -4672,21 +4773,16 @@ impl BrowserApp {
         self.terminate_custom_exec(pending.tab_id, req_id.to_string());
         let err = format!(
             "Custom tool '{}' did not finish within {secs} s, so mcpbrowser stopped its running script to keep the page responsive. Make the tool return within about 1 s: do less work per call and wait between steps. If the tool still has pending async steps, reload the tab before calling another custom tool.",
-            pending.tool_name
+            pending.tool.name
         );
-        let res = failed_invocation(
-            pending.call_id,
-            pending.tool_name,
-            pending.started_at.elapsed().as_millis() as u64,
-            err,
-        );
-        self.finish_tool_invocation(pending.tab_id, res, pending.response_tx, cx);
+        let res = pending.failure(&err);
+        self.finish_tool_invocation(pending, res, cx);
         cx.notify();
     }
 
     /// Fail every tool call that waits on this tab's page. Returns how many were stopped.
     ///
-    /// `context_destroyed` is true when the page's JS context is gone (renderer exited).
+    /// `context_destroyed` is true when leaving a document or its renderer has exited.
     /// Otherwise (renderer hung) running custom tools are sent `Runtime.terminateExecution`
     /// and keep the tab busy until they settle or the tab navigates.
     fn fail_in_flight_calls_for_tab(
@@ -4698,6 +4794,11 @@ impl BrowserApp {
     ) -> usize {
         let mut stopped = 0;
         if context_destroyed {
+            self.runner_drafts.remove(&tab_id);
+            if self.active_tab_id == tab_id {
+                self.form_fields.clear();
+                self.runner_error = None;
+            }
             self.expired_custom_execs.retain(|_, t| *t != tab_id);
         }
         let custom_ids: Vec<String> = self
@@ -4708,46 +4809,31 @@ impl BrowserApp {
             .collect();
         for req_id in custom_ids {
             if let Some(pending) = self.pending_custom_execs.remove(&req_id) {
-                if context_destroyed {
-                    let (late_tx, _) = oneshot::channel();
-                    self.pending_cdp_calls.insert(req_id, late_tx);
-                } else {
+                if !context_destroyed {
                     self.terminate_custom_exec(tab_id, req_id);
                 }
-                let res = failed_invocation(
-                    pending.call_id,
-                    pending.tool_name,
-                    pending.started_at.elapsed().as_millis() as u64,
-                    reason.to_string(),
-                );
-                self.finish_tool_invocation(tab_id, res, pending.response_tx, cx);
+                let res = pending.failure(reason);
+                self.finish_tool_invocation(pending, res, cx);
                 stopped += 1;
             }
         }
-        let bridge_call = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .and_then(|t| t.in_flight_call_id.clone())
-            .filter(|id| self.pending_mcp_calls.contains_key(id));
-        if let Some(call_id) = bridge_call {
-            // Use the card's tool name: an empty name would match any unfinished card.
-            let tool_name = self
-                .chat_entries
-                .iter()
-                .rev()
-                .find_map(|e| match e {
-                    ChatEntry::ToolCall {
-                        bridge_call_id: Some(id),
-                        raw_tool_name,
-                        ..
-                    } if *id == call_id => Some(raw_tool_name.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "(page tool)".to_string());
-            let res = failed_invocation(call_id, tool_name, 0, reason.to_string());
-            self.finish_tool_invocation(tab_id, res, None, cx);
+        for id in PendingToolCall::bridge_ids_for_tab(&self.pending_bridge_calls, tab_id) {
+            self.cancel_tool_call(&id, reason, cx);
             stopped += 1;
+        }
+        let cdp_ids: Vec<_> = self.pending_cdp_calls.iter()
+            .filter(|(_, call)| call.tab_id == tab_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in cdp_ids {
+            if let Some(call) = self.pending_cdp_calls.remove(&id) {
+                if let Some(tx) = call.response_tx {
+                    let _ = tx.send(Err(reason.to_string()));
+                } else {
+                    self.cdp_probe_output = Some(reason.to_string());
+                }
+                stopped += 1;
+            }
         }
         self.cancel_pending_approvals_for_tab(tab_id, reason);
         if let Some(tab) = self.tab_mut(tab_id) {
@@ -4851,11 +4937,11 @@ impl BrowserApp {
 
     fn finish_tool_invocation(
         &mut self,
-        tab_id: TabId,
+        pending: PendingToolCall,
         res: ToolInvocationResult,
-        direct_response_tx: Option<oneshot::Sender<Result<ToolInvocationResult, String>>>,
         cx: &mut Context<Self>,
     ) {
+        let tab_id = pending.tab_id;
         let summary = if res.ok {
             format!("'{}' succeeded ({} ms)", res.tool_name, res.duration_ms)
         } else {
@@ -4881,7 +4967,6 @@ impl BrowserApp {
         for (ix, entry) in self.chat_entries.iter_mut().enumerate().rev() {
             if let ChatEntry::ToolCall {
                 bridge_call_id,
-                raw_tool_name,
                 result,
                 duration_ms,
                 ok,
@@ -4889,10 +4974,9 @@ impl BrowserApp {
                 ..
             } = entry
             {
-                let matches_call = bridge_call_id.as_deref() == Some(res.call_id.as_str());
-                let matches_name = result.is_none()
-                    && (raw_tool_name == &res.tool_name || raw_tool_name.ends_with(&res.tool_name));
-                if matches_call || matches_name {
+                // A manual inspector run, including an InPrivate one, must
+                // never fill a chat card just because its tool has the same name.
+                if pending.response_tx.is_some() && bridge_call_id.as_ref() == Some(&res.call_id) {
                     *result = Some(formatted_output.clone());
                     *duration_ms = Some(res.duration_ms);
                     *ok = Some(res.ok);
@@ -4916,17 +5000,23 @@ impl BrowserApp {
             });
         }
 
-        if let Some(tx) = direct_response_tx.or_else(|| self.pending_mcp_calls.remove(&res.call_id))
-        {
+        if let Some(tx) = pending.response_tx {
             let _ = tx.send(Ok(res.clone()));
         }
+        let next = self.pending_bridge_calls.values().chain(self.pending_custom_execs.values())
+            .filter(|p| p.tab_id == tab_id)
+            .max_by_key(|p| p.started_at)
+            .map(|p| p.call_id.clone());
         if let Some(tab) = self.tab_mut(tab_id) {
             if tab.in_flight_call_id.as_deref() == Some(res.call_id.as_str()) {
-                tab.in_flight_call_id = None;
+                tab.in_flight_call_id = next;
+                tab.pending_hitl = None;
             }
-            tab.pending_hitl = None;
-            tab.last_result = Some(res);
+            if tab.tools.contains(&pending.tool) {
+                tab.last_result = Some(res);
+            }
         }
+        self.sync_taskbar_attention(false);
         self.push_trace(tab_id, TraceKind::InvocationResult, summary, detail);
     }
 
@@ -4939,7 +5029,9 @@ impl BrowserApp {
     ) {
         if let Some(host) = &self.webview_host {
             let req_id = Uuid::new_v4().to_string();
-            self.pending_cdp_calls.insert(req_id.clone(), response_tx);
+            self.pending_cdp_calls.insert(req_id.clone(), PendingCdpCall {
+                tab_id, response_tx: Some(response_tx),
+            });
             host.call_devtools_protocol_method(tab_id, req_id, method, params_json);
         } else {
             let _ = response_tx.send(Err("WebView2 host is not initialized".to_string()));
@@ -4962,11 +5054,13 @@ impl BrowserApp {
                 bridge_call_id,
                 raw_tool_name,
                 arguments: entry_args,
+                status,
+                result,
                 ..
             } = entry
             {
-                if bridge_call_id.is_none()
-                    && (raw_tool_name == &tool_name || raw_tool_name.ends_with(&tool_name))
+                if bridge_call_id.is_none() && result.is_none() && status == "Running"
+                    && (raw_tool_name == &tool_name || raw_tool_name.ends_with(&format!("__{tool_name}")))
                 {
                     *bridge_call_id = Some(call_id.clone());
                     *entry_args = Some(arguments.clone());
@@ -4983,22 +5077,30 @@ impl BrowserApp {
             });
         }
 
-        let is_custom = self
-            .tabs
-            .iter()
+        self.dispatch_page_tool(call_id, tab_id, tool_name, arguments, Some(response_tx), cx);
+    }
+
+    fn dispatch_page_tool(
+        &mut self,
+        call_id: String,
+        tab_id: TabId,
+        tool_name: String,
+        arguments: serde_json::Value,
+        response_tx: Option<oneshot::Sender<Result<ToolInvocationResult, String>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tool) = self.tabs.iter()
             .find(|t| t.id == tab_id)
             .and_then(|t| t.tools.iter().find(|tool| tool.name == tool_name))
-            .is_some_and(|tool| tool.source.is_custom());
-
-        if is_custom {
-            self.dispatch_custom_tool_call(
-                call_id,
-                tab_id,
-                tool_name,
-                arguments,
-                Some(response_tx),
-                cx,
-            );
+            .cloned()
+        else {
+            if let Some(tx) = response_tx {
+                let _ = tx.send(Err(format!("Tool '{tool_name}' is no longer available.")));
+            }
+            return;
+        };
+        if tool.source.is_custom() {
+            self.dispatch_custom_tool_call(call_id, tab_id, tool_name, arguments, response_tx, cx);
             return;
         }
 
@@ -5008,27 +5110,28 @@ impl BrowserApp {
             arguments: arguments.clone(),
         };
 
-        if let Some(host) = &self.webview_host {
-            match host.send_bridge_message(tab_id, &msg) {
-                Ok(()) => {
-                    self.pending_mcp_calls.insert(call_id.clone(), response_tx);
-                    if let Some(tab) = self.tab_mut(tab_id) {
-                        tab.in_flight_call_id = Some(call_id);
-                    }
-                    self.push_trace(
-                        tab_id,
-                        TraceKind::InvocationStart,
-                        format!("Agent invoke '{tool_name}'"),
-                        Some(arguments),
-                    );
-                }
-                Err(err) => {
-                    let _ = response_tx.send(Err(format!("WebView2 dispatch failed: {err}")));
-                }
-            }
-        } else {
-            let _ = response_tx.send(Err("WebView2 host is not initialized".to_string()));
+        let source = if response_tx.is_some() { "Agent" } else { "Manual" };
+        let pending = PendingToolCall {
+            call_id: call_id.clone(),
+            tab_id,
+            tool,
+            started_at: std::time::Instant::now(),
+            response_tx,
+        };
+        let dispatch = self.webview_host.as_ref()
+            .ok_or_else(|| "WebView2 host is not initialized".to_string())
+            .and_then(|host| host.send_bridge_message(tab_id, &msg).map_err(|e| e.to_string()));
+        if let Err(err) = dispatch {
+            let res = pending.failure(&format!("WebView2 dispatch failed: {err}"));
+            self.finish_tool_invocation(pending, res, cx);
+            return;
         }
+        self.pending_bridge_calls.insert(call_id.clone(), pending);
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.in_flight_call_id = Some(call_id);
+            tab.pending_hitl = None;
+        }
+        self.push_trace(tab_id, TraceKind::InvocationStart, format!("{source} invoke '{tool_name}'"), Some(arguments));
     }
 
     fn cancel_pending_approvals_for_tab(&mut self, tab_id: TabId, reason: &str) {
@@ -5076,8 +5179,18 @@ impl BrowserApp {
         self.sync_taskbar_attention(false);
     }
 
-    /// Drop approval cards whose tool call is gone (timed out or stopped).
-    fn prune_abandoned_approvals(&mut self) {
+    /// A timeout or Stop can also occur after the user approved a call.
+    fn prune_abandoned_calls(&mut self, cx: &mut Context<Self>) {
+        let abandoned: Vec<_> = self.pending_bridge_calls.values().chain(self.pending_custom_execs.values())
+            .filter(|p| p.abandoned())
+            .map(|p| p.call_id.clone())
+            .collect();
+        for id in abandoned {
+            self.cancel_tool_call(&id, "The caller stopped waiting or timed out", cx);
+        }
+        self.pending_cdp_calls.retain(|_, call| {
+            !call.response_tx.as_ref().is_some_and(|tx| tx.is_closed())
+        });
         let before = self.pending_approvals.len();
         self.pending_approvals.retain(|a| !a.action.is_abandoned());
         if self.pending_approvals.len() != before {
@@ -5397,6 +5510,7 @@ impl BrowserApp {
         }
 
         self.teardown_agent_session("Cancelled because you switched agents");
+        self.attached_tab_ids.clear();
         self.settings.selected_agent = kind;
         self.agent_selectors = self.settings.cached_agent_selectors();
         self.save_settings();
@@ -5487,7 +5601,11 @@ impl BrowserApp {
         cx.notify();
     }
 
-    fn disconnect_agent(&mut self, cx: &mut Context<Self>) {
+    fn disconnect_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.queued_prompt.is_some() {
+            let text = self.recover_queued_prompt("Disconnected while connecting.".into(), window, cx);
+            self.set_status_toast(text, false, cx);
+        }
         self.teardown_agent_session("Cancelled because the agent disconnected");
         cx.notify();
     }
@@ -5504,7 +5622,14 @@ impl BrowserApp {
         if self.settings.selected_agent == AgentKind::OpenAiCodex {
             prefix.push_str(agent_host::CODEX_BROWSER_CONTEXT);
         }
-        if let Some(tab) = self.active_tab() {
+        prefix.push_str(&Self::agent_page_context(self.active_tab(), &self.tabs, &self.attached_tab_ids));
+        prefix.push('\n');
+        format!("{prefix}{trimmed}")
+    }
+
+    fn agent_page_context(active: Option<&TabState>, tabs: &[TabState], attached_ids: &[TabId]) -> String {
+        let mut prefix = String::new();
+        if let Some(tab) = active.filter(|t| !t.is_inprivate) {
             let names: Vec<&str> = tab.tools.iter().map(|t| t.name.as_str()).collect();
             prefix.push_str(&format!(
                 "[mcpbrowser active tab {}: \"{}\" ({}) | WebMCP tools: {} | Universal tools: browser_read_page, browser_get_selection, browser_extract_links, browser_capture_screenshot]\n",
@@ -5517,17 +5642,16 @@ impl BrowserApp {
                     names.join(", ")
                 }
             ));
-            if !tab.is_inprivate && !tab.is_new_tab() {
+            if !tab.is_new_tab() {
                 let custom = tab.tools.iter().any(|t| t.source.is_custom());
                 if let Some(hint) = tab.discovery().guidance(custom) {
                     prefix.push_str(&format!("[mcpbrowser tool access] {hint}\n"));
                 }
             }
         }
-        let attached: Vec<String> = self
-            .attached_tab_ids
+        let attached: Vec<String> = attached_ids
             .iter()
-            .filter_map(|tid| self.tabs.iter().find(|t| t.id == *tid))
+            .filter_map(|tid| tabs.iter().find(|t| t.id == *tid && t.can_attach()))
             .map(|t| format!("tab {} (\"{}\" - {})", t.id.0, t.title, t.url))
             .collect();
         if !attached.is_empty() {
@@ -5536,8 +5660,7 @@ impl BrowserApp {
                 attached.join("; ")
             ));
         }
-        prefix.push('\n');
-        format!("{prefix}{trimmed}")
+        prefix
     }
 
     fn send_agent_prompt(
@@ -5583,7 +5706,11 @@ impl BrowserApp {
         }
         // Wait for the agent to confirm its model and effort before the first turn.
         if self.agent_connected_name.is_none() {
-            self.queued_prompt = Some((id, trimmed));
+            self.queued_prompt = Some(QueuedPrompt {
+                entry_id: id,
+                text: trimmed,
+                targets: PromptTargets::capture(self.active_tab(), &self.tabs, &self.attached_tab_ids),
+            });
             self.agent_busy = true;
             self.unseen_agent_completion = false;
             self.sync_taskbar_attention(false);
@@ -5604,7 +5731,7 @@ impl BrowserApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        let Some((queued_id, prompt)) = self.queued_prompt.take() else {
+        let Some(QueuedPrompt { entry_id: queued_id, text: prompt, .. }) = self.queued_prompt.take() else {
             return message;
         };
         if self.prompt_input.read(cx).value().is_empty() {
@@ -5614,6 +5741,7 @@ impl BrowserApp {
             });
             let len = self.chat_entries.len();
             self.chat_scroller.update(cx, |scroller, cx| scroller.reset(len, cx));
+            self.schedule_chat_save(cx);
         }
         format!("Your message was not sent. {message}")
     }
@@ -5672,8 +5800,18 @@ impl BrowserApp {
                 self.agent_selectors = selectors;
                 self.remember_agent_selectors();
                 self.agent_status = format!("Connected · {agent_name}");
-                if let Some((_, pending)) = self.queued_prompt.take() {
-                    self.dispatch_prompt_now(&pending, cx);
+                if self.queued_prompt.as_ref().is_some_and(|pending| {
+                    pending.targets != PromptTargets::capture(self.active_tab(), &self.tabs, &self.attached_tab_ids)
+                }) {
+                    self.agent_busy = false;
+                    let text = self.recover_queued_prompt(
+                        "A tab changed while connecting. Check the page and send again.".into(),
+                        window,
+                        cx,
+                    );
+                    self.push_chat_entry(ChatEntry::Notice { text, is_error: false }, cx);
+                } else if let Some(pending) = self.queued_prompt.take() {
+                    self.dispatch_prompt_now(&pending.text, cx);
                 }
             }
             AgentEvent::SelectorsUpdated(selectors) => {
@@ -5766,7 +5904,7 @@ impl BrowserApp {
             AgentEvent::TurnCompleted { .. } => {
                 self.agent_permissions.clear();
                 // A stopped turn drops its waiting tool call; clear its approval card.
-                self.prune_abandoned_approvals();
+                self.prune_abandoned_calls(cx);
                 self.agent_busy = false;
                 self.agent_status = self
                     .agent_connected_name
@@ -5785,7 +5923,7 @@ impl BrowserApp {
             }
             AgentEvent::Error(err) => {
                 self.agent_permissions.clear();
-                self.prune_abandoned_approvals();
+                self.prune_abandoned_calls(cx);
                 self.agent_busy = false;
                 let text = self.recover_queued_prompt(err, window, cx);
                 self.agent_status = "Error".to_string();
@@ -5862,12 +6000,7 @@ impl BrowserApp {
                 }
             }
             HostEvent::NavigationStarting { tab_id, url } => {
-                self.cancel_pending_approvals_for_tab(
-                    tab_id,
-                    "Cancelled because the tab navigated before approval completed",
-                );
-                // A new document has a fresh JS context; timed-out tools there are gone.
-                self.expired_custom_execs.retain(|_, t| *t != tab_id);
+                self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", true, cx);
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = true;
                     tab.url = url.clone();
@@ -6089,6 +6222,9 @@ impl BrowserApp {
                 }
             }
             HostEvent::ContextMenuAction { tab_id, action } => {
+                if !self.tabs.iter().any(|t| t.id == tab_id && t.can_attach()) {
+                    return;
+                }
                 if self.active_tab_id != tab_id {
                     self.switch_tab(tab_id, window, cx);
                 }
@@ -6133,15 +6269,15 @@ impl BrowserApp {
                 if let Some(pending) = self.pending_custom_execs.remove(&request_id) {
                     let duration_ms = pending.started_at.elapsed().as_millis() as u64;
                     let mut inv = parse_cdp_custom_tool_result(
-                        pending.call_id,
-                        pending.tool_name,
+                        pending.call_id.clone(),
+                        pending.tool.name.clone(),
                         duration_ms,
                         result,
                     );
                     if let Some(note) = slow_tool_note(duration_ms) {
                         inv.content.push(ToolContentBlock::Text { text: note });
                     }
-                    self.finish_tool_invocation(pending.tab_id, inv, pending.response_tx, cx);
+                    self.finish_tool_invocation(pending, inv, cx);
                     cx.notify();
                     return;
                 }
@@ -6149,7 +6285,9 @@ impl BrowserApp {
                     // A timed-out custom tool finally settled; the tab is free again.
                     return;
                 }
-                if let Some(tx) = self.pending_cdp_calls.remove(&request_id) {
+                // Late replies to retired calls are not inspector probes.
+                let Some(call) = self.pending_cdp_calls.remove(&request_id) else { return };
+                if let Some(tx) = call.response_tx {
                     let _ = tx.send(result);
                     return;
                 }
@@ -6678,24 +6816,32 @@ impl BrowserApp {
                 }
             }
             BridgeToHostMessage::InvocationResult(res) => {
-                self.finish_tool_invocation(tab_id, res, None, cx);
+                if let Some(pending) = PendingToolCall::take_bridge_result(
+                    &mut self.pending_bridge_calls, tab_id, &res,
+                ) {
+                    self.finish_tool_invocation(pending, res, cx);
+                }
             }
             BridgeToHostMessage::UserInteractionRequested {
-                tool_name, message, ..
+                call_id, tool_name, message,
             } => {
+                if !self.pending_bridge_calls.get(&call_id).is_some_and(|p| p.matches(tab_id, &tool_name)) {
+                    return;
+                }
                 let prompt = message.unwrap_or_else(|| {
                     format!("Tool '{tool_name}' is waiting for your confirmation inside the page.")
                 });
                 if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.in_flight_call_id = Some(call_id);
                     tab.pending_hitl = Some(prompt.clone());
                 }
                 self.push_trace(tab_id, TraceKind::UserInteraction, prompt, None);
                 self.notify_agent_attention(true, true);
             }
-            BridgeToHostMessage::UserInteractionCompleted { tool_name, .. } => {
-                if let Some(tab) = self.tab_mut(tab_id) {
-                    tab.pending_hitl = None;
-                }
+            BridgeToHostMessage::UserInteractionCompleted { call_id, tool_name } => {
+                let Some(tab) = self.tab_mut(tab_id) else { return };
+                if tab.in_flight_call_id.as_ref() != Some(&call_id) { return; }
+                tab.pending_hitl = None;
                 self.push_trace(
                     tab_id,
                     TraceKind::UserInteraction,
@@ -8831,14 +8977,14 @@ impl BrowserApp {
             .filter_map(|tid| {
                 self.tabs
                     .iter()
-                    .find(|t| t.id == *tid)
+                    .find(|t| t.id == *tid && t.can_attach())
                     .map(|t| (t.id, truncate_str(&t.title, 20)))
             })
             .collect();
         let open_tabs_for_menu: Vec<(TabId, String, bool)> = self
             .tabs
             .iter()
-            .filter(|t| !t.is_new_tab())
+            .filter(|t| t.can_attach())
             .map(|t| {
                 (
                     t.id,
@@ -8971,8 +9117,8 @@ impl BrowserApp {
                                     .ghost()
                                     .icon(IconName::X)
                                     .tooltip("Disconnect Agent")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.disconnect_agent(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.disconnect_agent(window, cx);
                                     }))
                             } else {
                                 Button::new("btn-agent-connect")
@@ -9378,13 +9524,15 @@ impl BrowserApp {
                                     .text_xs()
                                     .text_center()
                                     .text_color(theme.muted_foreground)
-                                    .child(if is_connected {
+                                    .child(if self.active_tab().is_some_and(|t| t.is_inprivate) {
+                                        "Agents cannot see InPrivate pages. Chat messages are saved to this profile."
+                                    } else if is_connected {
                                         "Connected to your open tabs & WebMCP tools. Try one of these:"
                                     } else {
                                         "Pick an agent above and send a prompt — it connects automatically."
                                     }),
                             )
-                            .child({
+                            .when(!self.active_tab().is_some_and(|t| t.is_inprivate), |this| this.child({
                                 let has_webmcp = self
                                     .active_tab()
                                     .is_some_and(|t| !t.tools.is_empty());
@@ -9453,7 +9601,7 @@ impl BrowserApp {
                                                 );
                                             })),
                                     )
-                            }),
+                            })),
                     )
                     .into_any_element()
             } else {
@@ -10470,8 +10618,8 @@ impl BrowserApp {
                                                     .rounded(ButtonRounded::Size(px(999.0)))
                                                     .icon(IconName::Square)
                                                     .tooltip("Stop (Esc)")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.stop_agent_turn(cx);
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.stop_agent_turn(window, cx);
                                                     }))
                                             } else {
                                                 Button::new("btn-send-prompt")
@@ -15304,6 +15452,68 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn runner_drafts_preserve_unfinished_json_only_for_the_original_registration() {
+        let mut tool: ToolDescriptor = serde_json::from_value(serde_json::json!({
+            "name": "lookup", "description": "test", "source": "imperativeDocument",
+            "inputSchema": {"type":"object", "properties":{"k":{"type":"string"}}}
+        })).unwrap();
+        let draft = |tool: &ToolDescriptor| RunnerDraft {
+            tool: tool.clone(),
+            mode: RunnerMode::Json,
+            json: "{\"k\":".into(),
+            fields: Vec::new(),
+            error: Some("unfinished".into()),
+        };
+        let mut drafts = HashMap::from([(TabId(1), draft(&tool)), (TabId(2), draft(&tool))]);
+        assert!(RunnerDraft::take_for(&mut drafts, TabId(3), &tool).is_none());
+        let saved = RunnerDraft::take_for(&mut drafts, TabId(1), &tool).unwrap();
+        assert_eq!(saved.json, "{\"k\":");
+        assert_eq!(saved.error.as_deref(), Some("unfinished"));
+        assert_eq!(saved.mode, RunnerMode::Json);
+        tool.input_schema["properties"]["k"]["type"] = "integer".into();
+        assert!(RunnerDraft::take_for(&mut drafts, TabId(2), &tool).is_none());
+        assert!(drafts.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn navigating_a_tab_retires_all_its_calls_without_consuming_other_replies() {
+        let mut pending = HashMap::new();
+        let mut waiting = Vec::new();
+        for (id, tab) in [("one", 1), ("two", 1), ("other", 2)] {
+            let (sender, receiver) = oneshot::channel();
+            pending.insert(id.to_string(), PendingToolCall {
+                call_id: id.into(),
+                tab_id: TabId(tab),
+                tool: serde_json::from_value(serde_json::json!({
+                    "name":"lookup", "description":"test", "source":"imperativeDocument",
+                    "inputSchema":{"type":"object"}
+                })).unwrap(),
+                started_at: std::time::Instant::now(),
+                response_tx: Some(sender),
+            });
+            waiting.push(receiver);
+        }
+        for id in PendingToolCall::bridge_ids_for_tab(&pending, TabId(1)) {
+            let p = pending.remove(&id).unwrap();
+            let res = p.failure("navigated");
+            p.response_tx.unwrap().send(Ok(res)).unwrap();
+        }
+        for rx in &mut waiting[..2] {
+            let result = rx.try_recv().unwrap().unwrap();
+            assert!(!result.ok);
+            assert_eq!(result.error.as_deref(), Some("navigated"));
+            assert!(PendingToolCall::take_bridge_result(&mut pending, TabId(1), &result).is_none());
+        }
+        let result = pending["other"].failure("fixture");
+        assert!(PendingToolCall::take_bridge_result(&mut pending, TabId(1), &result).is_none());
+        assert!(!pending["other"].abandoned());
+        drop(waiting);
+        let call = PendingToolCall::take_bridge_result(&mut pending, TabId(2), &result).unwrap();
+        assert!(call.abandoned());
+        assert!(PendingToolCall::take_bridge_result(&mut pending, TabId(2), &result).is_none());
+    }
+
+    #[::core::prelude::v1::test]
     fn navigation_resets_site_access_and_old_tool_results() {
         let mut tab = TabState::new(TabId(1), "https://example.test/".into());
         tab.loading = false;
@@ -15334,6 +15544,46 @@ mod tests {
         );
         assert_eq!(origin_from_url("mcpbrowser://newtab"), "mcpbrowser://newtab");
         assert_eq!(origin_from_url("about:blank"), "");
+    }
+
+    #[::core::prelude::v1::test]
+    fn private_tabs_never_enter_agent_context_or_queued_targets() {
+        let mut hidden = TabState::new(TabId(10), "https://private.test/secret-marker".into());
+        hidden.title = "secret-marker".into();
+        hidden.is_inprivate = true;
+        hidden.tools.push(serde_json::from_value(serde_json::json!({
+            "name": "secret-marker", "description": "test", "source": "imperativeDocument",
+            "inputSchema": {"type":"object"}
+        })).unwrap());
+        let public = TabState::new(TabId(11), "https://example.test/".into());
+        let tabs = vec![hidden, public];
+        let ids = [TabId(10), TabId(11), TabId(99)];
+        assert!(!tabs[0].can_attach());
+        let context = BrowserApp::agent_page_context(Some(&tabs[0]), &tabs, &ids);
+        assert!(!context.contains("secret-marker"));
+        assert!(context.contains("example.test"));
+        assert!(BrowserApp::agent_page_context(Some(&tabs[0]), &tabs, &[]).is_empty());
+        let targets = PromptTargets::capture(Some(&tabs[0]), &tabs, &ids);
+        assert_eq!(targets.active, None);
+        assert_eq!(targets.attached, vec![(TabId(11), tabs[1].url.clone())]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn queued_agent_turn_detects_tab_switch_navigation_and_closed_attachment() {
+        let mut tabs = vec![
+            TabState::new(TabId(1), "https://example.test/".into()),
+            TabState::new(TabId(2), "https://fixture.test/".into()),
+        ];
+        let capture = |tabs: &[TabState], index: usize| {
+            PromptTargets::capture(Some(&tabs[index]), tabs, &[TabId(2)])
+        };
+        let submitted = capture(&tabs, 0);
+        tabs[0].title = "Title finished loading".into();
+        assert_eq!(submitted, capture(&tabs, 0));
+        assert_ne!(submitted, capture(&tabs, 1));
+        assert_ne!(submitted, capture(&tabs[..1], 0));
+        tabs[0].url.push_str("different");
+        assert_ne!(submitted, capture(&tabs, 0));
     }
 
     #[::core::prelude::v1::test]
