@@ -263,6 +263,10 @@ impl TabState {
         !self.is_inprivate && !self.is_new_tab()
     }
 
+    fn can_inspect(&self) -> bool {
+        !self.is_new_tab() && self.webview_created && self.ready
+    }
+
     fn accepts_bridge_document(&self, reported: &str) -> bool {
         // Only WebView2 navigation events own the address and origin. In particular
         // the bridge also runs on Chromium's internal network error document.
@@ -1196,7 +1200,7 @@ impl BrowserApp {
         let direct_key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("Optional for local servers or configured provider keys")
+                .placeholder("Optional for local servers")
                 .default_value(settings.direct_api.api_key.clone())
         });
 
@@ -2420,15 +2424,15 @@ impl BrowserApp {
         self.settings.bookmarks.iter().any(|b| b.url == url)
     }
 
+    fn can_bookmark(&self, tab: &TabState) -> bool {
+        !matches!(tab.url.trim(), "" | "about:blank" | NEW_TAB_URL) && !self.is_favorites_tab(tab)
+    }
+
     fn toggle_bookmark_active(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab().cloned() else {
+        let Some(tab) = self.active_tab().filter(|tab| self.can_bookmark(tab)).cloned() else {
             return;
         };
         let url = playground_server::persistent_url(tab.url.trim(), &self.playground_url).to_string();
-        if url.is_empty() || url == "about:blank" || url == NEW_TAB_URL || self.is_favorites_tab(&tab)
-        {
-            return;
-        }
         if let Some(pos) = self.settings.bookmarks.iter().position(|b| b.url == url) {
             let removed = self.settings.bookmarks.remove(pos);
             if !self.save_settings() {
@@ -2661,9 +2665,7 @@ impl BrowserApp {
                 self.run_cdp_webmcp_probe(cx);
             }
             PaletteAction::OpenDevTools => {
-                if let Some(host) = &self.webview_host {
-                    host.open_devtools(self.active_tab_id);
-                }
+                self.handle_shortcut(BrowserShortcut::OpenDevTools, window, cx);
             }
             PaletteAction::ExportMarkdown => self.export_report(false, cx),
             PaletteAction::ExportJson => self.export_report(true, cx),
@@ -2733,6 +2735,9 @@ impl BrowserApp {
                 }
             }
             BrowserShortcut::Reload => {
+                if self.active_tab_is_new_tab() {
+                    return;
+                }
                 if let Some(tab) = self.active_tab().filter(|t| t.creation_error.is_some()) {
                     let url = tab.url.clone();
                     self.navigate_active_to(&url, window, cx);
@@ -2768,6 +2773,9 @@ impl BrowserApp {
                 cx.notify();
             }
             BrowserShortcut::OpenDevTools => {
+                if !self.active_tab().is_some_and(TabState::can_inspect) {
+                    return;
+                }
                 if let Some(host) = &self.webview_host {
                     host.open_devtools(active_id);
                 }
@@ -8318,6 +8326,7 @@ impl BrowserApp {
                         Button::new("nav-reload")
                             .small()
                             .ghost()
+                            .disabled(self.active_tab_is_new_tab())
                             .icon(IconName::RotateCw)
                             .tooltip("Reload")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -8380,6 +8389,7 @@ impl BrowserApp {
                         Button::new("btn-bookmark-toggle")
                             .small()
                             .ghost()
+                            .disabled(!active.is_some_and(|tab| self.can_bookmark(tab)))
                             .icon(
                                 Icon::new(IconName::Star).text_color(if is_bookmarked {
                                     theme.warning
@@ -8492,6 +8502,7 @@ impl BrowserApp {
                         Button::new("btn-devtools")
                             .small()
                             .ghost()
+                            .disabled(!active.is_some_and(TabState::can_inspect))
                             .icon(IconName::Code)
                             .tooltip("Open Edge DevTools")
                             .on_click(cx.listener(move |this, _, _, _| {
@@ -9824,8 +9835,13 @@ impl BrowserApp {
                 let private = active.is_some_and(|tab| tab.is_inprivate);
                 let can_compare = self.tabs.iter().filter(|tab| tab.can_attach()).nth(1).is_some();
                 let prompts = active.map(|tab| tab.agent_starters(can_compare)).unwrap_or_default();
+                let compact = self.drawer_open && self.last_window_viewport_size.height <= px(720.0);
                 let hint = if private {
                     "Agents cannot see InPrivate pages. Chat messages are saved to this profile."
+                } else if compact && new_tab && !is_connected {
+                    "Your first prompt connects the agent."
+                } else if compact && new_tab {
+                    "Open a page for summaries and links."
                 } else if new_tab && !is_connected {
                     "Your first prompt connects the agent. Open a page for summaries and links."
                 } else if new_tab {
@@ -9850,14 +9866,16 @@ impl BrowserApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px_3()
-                    .py_2()
+                    .when(compact, |d| d.py_1())
+                    .when(!compact, |d| d.py_2())
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_none()
                             .items_center()
-                            .gap_2()
+                            .when(compact, |d| d.gap_1())
+                            .when(!compact, |d| d.gap_2())
                             .px_2()
                             .when(!self.drawer_open, |d| {
                                 d.pt_6().child(
@@ -9871,18 +9889,22 @@ impl BrowserApp {
                                         .child(Icon::new(IconName::Bot).size(px(18.0)).text_color(theme.primary)),
                                 )
                             })
-                            .child(div().text_sm().font_semibold().child("AI Browser Assistant"))
-                            .child(
-                                div()
+                            .when(!compact, |d| d.child(
+                                div().text_sm().font_semibold().child("AI Browser Assistant")
+                            ))
+                            .when(!compact || private || new_tab || prompts.is_empty(), |d| {
+                                d.child(div()
                                     .text_xs()
                                     .text_center()
                                     .text_color(theme.muted_foreground)
-                                    .child(hint),
-                            )
+                                    .child(hint))
+                            })
                             .when(new_tab && !private, |d| {
                                 d.child(
                                     Button::new("agent-focus-address")
-                                        .small()
+                                        .w_full()
+                                        .when(compact, |b| b.xsmall())
+                                        .when(!compact, |b| b.small())
                                         .outline()
                                         .icon(IconName::Search)
                                         .label("Go to address bar (Ctrl+L)")
@@ -9894,7 +9916,8 @@ impl BrowserApp {
                             .children(prompts.into_iter().enumerate().map(|(index, (label, text))| {
                                 Button::new(SharedString::from(format!("quick-prompt-{index}")))
                                     .w_full()
-                                    .small()
+                                    .when(compact, |b| b.xsmall())
+                                    .when(!compact, |b| b.small())
                                     .outline()
                                     .label(label)
                                     .tooltip(format!("Send to {}", selected.display_name()))
@@ -10940,6 +10963,7 @@ impl BrowserApp {
 
     fn render_tools_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let compact = self.last_window_viewport_size.height <= px(720.0);
         let tab = self.active_tab();
         let tools = tab.map(|t| t.tools.clone()).unwrap_or_default();
         let native_tools_count = tab.map_or(0, |t| t.native_tools.len());
@@ -11246,11 +11270,11 @@ impl BrowserApp {
                         .flex_col()
                         .items_center()
                         .gap_2()
-                        .child(
+                        .when(!compact, |d| d.child(
                             Icon::new(IconName::Wrench)
                                 .large()
                                 .text_color(theme.muted_foreground),
-                        )
+                        ))
                         .child(
                             div()
                                 .text_sm()
@@ -11270,7 +11294,7 @@ impl BrowserApp {
                                     "No WebMCP tools registered"
                                 }),
                         )
-                        .child(
+                        .when(!compact || !is_new_tab || is_inprivate_tab, |d| d.child(
                             div()
                                 .text_xs()
                                 .text_center()
@@ -11288,7 +11312,7 @@ impl BrowserApp {
                                 } else {
                                     "Some pages require you to enable site tools first. Check the page before creating custom tools."
                                 }),
-                        )
+                        ))
                         .when(is_new_tab && !is_inprivate_tab, |d| {
                             d.child(
                                 Button::new("tools-open-test-page")
@@ -13964,7 +13988,7 @@ impl BrowserApp {
                                         .text_xs()
                                         .font_medium()
                                         .text_color(theme.foreground)
-                                        .child("Direct API (Claude or OpenAI-Compatible) & Custom ACP"),
+                                        .child("Direct API & Custom ACP"),
                                 )
                                 .child(
                                     div()
@@ -13991,7 +14015,7 @@ impl BrowserApp {
                                         ),
                                 ),
                         )
-                        .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API Base URL"))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child("Base URL (Claude or OpenAI-compatible)"))
                         .child(Input::new(&self.direct_url_input).small())
                         .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API Model"))
                         .child(Input::new(&self.direct_model_input).small())
@@ -14896,6 +14920,13 @@ impl BrowserApp {
             ];
             let mut actions = Vec::new();
             for (label, icon, kws, act) in entries {
+                match &act {
+                    PaletteAction::ToggleBookmark if !self.active_tab().is_some_and(|tab| self.can_bookmark(tab)) => continue,
+                    PaletteAction::OpenDevTools | PaletteAction::RunCdpProbe | PaletteAction::FindInPage
+                        if !self.active_tab().is_some_and(TabState::can_inspect) => continue,
+                    PaletteAction::RescanTools if self.active_tab_is_new_tab() => continue,
+                    _ => {}
+                }
                 group = group.item(CommandItem::new().label(label).icon(icon).keywords(kws));
                 actions.push(act);
             }
