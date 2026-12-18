@@ -5720,16 +5720,22 @@ impl BrowserApp {
                 }
                 self.sync_mcp_hub();
             }
-            HostEvent::FaviconChanged { tab_id, png_bytes } => {
+            HostEvent::FaviconChanged {
+                tab_id,
+                page_url,
+                png_bytes,
+            } => {
                 if !png_bytes.is_empty() {
                     // Remember the icon for the Favorites bar and page (never for
-                    // InPrivate tabs, which must leave no trace).
-                    let page_host = self
-                        .tabs
-                        .iter()
-                        .find(|t| t.id == tab_id)
-                        .filter(|t| !t.is_inprivate)
-                        .and_then(|t| favicon_cache::host_key(&t.url));
+                    // InPrivate tabs, which must leave no trace). The icon belongs to
+                    // `page_url`; if the tab is now on another host, the icon is stale.
+                    let page_host = favicon_cache::host_key(&page_url).filter(|h| {
+                        self.tabs.iter().any(|t| {
+                            t.id == tab_id
+                                && !t.is_inprivate
+                                && favicon_cache::host_key(&t.url).as_deref() == Some(h.as_str())
+                        })
+                    });
                     if let Some(page_host) = page_host {
                         let keep = self.settings.bookmarks.iter().any(|b| {
                             favicon_cache::host_key(&b.url).as_deref() == Some(&page_host)

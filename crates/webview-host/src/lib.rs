@@ -175,6 +175,9 @@ pub enum HostEvent {
     },
     FaviconChanged {
         tab_id: TabId,
+        /// The page URL when the favicon changed. The tab may have navigated away
+        /// by the time the icon bytes arrive.
+        page_url: String,
         png_bytes: Vec<u8>,
     },
     AudioStateChanged {
@@ -1634,6 +1637,12 @@ mod win {
             let tx = tx.clone();
             let handler = FaviconChangedEventHandler::create(Box::new(move |wv, _args| {
                 if let Some(wv) = wv {
+                    let mut raw = PWSTR::null();
+                    let page_url = if unsafe { wv.Source(&mut raw) }.is_ok() {
+                        take_pwstr(raw)
+                    } else {
+                        String::new()
+                    };
                     if let Ok(wv15_inner) = wv.cast::<ICoreWebView2_15>() {
                         let tx_get = tx.clone();
                         let get_handler =
@@ -1644,6 +1653,7 @@ mod win {
                                         if !bytes.is_empty() {
                                             let _ = tx_get.send(HostEvent::FaviconChanged {
                                                 tab_id,
+                                                page_url: page_url.clone(),
                                                 png_bytes: bytes,
                                             });
                                         }

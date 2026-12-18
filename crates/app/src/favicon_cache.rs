@@ -58,7 +58,8 @@ pub fn host_key(url: &str) -> Option<String> {
         return None;
     }
     let host = host_of(url);
-    (!host.is_empty()).then_some(host)
+    // IPv6 literals (`[::1]`) are not split correctly by `host_of`; they get no icon.
+    (!host.is_empty() && !host.starts_with('[')).then_some(host)
 }
 
 /// Hosts of the given favorites, without repeats.
@@ -239,6 +240,7 @@ mod tests {
         );
         assert_eq!(host_key("file:///C:/x.html"), None);
         assert_eq!(host_key("mcpbrowser://favorites"), None);
+        assert_eq!(host_key("http://[2001:db8::1]:8080/"), None);
         assert_eq!(file_name("docs.rs"), "docs.rs.png");
         assert_eq!(file_name("..\\..\\evil"), "_.._evil.png");
     }
