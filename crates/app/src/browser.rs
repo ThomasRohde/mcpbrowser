@@ -169,6 +169,7 @@ pub fn bind_browser_keys(cx: &mut App) {
         KeyBinding::new("ctrl-f", FindInPage, None),
         KeyBinding::new("ctrl-j", ToggleDownloads, None),
         KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl-shift-=", ZoomIn, None),
         KeyBinding::new("ctrl--", ZoomOut, None),
         KeyBinding::new("ctrl-0", ZoomReset, None),
         KeyBinding::new("ctrl-i", FocusAgentChat, None),
@@ -198,6 +199,7 @@ struct TabState {
     loading: bool,
     ready: bool,
     webview_created: bool,
+    creation_error: Option<String>,
     pinned: bool,
     is_inprivate: bool,
     zoom_factor: f64,
@@ -233,6 +235,7 @@ impl TabState {
             loading: !is_nt,
             ready: is_nt,
             webview_created: false,
+            creation_error: None,
             pinned: false,
             is_inprivate: false,
             zoom_factor: 1.0,
@@ -2358,7 +2361,10 @@ impl BrowserApp {
                 }
             }
             BrowserShortcut::Reload => {
-                if let Some(host) = &self.webview_host {
+                if let Some(tab) = self.active_tab().filter(|t| t.creation_error.is_some()) {
+                    let url = tab.url.clone();
+                    self.navigate_active_to(&url, window, cx);
+                } else if let Some(host) = &self.webview_host {
                     host.reload(active_id);
                 }
             }
@@ -2925,6 +2931,7 @@ impl BrowserApp {
             is_inprivate = tab.is_inprivate;
             tab.url = url.clone();
             tab.loading = !is_nt;
+            tab.creation_error = None;
             tab.reset_tools();
             tab.pending_hitl = None;
             if is_nt {
@@ -3071,7 +3078,7 @@ impl BrowserApp {
         }
         self.active_tab_id = tab_id;
         if let Some(tab) = self.active_tab().cloned() {
-            if tab.webview_created {
+            if !tab.is_new_tab() {
                 if let Some(host) = &self.webview_host {
                     host.set_active_tab(tab_id);
                 }
@@ -5735,6 +5742,16 @@ impl BrowserApp {
                     tab.ready = true;
                 }
             }
+            HostEvent::TabCreationFailed { tab_id, message } => {
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.webview_created = false;
+                    tab.ready = false;
+                    tab.loading = false;
+                    tab.creation_error = Some(format!("{message}. Press F5 to retry."));
+                    self.push_trace(tab_id, TraceKind::Error, message, None);
+                    self.sync_mcp_hub();
+                }
+            }
             HostEvent::NavigationStarting { tab_id, url } => {
                 self.cancel_pending_approvals_for_tab(
                     tab_id,
@@ -6065,6 +6082,13 @@ impl BrowserApp {
                 self.handle_process_failure(tab_id, kind, exit_code, cx);
             }
             HostEvent::TabError { tab_id, message } => {
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.loading = false;
+                    if self.active_tab_id == tab_id {
+                        self.set_status_toast(message.clone(), true, cx);
+                    }
+                    self.sync_mcp_hub();
+                }
                 self.push_trace(tab_id, TraceKind::Error, message, None);
             }
             HostEvent::BridgeMessage { tab_id, message } => {
@@ -7704,10 +7728,8 @@ impl BrowserApp {
                             .ghost()
                             .icon(IconName::RotateCw)
                             .tooltip("Reload")
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                if let Some(host) = &this.webview_host {
-                                    host.reload(active_id);
-                                }
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.handle_shortcut(BrowserShortcut::Reload, window, cx);
                             })),
                     ),
             )
@@ -14369,7 +14391,9 @@ impl Render for BrowserApp {
         }
         let theme = cx.theme().clone();
         let webview_host = self.webview_host.clone();
-        let host_error = self.host_error.clone();
+        let host_error = self.host_error.clone().or_else(|| {
+            self.active_tab().and_then(|tab| tab.creation_error.clone())
+        });
         let env_ready = self.env_ready;
 
         let is_new_tab = self.active_tab_is_new_tab();
