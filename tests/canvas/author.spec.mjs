@@ -24,10 +24,32 @@ async function drag(p,from,to) {
   await p.mouse.move(to.x,to.y,{steps:10});
   await p.mouse.up();
 }
+async function expectAlignedTops(pair) {
+  // Layout commits asynchronously. Measure both blocks in the same frame on each retry.
+  await expect.poll(()=>pair.evaluateAll(nodes=>{
+    const tops = nodes.map(node=>node.getBoundingClientRect().top);
+    return tops.length===2 ? tops[0]-tops[1] : NaN;
+  })).toBeCloseTo(0);
+}
 async function choose(p,button,file) {
   const wait = p.waitForEvent("filechooser");
   await click(p,button);
   await (await wait).setFiles(file);
+}
+async function expectPresent(p) {
+  await expect(p.getByRole("button",{name:"Exit presentation"})).toBeVisible();
+  await expect(p.locator("body")).toHaveAttribute("data-mode","present");
+  await expect(p.locator("#top")).toBeHidden();
+  await expect(p.locator("#dock")).toBeHidden();
+}
+async function escapeToEditor(p) {
+  await expectPresent(p);
+  const url = p.url();
+  await p.keyboard.press("Escape");
+  await expect(p.locator("#top")).toBeVisible();
+  await expect(p.locator("#dock")).toBeVisible();
+  await expect(p.locator("#present")).toBeHidden();
+  await expect(p).toHaveURL(url);
 }
 async function save(p,button) {
   await click(p,"Export");
@@ -57,7 +79,7 @@ test("from a blank page, write and format, compose, group, copy and navigate",as
   await expect(selected(p)).toHaveCount(2);
   await click(p,"Arrange selection");
   await click(p,"Share 12 columns evenly");
-  await expect.poll(async()=> (await block(p,"heading").boundingBox()).y).toBeCloseTo((await block(p,"text").boundingBox()).y);
+  await expectAlignedTops(block(p,"heading").or(block(p,"text")));
   await p.keyboard.press("Control+g");
   await expect(selected(p)).toHaveAttribute("data-type","group");
   await expect(p.locator(".cv-root > section")).toHaveCount(1);
@@ -75,6 +97,7 @@ test("from a blank page, write and format, compose, group, copy and navigate",as
   await p.reload();
   await expect(p.locator(".cv-root > section")).toHaveCount(4);
   await expect(p.locator("#page strong")).toHaveCount(3);
+  await escapeToEditor(p);
   await block(p,"text").click();
   await p.keyboard.press("f");
   await expect(p.locator("#top")).toBeHidden();
@@ -124,7 +147,7 @@ test("draw a rough layout, mark an empty region, return to its pin and insert th
   await board.locator(".placed").first().click({modifiers:["Shift"]});
   await click(p,"Arrange selection");
   await click(p,"Align top edges");
-  await expect.poll(async()=> (await board.locator(".placed").last().boundingBox()).y).toBeCloseTo((await board.locator(".placed").first().boundingBox()).y);
+  await expectAlignedTops(board.locator(".placed"));
   await drag(p,at(1,5),at(5,7));
   await expect(p.locator(".region")).toBeVisible();
   await p.keyboard.press("c");
@@ -133,6 +156,7 @@ test("draw a rough layout, mark an empty region, return to its pin and insert th
   await expect(p.locator("[data-thread]")).toContainText("comparison");
   await click(p,"Close panel");
   await p.reload();
+  await escapeToEditor(p);
   await click(p,"Show note 1");
   await expect(p.locator(".region")).toBeVisible();
   await click(p,"Close panel");
@@ -171,6 +195,7 @@ test("each example fits a phone, deck has guided steps and desktop charts remain
   for (const {id,title} of GALLERY) {
     await p.goto("./#example="+id);
     await expect(p.locator("#title")).toHaveValue(title);
+    await expectPresent(p);
     await expect(p.locator("#page .cv-block").first()).toBeVisible();
     const overflow = await p.evaluate(()=>["html","#top","#stage","#page"].filter(s=>{
       const n = document.querySelector(s);
@@ -181,7 +206,7 @@ test("each example fits a phone, deck has guided steps and desktop charts remain
   await p.setViewportSize({width:1400,height:910});
   await p.goto("./#example=tide");
   await expect(p.locator("#title")).toHaveValue("The borrowed road");
-  await click(p,"Presentation (Ctrl+Enter)");
+  await expectPresent(p);
   await expect(p.locator("#present")).toContainText("1 / 4");
   await p.keyboard.press("ArrowRight");
   await expect(p.locator("#present")).toContainText("2 / 4");
@@ -206,6 +231,7 @@ test("an inline draft survives reload, remains local until saved and Escape disc
   await expect(p.locator("#save")).toHaveText("Saved locally");
   await p.reload();
   await expect(editor(p)).toHaveCount(0);
+  await escapeToEditor(p);
   await block(p,"text").dblclick();
   await editor(p).fill("Throw this away");
   await editor(p).press("Escape");
@@ -216,6 +242,7 @@ test("an inline draft survives reload, remains local until saved and Escape disc
 
 test("resize uses pointer delta and ignores clicks, including captions and legends",async({page:p})=>{
   await p.goto("./#example=ferry");
+  await escapeToEditor(p);
   const chart=block(p,"cashflow");
   await chart.getByText("Monthly operating profit (€)").click();
   await chart.evaluate(n=>n.scrollIntoView({block:"center"}));
@@ -265,6 +292,7 @@ test("phone selection tools clear the dock and presentation preserves focus and 
   for (const [width,height] of [[390,844],[375,667],[650,768]]) {
     await p.setViewportSize({width,height});
     await p.goto("./#example=air");
+    await escapeToEditor(p);
     await block(p,"cover").click();
     const bar=await p.locator("#toolbar").boundingBox(),dock=await p.locator("#dock").boundingBox();
     expect(bar.y+bar.height).toBeLessThan(dock.y);
@@ -275,7 +303,7 @@ test("phone selection tools clear the dock and presentation preserves focus and 
   await p.setViewportSize({width:320,height:568});
   await p.goto("./#example=tide");
   await expect(p.locator("#title")).toHaveValue("The borrowed road");
-  await click(p,"Presentation (Ctrl+Enter)");
+  await expectPresent(p);
   const next=p.getByRole("button",{name:"Next frame"});
   await next.focus();
   await p.keyboard.press("Enter");
@@ -290,9 +318,57 @@ test("phone selection tools clear the dock and presentation preserves focus and 
   await p.keyboard.press("Escape");
   await p.goto("./#example=ferry");
   await expect(p.locator("#title")).toHaveValue("The island line");
-  await click(p,"Presentation (Ctrl+Enter)");
+  await expectPresent(p);
   await p.getByRole("slider",{name:"One-way fare"}).press("ArrowRight");
   await expect(block(p,"profit")).toContainText("€214,000");
   await p.keyboard.press("Escape");
   await expect(p.locator("#top")).toBeVisible();
+});
+
+test("opening a link starts Present and Escape returns to the same editable document",async({page:p,context})=>{
+  await click(p,"Open example The island line");
+  await expect(block(p,"profit")).toContainText("€122,110");
+  await expect(p.locator("#top")).toBeVisible();
+  const url = p.url();
+  const linked = await context.newPage();
+  await linked.goto(url);
+  await escapeToEditor(linked);
+  await expect(linked).toHaveURL(url);
+  await click(linked,"Presentation (Ctrl+Enter)");
+  await expectPresent(linked);
+  await linked.getByRole("slider",{name:"One-way fare"}).press("ArrowRight");
+  await expect(block(linked,"profit")).toContainText("€214,000");
+  await escapeToEditor(linked);
+  await expect(block(p,"profit")).toContainText("€214,000");
+  await linked.reload();
+  await expectPresent(linked);
+  await expect(block(linked,"profit")).toContainText("€214,000");
+  await click(linked,"Exit presentation");
+  await expect(linked.locator("#top")).toBeVisible();
+  await expect(linked).toHaveURL(url);
+  await block(linked,"brief").dblclick();
+  await expect(editor(linked)).toBeVisible();
+  await editor(linked).press("Escape");
+  await linked.goto("./");
+  await expectPresent(linked);
+  await linked.getByRole("combobox",{name:"Passenger demand"}).focus();
+  await escapeToEditor(linked);
+  await linked.goto(url+"&mode=edit");
+  await expect(linked.locator("#top")).toBeVisible();
+  await linked.goto("./#example=tide");
+  await expect(linked.locator("#present")).toContainText("1 / 4");
+  await linked.keyboard.press("ArrowRight");
+  await expect(linked.locator("#present")).toContainText("2 / 4");
+  await escapeToEditor(linked);
+  await expect(linked.locator(".cv-root > .cv-block:visible")).toHaveCount(4);
+});
+
+test("a missing local document never silently shows a different saved canvas",async({page:p})=>{
+  await click(p,"Open example The island line");
+  await expect(block(p,"profit")).toBeVisible();
+  await p.goto("about:blank");
+  await p.goto("./#doc=unavailable");
+  await expect(p.getByRole("status").filter({hasText:"No saved canvas"})).toBeVisible();
+  await expect(p.locator("#welcome")).toBeVisible();
+  await expect(block(p,"profit")).toHaveCount(0);
 });

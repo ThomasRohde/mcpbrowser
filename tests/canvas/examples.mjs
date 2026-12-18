@@ -37,6 +37,7 @@ try {
     } else {
       await page.goto(base+"#example="+example.id);
       await expect(page.locator("#title")).toHaveValue(example.title);
+      await click("Exit presentation");
     }
     const source=resolve(dir,stem+".json"), path=resolve(dir,stem+".html");
     await save("Canvas JSON",source);

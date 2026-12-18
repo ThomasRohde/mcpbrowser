@@ -28,8 +28,8 @@ On Windows the browser suite uses installed Chrome by default. To repeat in Edge
 | Check | Observed result |
 | --- | --- |
 | Node 25.9.0 | 31 passed. Expressions, transactions, migrations, limits, reference remapping, the gallery, agent handoffs and public examples. |
-| Chrome | 54 Playwright tests passed. Direct editing, rendering, storage, the page tool contract, responsive layouts and offline files. |
-| Edge | The same 54 tests passed. |
+| Chrome | 56 Playwright tests passed. Presentation links, direct editing, rendering, storage, the page tool contract, responsive layouts and offline files. |
+| Edge | The same 56 tests passed. |
 | MCP Browser and WebView2 | 11 tools discovered through the actual stdio bridge. Rebuilt all six examples from blank documents and completed the handoff below. |
 | ChatGPT in-app browser | Native discovery and invocation of page tools, round trip between UI and agent, proposal, selective revert, reopen, export and a separate chart selection test. |
 | Downloaded artifacts | All six gallery files and two agent handoffs opened offline via `file:`. All block counts matched the editable files, with no error blocks. The two handoffs responded to input changes. |
@@ -49,6 +49,10 @@ pwsh -NoProfile -File ./tests/canvas/native.ps1 -Journey
 Pass `-Exe` to choose another installed executable. The tested local binary matched the local distribution build and differed in size from the v1.11.0 release asset. Its SHA-256 was `F658BF830C283419300135425B9363BBC3A542114A26351C969AB219FA3B23ED`. The downloadable release binary was not separately exercised.
 
 The [runner](../../tests/canvas/native.ps1) starts a separate profile under the ignored test directory, approves only the preview origin in that profile and verifies the loopback listener’s owner. [The MCP client](../../tests/canvas/native.mjs) discovers and calls tools through the executable’s `--mcp-stdio-bridge`. With `-Journey`, Playwright drives the human actions and takes screenshots through a temporary loopback debugging port belonging to the isolated WebView2 child. Run that test in a trusted local environment. The default run closes that instance at the end. Profiles, screenshots and exports remain under `tests/canvas/output/native-*`.
+
+### Present on open
+
+The browser tests check that links to examples and saved documents start in **Present**, including frame navigation on a phone. They verify that **Esc** and **Exit** return to the same editable document, input changes survive reloading, and blank pages and recovered drafts stay in the editor. The WebView2 journey checks both exit paths and uses WebMCP to verify the document ID and mode.
 
 ### One continuous handoff
 

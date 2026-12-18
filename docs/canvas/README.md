@@ -8,9 +8,17 @@ From the repository root with Node 24 or newer, run `node tests/canvas/server.mj
 
 ![Start writing, sketch, import data or choose an illustrated example](screenshots/gallery.png)
 
+## Open a link
+
+Canvas opens links to examples and saved documents in **Present**. Press **Esc** or choose **Exit** to return to the same document with its editing toolbar. Use **Present** or **Ctrl+Enter** to present again. Input changes save to the document as usual.
+
+![The ferry budget in Present with the Exit button below the document](screenshots/link-presentation.png)
+
+Opening Canvas without a fragment resumes the last saved document. Blank pages, recovered drafts and items opened from the in-app gallery or file menu start in the editor. Append `&mode=edit` to an example or document fragment to open directly in the editor.
+
 ## Try a handoff
 
-1. Open [The island line](http://127.0.0.1:4178/canvas/#example=ferry). Each example link creates an editable copy. The URL changes to the saved document ID.
+1. Open [The island line](http://127.0.0.1:4178/canvas/#example=ferry) and press **Esc** to edit. Each example link creates an editable copy. The URL changes to the saved document ID.
 2. Select a July bar and ask a connected agent **Why does this month earn more than June? Show me the source rows and propose a caption.** The page waits for a tool call. It cannot initiate a chat.
 3. Choose **Review** and **Preview**. Try a different fare. Preview inputs are temporary. Accepting commits the proposed operations and resets those trial inputs.
 4. Set the fare to €11 on the saved page. Annual profit should rise from €122,110 to €214,000. Select that number and press **C**. Leave a question about higher port fees.

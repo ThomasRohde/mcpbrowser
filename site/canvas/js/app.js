@@ -355,6 +355,7 @@ function command(k) {
 }
 
 function wire() {
+  $(".skip").onclick = e=>{ e.preventDefault(); stage.focus(); };
   document.addEventListener("click",e=>{
     const action = e.target.closest("[data-action]")?.dataset.action;
     if (action) command(action);
@@ -399,15 +400,33 @@ function wire() {
         download(fileName(stored,"json"),JSON.stringify(file,null,2),"application/json");
       },"Download original JSON","primary"));
   };
-  window.addEventListener("hashchange",()=>guard(async()=>{
-    const params = new URLSearchParams(location.hash.slice(1));
-    const example = GALLERY.find(g=>g.id === params.get("example"));
-    if (example) {await ui.finish();await s.create(null,example);return;}
-    const id = params.get("doc");
-    if (id && id !== s.doc?.id) {await ui.finish();await s.open(id);}
-  }));
+  window.addEventListener("hashchange",()=>guard(()=>openLink(false)));
   window.addEventListener("canvas-upgrade-blocked",()=>{ $("#save").textContent="Close older Canvas tabs to finish upgrading"; });
   new ResizeObserver(()=>{renderPins();positionTools(ui);}).observe(stage);
+}
+
+async function openLink(initial) {
+  const params = new URLSearchParams(location.hash.slice(1));
+  const example = GALLERY.find(g=>g.id === params.get("example"));
+  const id = params.get("doc");
+  if (!initial && !params.has("example") && !id && location.hash) return;
+  if (!initial) await ui.finish();
+  try {
+    if (example) await s.create(null,example);
+    else if (params.has("example")) throw Error("Unknown example.");
+    else if (id) await s.open(id);
+    else await s.start();
+  } catch (error) {
+    if (!s.doc) await s.create();
+    else history.replaceState(null,"","#doc="+encodeURIComponent(s.doc.id));
+    toast(error);
+    return;
+  }
+  // Use the existing Present command. Blank pages and recovered drafts need the editor.
+  const requested = params.get("mode") ?? new URLSearchParams(location.search).get("mode");
+  if (requested !== "edit" && s.doc.blocks.length && !ui.inline && !ui.formDrafts.size && !ui.noteDrafts.size && !$("dialog[open]")) {
+    mode("present");
+  }
 }
 
 async function boot() {
@@ -416,9 +435,7 @@ async function boot() {
   bindPanels(ui);
   bindEditing(ui);
   wire();
-  const params = new URLSearchParams(location.hash.slice(1));
-  const example = GALLERY.find(g=>g.id === params.get("example"));
-  const ready = example ? s.create(null,example) : s.start(params.get("doc"));
+  const ready = openLink(true);
   ui.tools = buildTools(ui,ready);
   const register = async () => {
     if (ui.host) return;

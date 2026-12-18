@@ -442,14 +442,15 @@ function shortcuts(ui,e) {
   if (ui.preview) { if (e.key === "Escape") ui.command("dismiss"); return; }
   const key = e.key.toLowerCase();
   const mod = e.ctrlKey || e.metaKey;
-  if (ui.mode !== "edit" && key==="escape" && !e.target.closest("select")) {
+  if (ui.mode !== "edit" && key==="escape") {
+    // Let an open native picker consume Escape before exiting the presentation.
+    if (e.target.closest("select") && (!CSS.supports("selector(:open)") || e.target.matches(":open"))) return;
     e.preventDefault();
     return ui.command("exit");
   }
   if (e.target.closest("input,textarea,select,[contenteditable]")) return;
   if (ui.mode !== "edit") {
-    if (key === "escape") ui.command("exit");
-    else if (ui.mode === "present" && !e.target.closest(".cv-viz")) {
+    if (ui.mode === "present" && !e.target.closest(".cv-viz")) {
       if (key === "arrowright" || key === "pagedown") ui.command("next");
       if (key === "arrowleft" || key === "pageup") ui.command("previous");
     }
