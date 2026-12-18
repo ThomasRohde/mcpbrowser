@@ -1,0 +1,13 @@
+{
+  "name": "webmcp-canvas-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test *.test.mjs",
+    "browser": "playwright test",
+    "preview": "node server.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}
