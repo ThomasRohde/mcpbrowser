@@ -484,6 +484,9 @@ const OMNIBOX_SUGGESTION_LIMIT: usize = 8;
 #[derive(Debug, Default)]
 struct OmniboxDropdown {
     open: bool,
+    /// An in-page URL change should not overwrite an address the user is typing.
+    editing: bool,
+    deferred_url_change: bool,
     /// The text the user typed, without the inline completion.
     typed: String,
     suggestions: Vec<UrlSuggestion>,
@@ -494,6 +497,24 @@ struct OmniboxDropdown {
     last_edit_inserted: bool,
     /// The pointer is over the dropdown, which is outside the address bar's bounds.
     pointer_inside: bool,
+}
+
+impl OmniboxDropdown {
+    fn submit_target(&self, raw: &str) -> String {
+        if let Some(inline) = &self.inline {
+            if inline.text == raw {
+                return inline.url.clone();
+            }
+        }
+        // Arrow selection already puts the full URL in the input. Always honor
+        // the displayed text, even if a stale selection survived a focus change.
+        raw.to_string()
+    }
+
+    fn defer_url_change(&mut self) -> bool {
+        self.deferred_url_change = self.editing;
+        self.editing
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -950,11 +971,17 @@ impl BrowserApp {
             match event {
                 InputEvent::PressEnter { .. } => {
                     let raw = state.read(cx).value().to_string();
-                    let target = this.omnibox_submit_target(&raw);
+                    let target = this.omnibox.submit_target(&raw);
                     this.navigate_active_to(&target, window, cx);
                 }
                 InputEvent::Change => this.on_url_input_changed(window, cx),
-                InputEvent::Blur => this.close_omnibox_dropdown(cx),
+                InputEvent::Blur => {
+                    this.close_omnibox_dropdown(cx);
+                    this.omnibox.editing = false;
+                    if this.omnibox.deferred_url_change {
+                        this.reset_address_for_active_tab(window, cx);
+                    }
+                }
                 InputEvent::Focus => {}
             }
         });
@@ -2138,19 +2165,25 @@ impl BrowserApp {
         session.save(&self.session_path);
     }
 
-    fn sync_url_input_for_tab(&self, tab: &TabState, window: &mut Window, cx: &mut Context<Self>) {
-        let display = if tab.is_new_tab() {
-            String::new()
-        } else {
-            tab.url.clone()
-        };
+    fn reset_address_for_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.omnibox = OmniboxDropdown::default();
+        let display = self.active_tab()
+            .filter(|tab| !tab.is_new_tab())
+            .map(|tab| tab.url.clone())
+            .unwrap_or_default();
         self.url_input.update(cx, |s, cx| {
             s.set_value(display, window, cx);
         });
     }
 
-    fn set_search_engine(&mut self, engine: SearchEngine, cx: &mut Context<Self>) {
+    fn set_search_engine(&mut self, engine: SearchEngine, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.search_engine = engine;
+        self.url_input.update(cx, |s, cx| {
+            s.set_placeholder(format!("Search with {} or enter address", engine.label()), window, cx);
+        });
+        self.start_search_input.update(cx, |s, cx| {
+            s.set_placeholder(format!("Search with {} or enter a URL...", engine.label()), window, cx);
+        });
         self.save_settings();
         self.set_status_toast(format!("Search engine -> {}", engine.label()), false, cx);
     }
@@ -2232,7 +2265,7 @@ impl BrowserApp {
                 cx.notify();
             }
             PaletteAction::SetSearchEngine(engine) => {
-                self.set_search_engine(engine, cx);
+                self.set_search_engine(engine, window, cx);
             }
             PaletteAction::ToggleTheme => self.toggle_theme(window, cx),
             PaletteAction::ToggleDock => {
@@ -2763,6 +2796,8 @@ impl BrowserApp {
 
     /// Update the address bar predictions after the user edits the address bar.
     fn on_url_input_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.omnibox.editing = true;
+        self.omnibox.inline = None;
         let inserted = std::mem::take(&mut self.omnibox.last_edit_inserted);
         let (value, caret_at_end) = {
             let input = self.url_input.read(cx);
@@ -2785,7 +2820,6 @@ impl BrowserApp {
             OMNIBOX_SUGGESTION_LIMIT,
         );
         self.omnibox.suggestions = prediction.suggestions;
-        self.omnibox.inline = None;
         if inserted && caret_at_end {
             if let Some(mut inline) = prediction.inline {
                 let typed_len = value.trim_start().len();
@@ -2815,30 +2849,13 @@ impl BrowserApp {
         self.omnibox.pointer_inside = false;
         self.omnibox.selected = None;
         // Keep `inline`: Enter on the completed text after a blur must still open
-        // the visited URL. `omnibox_submit_target` only uses it while the text matches.
+        // the visited URL. `submit_target` only uses it while the text matches.
         self.omnibox.suggestions.clear();
         if self.omnibox.open {
             self.omnibox.open = false;
             self.sync_viewport_visibility();
             cx.notify();
         }
-    }
-
-    /// The URL to open when Enter is pressed in the address bar.
-    fn omnibox_submit_target(&self, raw: &str) -> String {
-        if let Some(row) = self
-            .omnibox
-            .selected
-            .and_then(|i| self.omnibox.suggestions.get(i))
-        {
-            return row.url.clone();
-        }
-        if let Some(inline) = &self.omnibox.inline {
-            if inline.text == raw {
-                return inline.url.clone();
-            }
-        }
-        raw.to_string()
     }
 
     /// Move the dropdown selection with the arrow keys and show the row's URL in the address bar.
@@ -2868,6 +2885,7 @@ impl BrowserApp {
 
     /// Escape in the address bar: close the dropdown and show what the user typed.
     fn cancel_omnibox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.omnibox.inline = None;
         let typed = self.omnibox.typed.clone();
         let changed = self.url_input.read(cx).value().as_ref() != typed.as_str();
         if changed {
@@ -2881,6 +2899,11 @@ impl BrowserApp {
     fn remove_history_entry(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.history.remove(url) {
             self.history.save(&self.history_path);
+        }
+        if self.omnibox.selected.is_some() || self.omnibox.inline.is_some() {
+            let typed = self.omnibox.typed.clone();
+            self.url_input.update(cx, |s, cx| s.set_value(typed, window, cx));
+            self.omnibox.inline = None;
         }
         self.omnibox.suggestions.retain(|s| s.url != url);
         self.omnibox.selected = None;
@@ -2914,8 +2937,6 @@ impl BrowserApp {
     }
 
     fn navigate_active_to(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_omnibox_dropdown(cx);
-        self.omnibox.inline = None;
         let url = self.resolve_url(raw_url);
         let tab_id = self.active_tab_id;
         self.cancel_pending_approvals_for_tab(
@@ -2953,13 +2974,7 @@ impl BrowserApp {
             }
         }
 
-        self.url_input.update(cx, |s, cx| {
-            s.set_value(
-                if is_nt { String::new() } else { url.clone() },
-                window,
-                cx,
-            );
-        });
+        self.reset_address_for_active_tab(window, cx);
 
         if needs_dispose {
             if let Some(host) = &self.webview_host {
@@ -3022,13 +3037,7 @@ impl BrowserApp {
         self.tabs.push(tab);
         self.active_tab_id = tab_id;
 
-        self.url_input.update(cx, |s, cx| {
-            s.set_value(
-                if is_nt { String::new() } else { resolved.clone() },
-                window,
-                cx,
-            );
-        });
+        self.reset_address_for_active_tab(window, cx);
         self.sync_viewport_visibility();
         if private {
             self.set_status_toast("Opened InPrivate tab (no history or cookies saved)", false, cx);
@@ -3073,7 +3082,7 @@ impl BrowserApp {
     }
 
     fn switch_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab_id == tab_id {
+        if self.active_tab_id == tab_id || !self.tabs.iter().any(|tab| tab.id == tab_id) {
             return;
         }
         self.active_tab_id = tab_id;
@@ -3083,7 +3092,7 @@ impl BrowserApp {
                     host.set_active_tab(tab_id);
                 }
             }
-            self.sync_url_input_for_tab(&tab, window, cx);
+            self.reset_address_for_active_tab(window, cx);
             if let Some(tool) = tab
                 .selected_tool
                 .as_ref()
@@ -3131,9 +3140,7 @@ impl BrowserApp {
                 *tab = TabState::new(fresh_id, NEW_TAB_URL.to_string());
                 self.active_tab_id = fresh_id;
             }
-            self.url_input.update(cx, |s, cx| {
-                s.set_value(String::new(), window, cx);
-            });
+            self.reset_address_for_active_tab(window, cx);
             self.sync_viewport_visibility();
             self.save_session();
             self.sync_mcp_hub();
@@ -5769,10 +5776,8 @@ impl BrowserApp {
                     tab.in_flight_call_id = None;
                 }
                 self.sync_taskbar_attention(false);
-                if tab_id == self.active_tab_id {
-                    self.url_input.update(cx, |s, cx| {
-                        s.set_value(url.clone(), window, cx);
-                    });
+                if tab_id == self.active_tab_id && !self.omnibox.defer_url_change() {
+                    self.reset_address_for_active_tab(window, cx);
                 }
                 self.sync_mcp_hub();
             }
@@ -5824,10 +5829,8 @@ impl BrowserApp {
                         tab.origin = new_origin;
                     }
                 }
-                if tab_id == self.active_tab_id {
-                    self.url_input.update(cx, |s, cx| {
-                        s.set_value(url, window, cx);
-                    });
+                if tab_id == self.active_tab_id && !self.omnibox.defer_url_change() {
+                    self.reset_address_for_active_tab(window, cx);
                 }
                 self.save_session();
                 if scope_changed {
@@ -7256,9 +7259,9 @@ impl BrowserApp {
                                                 m = m.item(
                                                     PopupMenuItem::new(eng.label())
                                                         .checked(engine == eng)
-                                                        .on_click(move |_, _, cx| {
+                                                        .on_click(move |_, window, cx| {
                                                             e.update(cx, |this, cx| {
-                                                                this.set_search_engine(eng, cx);
+                                                                this.set_search_engine(eng, window, cx);
                                                             });
                                                         }),
                                                 );
@@ -12093,9 +12096,9 @@ impl BrowserApp {
                                     TabBar::new("set-search-engine-tabs")
                                         .segmented()
                                         .selected_index(engine_idx)
-                                        .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                                        .on_click(cx.listener(|this, idx: &usize, window, cx| {
                                             if let Some(&eng) = SearchEngine::ALL.get(*idx) {
-                                                this.set_search_engine(eng, cx);
+                                                this.set_search_engine(eng, window, cx);
                                             }
                                         }))
                                         .children(
@@ -14953,6 +14956,31 @@ mod tests {
             title: String::new(),
             pinned: false,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn omnibox_preserves_active_edits_and_never_submits_a_stale_row() {
+        let mut dropdown = OmniboxDropdown {
+            open: true,
+            editing: true,
+            typed: "intra".into(),
+            inline: Some(InlineCompletion {
+                text: "intranet".into(),
+                url: "http://intranet".into(),
+            }),
+            suggestions: vec![UrlSuggestion {
+                title: "Previous tab".into(),
+                url: "https://previous.test/".into(),
+            }],
+            selected: Some(0),
+            ..Default::default()
+        };
+        assert!(dropdown.defer_url_change());
+        assert!(dropdown.deferred_url_change);
+        assert_eq!(dropdown.submit_target("https://new.test/"), "https://new.test/");
+        assert_eq!(dropdown.submit_target("intranet"), "http://intranet");
+        dropdown.editing = false;
+        assert!(!dropdown.defer_url_change());
     }
 
     #[::core::prelude::v1::test]
