@@ -167,11 +167,14 @@ async function deleteCanvas(id) {
   return { deleted: true, id, openId: doc.id };
 }
 
-async function createSnapshot(name) {
-  const snap = { id: newId("s"), docId: doc.id, name: String(name || "").trim().slice(0, 120) || new Date().toLocaleString(), at: Date.now(), canvas: clone({ title: doc.title, theme: doc.theme, css: doc.css, blocks: doc.blocks }) };
-  await store.addSnapshot(snap);
-  await refreshPanel();
-  return { id: snap.id, name: snap.name, elements: snap.canvas.blocks.length };
+/** Runs in the queue, so it captures the doc after any pending edit or switch. */
+function createSnapshot(name) {
+  return serial(async () => {
+    const snap = { id: newId("s"), docId: doc.id, name: String(name || "").trim().slice(0, 120) || new Date().toLocaleString(), at: Date.now(), canvas: clone({ title: doc.title, theme: doc.theme, css: doc.css, blocks: doc.blocks }) };
+    await store.addSnapshot(snap);
+    queueMicrotask(refreshPanel);
+    return { id: snap.id, name: snap.name, elements: snap.canvas.blocks.length };
+  });
 }
 
 async function restoreSnapshot(id, actor = "user") {
@@ -459,7 +462,8 @@ function wireUi() {
     if (f) importJson(await f.text(), "user").catch(toast);
   });
   $("#delete-canvas").addEventListener("click", async () => {
-    if (await confirmDialog(`Delete '${doc.title}' with its history and snapshots? This cannot be undone.`)) deleteCanvas(doc.id).catch(toast);
+    const { id, title } = doc; // capture now: another canvas may open while the dialog is up
+    if (await confirmDialog(`Delete '${title}' with its history and snapshots? This cannot be undone.`)) deleteCanvas(id).catch(toast);
   });
   document.addEventListener("keydown", (e) => {
     if (!(e.ctrlKey || e.metaKey) || e.target.matches("input, textarea")) return;
