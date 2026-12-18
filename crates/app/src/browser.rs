@@ -94,6 +94,7 @@ use crate::favicon_cache::{self, FaviconCache};
 use crate::favorites;
 use crate::tool_form::{self, Field, FieldKind};
 use crate::omnibox::{SearchEngine, resolve_omnibox_input};
+use crate::playground_server;
 use crate::report::WebMcpReport;
 use crate::settings::{APPROVAL_TIMEOUT_CHOICES, AppSettings, Bookmark, ThemePreset};
 use crate::storage::{
@@ -761,7 +762,11 @@ pub struct BrowserApp {
 
 const CANVAS_URL: &str = "https://thomasrohde.github.io/mcpbrowser/canvas/";
 
-fn startup_tabs(saved: SavedSession, favorites_base_url: &str) -> (Vec<TabState>, usize) {
+fn startup_tabs(
+    saved: SavedSession,
+    favorites_base_url: &str,
+    playground_url: &str,
+) -> (Vec<TabState>, usize) {
     let mut tabs = Vec::new();
     let mut active = 0;
     for (index, saved_tab) in saved.tabs.into_iter().enumerate() {
@@ -771,8 +776,9 @@ fn startup_tabs(saved: SavedSession, favorites_base_url: &str) -> (Vec<TabState>
         if index == saved.active_index {
             active = tabs.len();
         }
-        // The Favorites page is saved by alias because the local port changes per run.
+        // Built-in pages are saved by alias because their local ports change per run.
         let url = favorites::resolve_alias(&saved_tab.url, favorites_base_url)
+            .or_else(|| playground_server::resolve_alias(&saved_tab.url, playground_url))
             .unwrap_or(saved_tab.url);
         let mut tab = TabState::new(TabId(tabs.len() as u64 + 1), url);
         if !saved_tab.title.trim().is_empty() {
@@ -1032,7 +1038,8 @@ impl BrowserApp {
         } else {
             SavedSession::default()
         };
-        let (mut initial_tabs, active_tab_index) = startup_tabs(saved, &favorites_base_url);
+        let (mut initial_tabs, active_tab_index) =
+            startup_tabs(saved, &favorites_base_url, &playground_url);
         let next_tab_id = initial_tabs.len() as u64 + 1;
 
         let active_tab_id = initial_tabs[active_tab_index].id;
@@ -2093,6 +2100,7 @@ impl BrowserApp {
     }
 
     fn is_url_bookmarked(&self, url: &str) -> bool {
+        let url = playground_server::persistent_url(url, &self.playground_url);
         self.settings.bookmarks.iter().any(|b| b.url == url)
     }
 
@@ -2100,7 +2108,7 @@ impl BrowserApp {
         let Some(tab) = self.active_tab().cloned() else {
             return;
         };
-        let url = tab.url.trim().to_string();
+        let url = playground_server::persistent_url(tab.url.trim(), &self.playground_url).to_string();
         if url.is_empty() || url == "about:blank" || url == NEW_TAB_URL || self.is_favorites_tab(&tab)
         {
             return;
@@ -2154,7 +2162,7 @@ impl BrowserApp {
                     url: if self.is_favorites_tab(t) {
                         favorites::FAVORITES_ALIAS.to_string()
                     } else {
-                        t.url.clone()
+                        playground_server::persistent_url(&t.url, &self.playground_url).to_string()
                     },
                     title: t.title.clone(),
                     pinned: t.pinned,
@@ -2930,7 +2938,9 @@ impl BrowserApp {
     }
 
     fn resolve_url(&self, raw: &str) -> String {
-        if let Some(url) = favorites::resolve_alias(raw, &self.favorites_base_url) {
+        if let Some(url) = favorites::resolve_alias(raw, &self.favorites_base_url)
+            .or_else(|| playground_server::resolve_alias(raw, &self.playground_url))
+        {
             return url;
         }
         resolve_omnibox_input(raw, self.settings.search_engine)
@@ -15022,7 +15032,7 @@ mod tests {
                 active_index: 0,
             },
         ] {
-            let (tabs, active) = startup_tabs(saved, "");
+            let (tabs, active) = startup_tabs(saved, "", "");
             assert_eq!(tabs.len(), 2);
             assert_eq!(active, 0);
             assert_eq!(tabs[0].id, TabId(1));
@@ -15044,7 +15054,7 @@ mod tests {
             tabs: vec![favorites, saved_tab(""), saved_tab("https://example.org/")],
             active_index: 2,
         };
-        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:5123/");
+        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:5123/", "");
         assert_eq!(tabs.len(), 2);
         assert_eq!(active, 1);
         assert_eq!(tabs[0].url, "http://127.0.0.1:5123/favorites");
@@ -15061,11 +15071,28 @@ mod tests {
                 tabs: urls.iter().map(|url| saved_tab(url)).collect(),
                 active_index: urls.len() - 1,
             };
-            let (tabs, active) = startup_tabs(saved, "");
+            let (tabs, active) = startup_tabs(saved, "", "");
             assert_eq!(tabs.len(), urls.len());
             assert_eq!(active, urls.len() - 1);
             assert_eq!(tabs[active].url, CANVAS_URL);
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn playground_reopens_on_the_new_port_without_remapping_other_local_servers() {
+        let old = "http://127.0.0.1:1234/";
+        let new = "http://127.0.0.1:2345/";
+        let other = "http://127.0.0.1:12345/";
+        let alias = playground_server::persistent_url(old, old);
+        assert_eq!(alias, playground_server::PLAYGROUND_ALIAS);
+        assert_eq!(playground_server::persistent_url(other, old), other);
+        let saved = SavedSession {
+            tabs: vec![saved_tab(other), saved_tab(alias)],
+            active_index: 1,
+        };
+        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:3456/", new);
+        assert_eq!(tabs[0].url, other);
+        assert_eq!(tabs[active].url, new);
     }
 
     #[::core::prelude::v1::test]

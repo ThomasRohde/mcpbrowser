@@ -63,7 +63,8 @@
   #toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg);
     padding: 8px 14px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; }
   #toast.show { opacity: .95; }
-  dialog { border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--fg); min-width: 420px; }
+  dialog { border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--fg); min-width: min(420px, calc(100vw - 32px)); }
+  dialog [role=alert]:not(:empty) { color: var(--danger); margin-top: 8px; overflow-wrap: anywhere; max-width: 48ch; }
   dialog::backdrop { background: rgba(0,0,0,.35); }
   dialog label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
   dialog input[type=text], dialog input[type=url] { width: 100%; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--border);
@@ -107,11 +108,12 @@
   <form method="dialog" id="edit-form">
     <strong id="edit-heading">Edit favorite</strong>
     <label for="f-title">Title</label><input type="text" id="f-title">
-    <label for="f-url">URL</label><input type="url" id="f-url" required>
+    <label for="f-url">URL</label><input type="url" id="f-url" placeholder="https://example.com" required>
     <label for="f-folder">Folder (empty for none)</label><input type="text" id="f-folder" list="folder-list">
     <datalist id="folder-list"></datalist>
     <label><input type="checkbox" id="f-bar"> Show on the Favorites bar</label>
-    <div class="buttons"><button value="cancel" formnovalidate>Cancel</button><button class="primary" value="save">Save</button></div>
+    <div role="alert"></div>
+    <div class="buttons"><button type="button" class="cancel">Cancel</button><button type="submit" class="primary">Save</button></div>
   </form>
 </dialog>
 <dialog id="confirm-dialog">
@@ -124,7 +126,8 @@
   <form method="dialog">
     <strong>Move selected favorites</strong>
     <label for="m-folder">Folder (empty for none)</label><input type="text" id="m-folder" list="folder-list">
-    <div class="buttons"><button value="cancel" formnovalidate>Cancel</button><button class="primary" value="move">Move</button></div>
+    <div role="alert"></div>
+    <div class="buttons"><button type="button" class="cancel">Cancel</button><button type="submit" class="primary">Move</button></div>
   </form>
 </dialog>
 <dialog id="import-dialog">
@@ -311,7 +314,10 @@
     if (!tr) return;
     const id = tr.dataset.id;
     const b = state.all.find((x) => x.id === id);
-    if (e.target.classList.contains("sel")) {
+    if (e.target.classList.contains("open") && b.url === "mcpbrowser://playground") {
+      e.preventDefault();
+      await run("open", { id });
+    } else if (e.target.classList.contains("sel")) {
       if (e.target.checked) state.selected.add(id); else state.selected.delete(id);
       render();
     } else if (e.target.classList.contains("edit")) {
@@ -341,6 +347,34 @@
     });
   }
 
+  // Only Save / Move submit the form, including implicit submission with Enter.
+  // Keep the draft and the host's validation message together until it succeeds.
+  function bindSaveDialog(dialog, action) {
+    const form = dialog.querySelector("form");
+    const error = form.querySelector("[role=alert]");
+    const save = form.querySelector("[type=submit]");
+    const cancel = form.querySelector(".cancel");
+    cancel.onclick = () => dialog.close();
+    dialog.addEventListener("close", () => { error.textContent = ""; });
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      if (save.disabled) return;
+      error.textContent = "";
+      save.disabled = true;
+      try {
+        const [op, args, notice] = action();
+        await host(op, args);
+        dialog.close();
+        toast(notice);
+        await refresh();
+      } catch (err) {
+        error.textContent = err.message;
+      } finally {
+        save.disabled = false;
+      }
+    };
+  }
+
   let editing = null;
   function openEditor(b) {
     editing = b || null;
@@ -349,14 +383,11 @@
     $("f-url").value = b ? b.url : "";
     $("f-folder").value = b ? (b.folder || "") : (state.filter.kind === "folder" ? state.filter.name : "");
     $("f-bar").checked = b ? b.onBar : state.filter.kind !== "folder";
-    $("edit-dialog").returnValue = "";
     $("edit-dialog").showModal();
   }
-  $("edit-dialog").addEventListener("close", () => {
-    if ($("edit-dialog").returnValue !== "save") return;
+  bindSaveDialog($("edit-dialog"), () => {
     const args = { title: $("f-title").value, url: $("f-url").value, folder: $("f-folder").value, onBar: $("f-bar").checked };
-    if (editing) run("update", Object.assign({ id: editing.id }, args), "Saved");
-    else run("add", args, "Added");
+    return editing ? ["update", { id: editing.id, ...args }, "Saved"] : ["add", args, "Added"];
   });
   $("btn-add").onclick = () => openEditor(null);
 
@@ -406,11 +437,10 @@
     const ids = [...state.selected];
     if (await confirmBox(`Delete ${ids.length} favorite(s)?`)) { state.selected.clear(); run("delete", { ids }, `Deleted ${ids.length}`); }
   };
-  $("btn-move").onclick = () => { $("m-folder").value = ""; $("move-dialog").returnValue = ""; $("move-dialog").showModal(); };
-  $("move-dialog").addEventListener("close", () => {
-    if ($("move-dialog").returnValue !== "move") return;
-    run("move", { ids: [...state.selected], folder: $("m-folder").value }, "Moved");
-  });
+  $("btn-move").onclick = () => { $("m-folder").value = ""; $("move-dialog").showModal(); };
+  bindSaveDialog($("move-dialog"), () => [
+    "move", { ids: [...state.selected], folder: $("m-folder").value }, "Moved"
+  ]);
   $("btn-undo").onclick = () => run("undo", {}, "Undone");
   $("btn-dups").onclick = async () => {
     try {
@@ -465,7 +495,7 @@
     { query: { type: "string" }, limit: { type: "integer", default: 50 } }, "search", RO, ["query"]);
   tool("list_favorite_folders", "List favorite folders with how many favorites each holds.", {}, "folders", RO);
   tool("analyze_favorites", "Health report for the favorites: totals, largest folders, top sites, duplicates, never or rarely visited, http-only, missing titles. Start here to optimize favorites.", {}, "analyze", RO);
-  tool("find_duplicate_favorites", "Find groups of favorites that point to the same page (ignores www, trailing slash, fragments and utm_* parameters).", {}, "find_duplicates", RO);
+  tool("find_duplicate_favorites", "Find favorites that point to the same page. Ignores www, trailing slash, simple anchors and utm_* parameters. Keeps distinct document IDs and hash routes.", {}, "find_duplicates", RO);
   tool("get_prune_candidates", "Suggest favorites to remove: duplicates, favorites never visited or not visited for staleDays, and favorites without a real title. Only suggestions; nothing is deleted.",
     { staleDays: { type: "integer", default: 365 }, limit: { type: "integer", default: 100 } }, "prune_candidates", RO);
   tool("suggest_new_favorites", "Suggest sites to add as favorites: pages the user visits often (from browsing history) that are not favorites yet, with a suggested folder.",

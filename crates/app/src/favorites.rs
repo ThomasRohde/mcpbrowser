@@ -78,11 +78,11 @@ pub fn resolve_alias(raw: &str, server_base: &str) -> Option<String> {
 }
 
 /// Normalize a URL so near-identical favorites compare equal: lowercase scheme and
-/// host, no `www.`, no default port, no fragment, no `utm_*` tracking params, no
-/// trailing slash. `http` and `https` stay different.
+/// host, no `www.`, no default port, no simple anchor, no `utm_*` tracking params,
+/// no trailing slash. Keep routes and document IDs that live in the fragment.
 pub fn normalize_url(url: &str) -> String {
     let trimmed = url.trim();
-    let no_frag = trimmed.split('#').next().unwrap_or("");
+    let (no_frag, fragment) = trimmed.split_once('#').unwrap_or((trimmed, ""));
     let (scheme, rest) = match no_frag.split_once("://") {
         Some((s, r)) => (s.to_ascii_lowercase(), r),
         None => return no_frag.trim_end_matches('/').to_string(),
@@ -116,6 +116,10 @@ pub fn normalize_url(url: &str) -> String {
     if !kept.is_empty() {
         out.push('?');
         out.push_str(&kept.join("&"));
+    }
+    if fragment.contains(['/', '=', '?']) || fragment.starts_with('!') {
+        out.push('#');
+        out.push_str(fragment);
     }
     out
 }
@@ -235,6 +239,9 @@ fn ids_arg(args: &Value) -> Result<Vec<String>, String> {
 fn validate_url(url: &str) -> Result<String, String> {
     let u = url.trim();
     let lower = u.to_ascii_lowercase();
+    if lower.trim_end_matches('/') == crate::playground_server::PLAYGROUND_ALIAS {
+        return Ok(crate::playground_server::PLAYGROUND_ALIAS.to_string());
+    }
     if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
     {
         Ok(u.to_string())
@@ -961,6 +968,26 @@ mod tests {
         assert_eq!(op_for_tool("import_favorites"), Some("import"));
         let d = describe_op("import", &json!({ "source": "chrome:Default" }), &[]).unwrap();
         assert!(d.contains("chrome:Default"));
+    }
+
+    #[test]
+    fn import_and_cleanup_preserve_distinct_document_and_route_favorites() {
+        let links = [
+            "https://example.com/canvas/#doc=one",
+            "https://example.com/canvas/#doc=two",
+            "https://example.com/canvas/#example=ferry",
+            "https://example.com/canvas/#/project/one",
+            "https://example.com/canvas/#/project/two",
+        ];
+        let mut favorites = Vec::new();
+        let items = links.iter().map(|url| item(url, url, None, true)).collect();
+        let counts = merge_imported(&mut favorites, items);
+        assert_eq!(counts.added, links.len());
+        run("remove_duplicates", json!({}), &mut favorites, &[]);
+        assert_eq!(favorites.len(), links.len());
+        let fixture = crate::playground_server::PLAYGROUND_ALIAS;
+        run("add", json!({"url": fixture}), &mut favorites, &[]);
+        assert_eq!(favorites.last().unwrap().url, fixture);
     }
 
     #[test]
