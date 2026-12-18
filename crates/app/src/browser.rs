@@ -336,6 +336,18 @@ impl TabState {
             && pack.use_custom(self.has_site_tools_control || !self.native_tools.is_empty())
     }
 
+    fn restore_retained_source(&mut self, source: Option<String>) -> bool {
+        let Some(url) = source.filter(|s| !s.is_empty() && s != "about:blank" && *s != self.url) else {
+            return false;
+        };
+        if self.is_new_tab() || !self.webview_created {
+            return false;
+        }
+        self.origin = origin_from_url(&url);
+        self.url = url;
+        true
+    }
+
     fn reset_tools(&mut self) {
         self.native_tools.clear();
         self.has_site_tools_control = false;
@@ -6086,13 +6098,16 @@ impl BrowserApp {
                 }
                 self.sync_mcp_hub();
             }
-            HostEvent::NavigationCompleted { tab_id, success } => {
+            HostEvent::NavigationCompleted { tab_id, success, retained_source } => {
                 let mut completed_url_title: Option<(String, String, bool)> = None;
+                let mut retained = false;
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = false;
                     if success {
                         completed_url_title =
                             Some((tab.url.clone(), tab.title.clone(), tab.is_inprivate));
+                    } else {
+                        retained = tab.restore_retained_source(retained_source);
                     }
                 }
                 if let Some((url, title, inprivate)) = completed_url_title {
@@ -6103,7 +6118,18 @@ impl BrowserApp {
                     self.save_session();
                     self.reconcile_tab_tools(tab_id, window, cx);
                 }
-                if !success {
+                if retained {
+                    // No new document was created. Ask the live bridge for its current
+                    // registrations without reloading the page or replaying a download.
+                    if tab_id == self.active_tab_id && !self.omnibox.defer_url_change() {
+                        self.reset_address_for_active_tab(window, cx);
+                    }
+                    self.save_session();
+                    self.reconcile_tab_tools(tab_id, window, cx);
+                    if let Some(host) = &self.webview_host {
+                        let _ = host.send_bridge_message(tab_id, &HostToBridgeMessage::RefreshTools);
+                    }
+                } else if !success {
                     self.sync_mcp_hub();
                     self.push_trace(
                         tab_id,
@@ -15677,6 +15703,17 @@ mod tests {
         let call = PendingToolCall::take_bridge_result(&mut pending, TabId(2), &result).unwrap();
         assert!(call.abandoned());
         assert!(PendingToolCall::take_bridge_result(&mut pending, TabId(2), &result).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn aborted_download_restores_document_origin_but_not_an_empty_controller() {
+        let mut tab = TabState::new(TabId(10), "https://files.example.test/report".into());
+        tab.webview_created = true;
+        assert!(!tab.restore_retained_source(Some("about:blank".into())));
+        assert!(!tab.restore_retained_source(Some(tab.url.clone())));
+        assert!(tab.restore_retained_source(Some("https://reports.example.test/list".into())));
+        assert_eq!(tab.origin, "https://reports.example.test");
+        assert_eq!(tab.url, "https://reports.example.test/list");
     }
 
     #[::core::prelude::v1::test]

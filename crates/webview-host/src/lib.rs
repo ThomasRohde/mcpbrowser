@@ -168,6 +168,8 @@ pub enum HostEvent {
     NavigationCompleted {
         tab_id: TabId,
         success: bool,
+        /// A download can cancel navigation while leaving the old document live.
+        retained_source: Option<String>,
     },
     SourceChanged {
         tab_id: TabId,
@@ -1717,10 +1719,14 @@ mod win {
         }
 
         // 2. NavigationStarting
+        let latest_navigation = Rc::new(std::cell::Cell::new(None));
         {
             let tx = tx.clone();
+            let latest = latest_navigation.clone();
             let handler = NavigationStartingEventHandler::create(Box::new(move |_wv, args| {
                 if let Some(args) = args {
+                    let mut id = 0;
+                    latest.set(unsafe { args.NavigationId(&mut id) }.ok().map(|_| id));
                     let mut raw = PWSTR::null();
                     if unsafe { args.Uri(&mut raw) }.is_ok() {
                         let url = take_pwstr(raw);
@@ -1738,15 +1744,30 @@ mod win {
         // 3. NavigationCompleted
         {
             let tx = tx.clone();
-            let handler = NavigationCompletedEventHandler::create(Box::new(move |_wv, args| {
+            let handler = NavigationCompletedEventHandler::create(Box::new(move |wv, args| {
                 let mut success = false;
                 if let Some(args) = args {
+                    // A superseded request can complete after the next one has started.
+                    let mut id = 0;
+                    if unsafe { args.NavigationId(&mut id) }.is_ok()
+                        && latest_navigation.get().is_some_and(|latest| latest != id)
+                    {
+                        return Ok(());
+                    }
                     let mut ok = windows_core::BOOL::from(false);
                     if unsafe { args.IsSuccess(&mut ok) }.is_ok() {
                         success = ok.as_bool();
                     }
                 }
-                let _ = tx.send(HostEvent::NavigationCompleted { tab_id, success });
+                let retained_source = if success {
+                    None
+                } else {
+                    wv.and_then(|wv| {
+                        let mut raw = PWSTR::null();
+                        unsafe { wv.Source(&mut raw) }.ok().map(|_| take_pwstr(raw))
+                    })
+                };
+                let _ = tx.send(HostEvent::NavigationCompleted { tab_id, success, retained_source });
                 Ok(())
             }));
             let mut token = 0i64;
