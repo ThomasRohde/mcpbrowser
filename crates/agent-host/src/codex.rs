@@ -101,6 +101,21 @@ pub(super) fn invalid_model(selectors: &[SessionSelector]) -> Option<String> {
     }
 }
 
+/// The exec fallback exposes a model only. If an ACP session saved an
+/// effort choice, don't silently drop it and send the queued turn.
+pub(super) fn restore_model(
+    selectors: &mut [SessionSelector],
+    preferences: &AgentPreferences,
+) -> Result<()> {
+    if let Some(saved) = preferences.requested(selectors, SessionSelectorRole::Model)? {
+        if let Some(model) = selectors.iter_mut().find(|s| s.role == SessionSelectorRole::Model) {
+            model.current_id.clone_from(&saved.current_id);
+        }
+    }
+    preferences.requested(selectors, SessionSelectorRole::ThinkingLevel)?;
+    Ok(())
+}
+
 /// exec has no selector protocol. Query the same binary's app server before the first turn.
 pub(super) async fn models(bin: &PathBuf, cwd: &PathBuf) -> Option<SessionSelector> {
     use serde_json::json;
@@ -196,6 +211,31 @@ pub(super) fn prompt_result(resp: agent_client_protocol::v1::schema::PromptRespo
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn exec_rechecks_saved_model_and_never_ignores_an_acp_effort() {
+        let mut selectors = [SessionSelector {
+            role: SessionSelectorRole::Model,
+            config_id: "model".into(),
+            label: "Model".into(),
+            is_mode: false,
+            current_id: "chosen".into(),
+            choices: vec![SessionOptionChoice {
+                id: "chosen".into(),
+                name: "Chosen".into(),
+            }],
+        }];
+        let saved = AgentPreferences::from_selectors(&selectors);
+        selectors[0].current_id = "other".into();
+        restore_model(&mut selectors, &saved).unwrap();
+        assert_eq!(selectors[0].current_id, "chosen");
+        assert!(restore_model(&mut [], &saved).is_err());
+        let mut effort = selectors[0].clone();
+        effort.role = SessionSelectorRole::ThinkingLevel;
+        effort.config_id = "effort".into();
+        let from_acp = AgentPreferences::from_selectors(&[selectors[0].clone(), effort]);
+        assert!(restore_model(&mut selectors, &from_acp).is_err());
+    }
 
     #[test]
     fn unavailable_model_blocks_dispatch_until_changed() {

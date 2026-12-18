@@ -1,7 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use agent_host::{AgentKind, ClaudeCliOptions, CustomAgentProfile, DirectApiConfig};
+use agent_host::{
+    AgentKind, AgentPreferences, ClaudeCliOptions, CustomAgentProfile, DirectApiConfig, SessionSelector,
+};
 use chrono::{DateTime, Utc};
 use mcp_hub::TabExposurePolicy;
 use serde::{Deserialize, Serialize};
@@ -190,6 +192,9 @@ pub struct AppSettings {
     pub denied_origins: BTreeSet<String>,
     #[serde(default = "default_agent_kind")]
     pub selected_agent: AgentKind,
+    /// Menus and last confirmed choices for this profile, never permissions or modes.
+    #[serde(default, deserialize_with = "load_pickers", skip_serializing_if = "HashMap::is_empty")]
+    agent_pickers: HashMap<AgentKind, AgentPreferences>,
     #[serde(default)]
     pub custom_agent: CustomAgentProfile,
     #[serde(default)]
@@ -204,6 +209,14 @@ pub struct AppSettings {
     /// Folder for new downloads. `None` means the system Downloads folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_folder: Option<PathBuf>,
+}
+
+// A stale cache from another version must not reset the rest of the profile.
+fn load_pickers<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<HashMap<AgentKind, AgentPreferences>, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 fn default_true() -> bool {
@@ -278,6 +291,7 @@ impl Default for AppSettings {
             approved_origins: BTreeSet::new(),
             denied_origins: BTreeSet::new(),
             selected_agent: default_agent_kind(),
+            agent_pickers: HashMap::new(),
             custom_agent: CustomAgentProfile::default(),
             direct_api: DirectApiConfig::default(),
             claude_cli: ClaudeCliOptions::default(),
@@ -289,6 +303,56 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn cached_agent_selectors(&self) -> Vec<SessionSelector> {
+        if self.selected_agent.uses_claude_cli() {
+            return self.claude_cli.selectors();
+        }
+        self.agent_pickers
+            .get(&self.selected_agent)
+            .map(AgentPreferences::selectors)
+            .unwrap_or_default()
+    }
+
+    /// Record only validated menu choices, and avoid rewriting settings on
+    /// every notification from an adapter.
+    pub fn remember_agent_selectors(&mut self, selectors: &[SessionSelector]) -> bool {
+        let kind = self.selected_agent;
+        if kind == AgentKind::DirectApi {
+            return false;
+        }
+        if kind.uses_claude_cli() {
+            let before = self.claude_cli.clone();
+            for selector in selectors {
+                self.claude_cli.apply(&selector.config_id, &selector.current_id);
+            }
+            return before != self.claude_cli;
+        }
+        let preferences = AgentPreferences::from_selectors(selectors);
+        if preferences == AgentPreferences::default() {
+            return self.agent_pickers.remove(&kind).is_some();
+        }
+        if self.agent_pickers.get(&kind) == Some(&preferences) {
+            return false;
+        }
+        self.agent_pickers.insert(kind, preferences);
+        true
+    }
+
+    pub fn matches_custom_agent(&self, profile: &CustomAgentProfile) -> bool {
+        self.custom_agent.command == profile.command
+            && self.custom_agent.args == profile.args
+            && self.custom_agent.env_lines == profile.env_lines
+    }
+
+    pub fn set_custom_agent(&mut self, profile: CustomAgentProfile) -> bool {
+        let changed = !self.matches_custom_agent(&profile);
+        if changed {
+            self.agent_pickers.remove(&AgentKind::CustomAcp);
+        }
+        self.custom_agent = profile;
+        changed
+    }
+
     pub fn default_path() -> PathBuf {
         storage::settings_path_for_profile("Default")
     }
@@ -336,6 +400,66 @@ impl AppSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_cache_roundtrips_per_profile_and_per_agent() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("settings.json");
+        let mut settings = AppSettings::default();
+        assert!(settings.agent_pickers.is_empty());
+        settings.selected_agent = AgentKind::CustomAcp;
+        let custom = ClaudeCliOptions {
+            model: "sonnet".into(),
+            effort: "medium".into(),
+        }.selectors();
+        assert!(settings.remember_agent_selectors(&custom));
+        assert!(!settings.remember_agent_selectors(&custom));
+        settings.selected_agent = AgentKind::GitHubCopilot;
+        assert!(settings.cached_agent_selectors().is_empty());
+        let copilot = ClaudeCliOptions {
+            model: "opus".into(),
+            effort: "high".into(),
+        }.selectors();
+        assert!(settings.remember_agent_selectors(&copilot));
+        settings.save_to(&path);
+        let mut restored = AppSettings::load_from(&path);
+        assert_eq!(restored.selected_agent, AgentKind::GitHubCopilot);
+        assert_eq!(restored.cached_agent_selectors(), copilot);
+        restored.selected_agent = AgentKind::CustomAcp;
+        assert_eq!(restored.cached_agent_selectors(), custom);
+        let other_profile = AppSettings::load_from(&dir.join("other.json"));
+        assert!(other_profile.agent_pickers.is_empty());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn custom_adapter_changes_drop_only_its_own_choices() {
+        let mut settings = AppSettings::default();
+        settings.selected_agent = AgentKind::CustomAcp;
+        let menu = settings.claude_cli.selectors();
+        settings.remember_agent_selectors(&menu);
+        let mut profile = settings.custom_agent.clone();
+        profile.system_context = "Changed wording".into();
+        assert!(!settings.set_custom_agent(profile.clone()));
+        assert_eq!(settings.cached_agent_selectors(), menu);
+        profile.command = "another-adapter".into();
+        assert!(settings.set_custom_agent(profile));
+        assert!(settings.cached_agent_selectors().is_empty());
+    }
+
+    #[test]
+    fn old_or_malformed_picker_data_cannot_reset_other_settings() {
+        for raw in [
+            r#"{"selectedAgent":"openAiCodex","restoreSession":false}"#,
+            r#"{"selectedAgent":"openAiCodex","restoreSession":false,"agentPickers":{"openAiCodex":42}}"#,
+        ] {
+            let settings: AppSettings = serde_json::from_str(raw).unwrap();
+            assert_eq!(settings.selected_agent, AgentKind::OpenAiCodex);
+            assert!(!settings.restore_session);
+            assert!(settings.cached_agent_selectors().is_empty());
+        }
+    }
 
     #[test]
     fn settings_roundtrip_preserves_origins_policy_and_direct_api() {

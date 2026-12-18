@@ -2,6 +2,48 @@
 use super::*;
 use mcp_hub::{BrowserSnapshot, TabSummary, start_mcp_hub};
 
+/// Discover the real adapter's choices twice without sending a prompt.
+#[tokio::test]
+#[ignore = "requires claude-agent-acp and a configured Claude Code installation"]
+async fn live_claude_picker_before_first_prompt() {
+    assert!(resolve_cli_command("claude-agent-acp").is_some());
+    let (hub, _commands) = start_mcp_hub().await.unwrap();
+    let cwd = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&cwd).unwrap();
+    let mut saved = AgentPreferences::default();
+    for pass in 0..2 {
+        let (handle, mut events) = spawn_agent_session_with_preferences(
+            AgentKind::ClaudeCode, hub.clone(), cwd.clone(), None, None, None, saved.clone(),
+        ).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while let Some(event) = events.recv().await {
+                match event {
+                    AgentEvent::SessionReady { selectors, .. } => return Ok(selectors),
+                    AgentEvent::Status(_) => {}
+                    AgentEvent::Warning(message) => eprintln!("{message}"),
+                    AgentEvent::Error(error) => anyhow::bail!("{error}"),
+                    _ => anyhow::bail!("unexpected activity without a prompt"),
+                }
+            }
+            anyhow::bail!("session disconnected")
+        }).await;
+        handle.shutdown();
+        let live = result.unwrap().unwrap();
+        let menu = AgentPreferences::from_selectors(&live);
+        for role in [SessionSelectorRole::Model, SessionSelectorRole::ThinkingLevel] {
+            let entries = menu.selectors();
+            let selector = entries.iter().find(|s| s.role == role).expect("picker before first prompt");
+            eprintln!("Pass {pass}, {role:?}: {} choices", selector.choices.len());
+            assert!(selector.current_name().is_some());
+        }
+        if pass == 1 {
+            assert_eq!(saved, menu);
+        }
+        saved = menu;
+    }
+    let _ = std::fs::remove_dir(cwd);
+}
+
 #[tokio::test]
 #[ignore = "requires codex-acp and authenticated Codex"]
 async fn live_codex_acp() {
@@ -33,7 +75,7 @@ async fn exercise(acp: bool) {
         assert!(resolve_cli_command("codex-acp").is_some());
         spawn_agent_session(AgentKind::OpenAiCodex, hub.clone(), cwd.clone(), None, None, None)
     } else {
-        spawn_codex_cli_session(hub.endpoint_url().into(), cwd.clone())
+        spawn_codex_cli_session(hub.endpoint_url().into(), cwd.clone(), AgentPreferences::default())
     }
     .unwrap();
     let result = tokio::time::timeout(std::time::Duration::from_secs(150), async {
