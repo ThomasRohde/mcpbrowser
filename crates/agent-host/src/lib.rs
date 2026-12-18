@@ -1406,16 +1406,53 @@ fn wrap_windows_acp_command(resolved: &PathBuf, mut args: Vec<String>) -> AcpAge
 
 // --- Lightweight Direct OpenAI-Compatible Tool-Calling Runner ---
 
+/// Chat errors are saved. Never put response dumps, request URLs or an echoed
+/// provider credential in a notice. Redact before truncating a message.
+fn provider_diagnostic(text: &str, key: Option<&str>) -> String {
+    let safe = match key.filter(|s| !s.is_empty()) {
+        Some(secret) => text.replace(secret, "[redacted]"),
+        None => text.to_owned(),
+    };
+    safe.trim().chars().take(512).collect()
+}
+
+fn provider_http_error(provider: &str, status: reqwest::StatusCode, body: &[u8], key: Option<&str>) -> String {
+    let title = format!("{provider} HTTP {status}");
+    if matches!(status.as_u16(), 401 | 403) {
+        return format!("{title}. Check your API key and model access in Settings.");
+    }
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        if let Some(message) = value["error"]["message"].as_str().filter(|s| !s.trim().is_empty()) {
+            return format!("{title}: {}", provider_diagnostic(message, key));
+        }
+    }
+    let hint = match status.as_u16() {
+        300..=399 => "Use the final API URL in Settings. Redirects are disabled.",
+        400 | 404 | 422 => "Check the base URL and model in Settings.",
+        429 => "Rate limit reached. Try again later.",
+        500..=599 => "The service is temporarily unavailable. Try again later.",
+        _ => "Check the provider configuration and try again.",
+    };
+    format!("{title}. {hint}")
+}
+
 /// Keep Stop responsive both while connecting and while a provider streams a body.
-async fn direct_response(request: reqwest::RequestBuilder) -> Result<Value, String> {
-    let resp = request.send().await
+async fn direct_response(request: reqwest::RequestBuilder, key: Option<&str>) -> Result<Value, String> {
+    let mut resp = request.send().await
         .map_err(|e| format!("Direct API request failed: {}", e.without_url()))?;
     let status = resp.status();
+    if !status.is_success() {
+        let mut bytes = Vec::new();
+        if !matches!(status.as_u16(), 401 | 403) {
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                if bytes.len() + chunk.len() > 16 * 1024 { break; }
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        return Err(provider_http_error("Direct API", status, &bytes, key));
+    }
     let raw = resp.text().await
         .map_err(|e| format!("Direct API response failed: {}", e.without_url()))?;
-    if !status.is_success() {
-        return Err(format!("Direct API HTTP {status}: {raw}"));
-    }
     let parsed: Value = serde_json::from_str(&raw)
         .map_err(|e| format!("Invalid JSON from Direct API: {e}"))?;
     let message = &parsed["choices"][0]["message"];
@@ -1534,11 +1571,12 @@ fn spawn_direct_api_session(
                         }
 
                         let mut req = client.post(&endpoint).json(&body);
-                        if let Some(key) = config.effective_api_key() {
+                        let api_key = config.effective_api_key();
+                        if let Some(key) = &api_key {
                             req = req.bearer_auth(key);
                         }
 
-                        let response = direct_response(req);
+                        let response = direct_response(req, api_key.as_deref());
                         tokio::pin!(response);
                         let msg = loop {
                             tokio::select! {
@@ -1892,6 +1930,54 @@ mod tests {
         }
         assert_eq!(direct_arguments(&json!({"arguments":"{\"n\":1}"})).unwrap(), json!({"n":1}));
         assert_eq!(direct_arguments(&json!({"arguments":{"n":2}})).unwrap(), json!({"n":2}));
+    }
+
+    #[test]
+    fn provider_errors_omit_raw_bodies_and_redact_before_truncating() {
+        let key = "test-provider-key";
+        let error = provider_http_error("Claude API", reqwest::StatusCode::BAD_REQUEST,
+            br#"{"error":{"message":"invalid model for test-provider-key"}}"#, Some(key));
+        assert!(error.contains("invalid model") && !error.contains(key));
+        let raw = provider_http_error("Direct API", reqwest::StatusCode::BAD_GATEWAY,
+            b"<html>private request data</html>", None);
+        assert!(!raw.contains("private request data"));
+        let long = format!("{}{}", "x".repeat(510), key);
+        let short = provider_diagnostic(&long, Some(key));
+        assert_eq!(short.len(), 512);
+        assert!(!short.ends_with("te"));
+    }
+
+    #[tokio::test]
+    async fn credential_rejection_never_sends_an_echoed_key_to_chat() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (hub, _commands) = mcp_hub::start_mcp_hub().await.unwrap();
+        let key = "synthetic-explicit-secret";
+        let (handle, mut events) = spawn_direct_api_session(DirectApiConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            model: "test".into(),
+            api_key: key.into(),
+        }, hub).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            assert!(matches!(events.recv().await, Some(AgentEvent::SessionReady { .. })));
+            handle.send_prompt("hello".into()).unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut saw_key = false;
+            loop {
+                let mut line = String::new();
+                assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" { break; }
+                saw_key |= line.contains(key);
+            }
+            assert!(saw_key);
+            let body = format!("Invalid key: {key}");
+            stream.write_all(format!("HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            assert!(matches!(events.recv().await, Some(AgentEvent::Error(s))
+                if s.contains("401") && !s.contains(key)));
+        }).await.unwrap();
+        handle.shutdown();
     }
 
     #[tokio::test]

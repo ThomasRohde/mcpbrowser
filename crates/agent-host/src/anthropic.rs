@@ -444,22 +444,6 @@ fn retry_delay(attempt: u32, headers: &reqwest::header::HeaderMap) -> Duration {
     Duration::from_millis(1000 * 2u64.pow(attempt))
 }
 
-fn api_error_text(status: reqwest::StatusCode, raw: &str) -> String {
-    let parsed: Option<Value> = serde_json::from_str(raw).ok();
-    let msg = parsed
-        .as_ref()
-        .and_then(|v| v.get("error"))
-        .and_then(|e| e.get("message"))
-        .and_then(Value::as_str);
-    match (status.as_u16(), msg) {
-        (401, _) => "Claude API: the API key is missing or invalid. Set it in Settings, or set \
-                     ANTHROPIC_API_KEY."
-            .to_string(),
-        (_, Some(m)) => format!("Claude API HTTP {status}: {m}"),
-        _ => format!("Claude API HTTP {status}: {raw}"),
-    }
-}
-
 enum StepEnd {
     Message(Box<StreamedMessage>),
     Failed(String),
@@ -478,7 +462,7 @@ async fn next_chunk_or_cmd(
                 return match chunk {
                     Ok(Some(b)) => Ok(Some(b.to_vec())),
                     Ok(None) => Ok(None),
-                    Err(err) => Err(StepEnd::Failed(format!("Claude stream read error: {err}"))),
+                    Err(err) => Err(StepEnd::Failed(format!("Claude stream read error: {}", err.without_url()))),
                 };
             }
             cmd = cmd_rx.recv() => match cmd {
@@ -561,15 +545,15 @@ async fn run_step(
                 }
                 let mut raw = Vec::new();
                 let mut response = r;
-                loop {
+                while !matches!(status.as_u16(), 401 | 403) {
                     match next_chunk_or_cmd(&mut response, cmd_rx).await {
-                        Ok(Some(bytes)) => raw.extend_from_slice(&bytes),
+                        Ok(Some(bytes)) if raw.len() + bytes.len() <= 16 * 1024 => raw.extend_from_slice(&bytes),
+                        Ok(Some(_)) => break,
                         Ok(None) => break,
                         Err(end) => return end,
                     }
                 }
-                let raw = String::from_utf8_lossy(&raw);
-                return StepEnd::Failed(api_error_text(status, &raw));
+                return StepEnd::Failed(crate::provider_http_error("Claude API", status, &raw, api_key));
             }
             Err(err) => {
                 if attempt < MAX_RETRIES && (err.is_connect() || err.is_timeout()) {
@@ -580,7 +564,7 @@ async fn run_step(
                     }
                     continue;
                 }
-                return StepEnd::Failed(format!("Claude API request failed: {err}"));
+                return StepEnd::Failed(format!("Claude API request failed: {}", err.without_url()));
             }
         }
     };
@@ -617,7 +601,7 @@ async fn run_step(
                     let _ = ev_tx.send(AgentEvent::ThoughtDelta(t));
                 }
                 Ok(_) => {}
-                Err(e) => return StepEnd::Failed(e),
+                Err(e) => return StepEnd::Failed(crate::provider_diagnostic(&e, api_key)),
             }
         }
         if msg.done {
