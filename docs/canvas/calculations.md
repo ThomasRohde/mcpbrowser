@@ -44,11 +44,17 @@ This portable document uses **synthetic data**. Save it as JSON and import it as
 | Chart series values | `[0, "=sales", "=sales * 1.1"]` | Each point is either a number or a formula. |
 | Computed column | `Quantity * [Unit price]` | Compute once per row. Later columns may use earlier results. |
 | Row filter | `Date >= start && Date <= end` | Date controls use zero-padded ISO dates such as `2026-03-21`. |
+| Money in text | `Booked {{FORMAT(SUM(orders.Revenue), 'eur', 0)}}` | Shows a rounded, grouped amount with a currency symbol. |
+| Largest order | `=AT(orders.Product, MATCH(MAX(orders.Revenue), orders.Revenue))` | Looks up the product on the first row with the largest revenue. |
 | Text timing | `=WORDS(script) * 60 / pace` | Counts whitespace-separated tokens in a text block after interpolation, including any Markdown syntax. |
 
 A control supplies a number, boolean, selected string or ISO date. A stat with a plain numeric literal such as `45.00` preserves its display while providing a number downstream. A code such as `0007` stays a string. `plain`, `number`, `integer`, `percent`, `usd` and `eur` are display formats. Prefix and suffix are display-only. The reader uses US English number conventions.
 
 To show a live arrow, select a figure, open **Properties → Trend → Formula** and enter `=profit - 3000`. A positive number points up, a negative number points down and zero hides the arrow. A formula can also return `'up'`, `'down'` or `'flat'`. Arrows run after the values, so `profit` can use its own value or a variance derived from it. The optional change label remains text.
+
+Use `FORMAT(value, 'eur')` to return text. The available styles are `number`, `integer`, `percent`, `eur`, `usd` and `auto`. Give an optional third argument from 0 to 12 for an exact decimal count. For example, `{{FORMAT(0.975, 'percent', 2)}}` displays 97.50%. For amounts used in later arithmetic, format at the point of display.
+
+`MATCH(value, column)` returns the first exact match's position in the visible rows, starting at 1 like `AT`. Text and numbers are distinct. A missing match gives a diagnostic. When filters can hide every row, use a guard such as `IF(COUNT(orders), AT(orders.Product, MATCH(MAX(orders.Revenue), orders.Revenue)), 'No orders')`. WebMCP `cells` patches use the original zero-based source index from `canvas_inspect`.
 
 Choose **Column formats** in a table’s properties or send `"formats":{"Rent":"eur","Gross margin":"percent","Profit":"eur"}` in its props. Numeric cells default to grouped numbers with up to five decimal places. Pick `plain` to show the original numeric value without grouping. Text such as an account code stays text. Linked views inherit formats by name and can override them. Formulas, numeric sorting, direct cell edits and CSV use the underlying values.
 

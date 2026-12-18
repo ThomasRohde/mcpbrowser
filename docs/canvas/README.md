@@ -29,6 +29,14 @@ Opening Canvas without a fragment resumes the last saved document. Blank pages, 
 
 The alternate [Night trains artifact](examples/night-trains.json) came from two unfamiliar agent sessions. Use **Canvas → Import JSON**. Check why the minimum jumps from 275 to 305 as you slide the original fare from €80 to €73. This comparison discounts the chosen fare by €10 against a fixed €3,200 profit target.
 
+## When Review shows only Reject
+
+A proposal belongs to the revision the agent read. Older releases hid **Preview** after any edit, including an unrelated change. This version checks the proposed fields against the current document. If they still fit, choose **Preview**, then **Accept** in the sidebar or the preview bar. Input changes you try in Preview last only for that preview.
+
+If approval is blocked, read the reason and expand **View original changes** when available. Ask the agent to read the current revision and propose the change again. You can leave the first proposal pending while comparing the two. A proposal saved in an older version needs enough local history to recover its original values.
+
+![Accepting a 90-second radio cut after another editor changed a cue](screenshots/radio-review.png)
+
 ## Try a board review
 
 Import [Harbour Roast](examples/harbour-roast.json) through **Canvas → Import canvas JSON**. The 45-block example uses fictional leases. It includes a linked shortlist, six charts, a launch timeline, a supply diagram, a risk board and an appendix.
@@ -38,6 +46,14 @@ Import [Harbour Roast](examples/harbour-roast.json) through **Canvas → Import 
 3. Edit an unrelated paragraph. Preview the proposal against the new page. Profit should fall to €15,746.94. Accept it, then undo the cost change. The reply remains in Notes.
 
 ![Harbour Roast with aligned figures, an attached note, a nine-column table and a folded shortlist](screenshots/harbour-roast.png)
+
+## Test a dispatch plan
+
+Import [Northstar Robotics](examples/northstar.json) to explore 34 blocks of fictional order data. Start with €319,300 booked. Select the APAC bar, leave the 2.5% offer on and set volume to 1.2×. Projected sales should be €98,226.18. The largest order changes from Kite to Atlas, and each product keeps its colour in the pie chart.
+
+Clear the region filter and try changing the third order’s quantity. The callout uses `AT` with `MATCH` to follow the largest order. The sensitivity chart starts with gross sales and applies the same discount monthly, independent of the volume slider.
+
+![Northstar dispatch dashboard with controls, formatted totals, a product breakdown and order rows](screenshots/northstar.png)
 
 ## Work without an agent
 

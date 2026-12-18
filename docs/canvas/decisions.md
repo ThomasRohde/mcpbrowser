@@ -48,11 +48,15 @@ A permanent activity feed consumed too much width in the original. Put it behind
 
 Older forward-only proposals can recover their original values in memory from up to 200 recent changes when the exact revision is available. If recovery fails, the stored proposal remains untouched. Proposed replies are rendered with a pending label in Notes and excluded from saved discussions and exports until acceptance. Undo or redo of an edit containing both content and comments changes only the content. Replaying a note-only operation preserves other conversations.
 
+Selective revert reconstructs a moved block’s original neighbors by walking the local change log backward. It needs only IDs and order operations, so older index-based records also work. Later unrelated inserts and moves stay in place relative to one another. A second move of the same block, a replacement boundary or the loss of all usable neighbors can prevent a revert. Check `skipped`. Regular undo and redo still replay their exact saved operations.
+
 ## Trust and migration
 
 The page treats imported fields and agent content as data. It builds DOM nodes for a Markdown subset, keeps SVG illustrations in image elements, scopes a restricted set of CSS declarations to the page and gates remote images and sandboxed frames behind load buttons. An embed can run its own scripts in its sandbox. Review the displayed origin before loading external content. Standalone HTML applies a content security policy and omits the editor, history, proposals and threads. It still carries the source data needed for interaction, even when a view hides some rows.
 
 Imports and branches create new documents. The agent has no tool for permanent document deletion. Agent block deletion requires human review, and destructive history operations are restricted to the editor. Host permissions remain separate. Agent attribution records which path committed an edit. It cannot authenticate an individual or prove which model produced content.
+
+WebMCP gives Canvas no stable caller identity. New proposals therefore include a random receipt, returned to the creating caller only. Anyone with that receipt and its matching proposal ID can withdraw that pending item. The receipt is kept in local proposal storage and excluded from context, notes, history, exports and broadcasts. Withdrawal checks the current document and receipt inside the write transaction. Withdrawing cannot approve an edit or reverse one that already committed.
 
 IndexedDB v2 adds a proposals store. Reading a v1 record converts it in memory. The first successful edit writes v2 under the existing ID. Snapshots and old history entries are converted when used. Text that resembles a new expression stays literal. Unsupported legacy styling remains in the editable source but is disabled. A document that cannot be read is left in storage and offered as a recovery download.
 

@@ -176,7 +176,7 @@ test.describe("contract and human handoff",()=>{
     expect(log.diff.find(d=>d.field.includes("status"))).toMatchObject({before:"Open",after:"Resolved"});
     expect(log.diff.find(d=>d.field.includes("Agent reply"))).toMatchObject({id:"a",after:"Updated"});
     const original=(await read(page)).id;
-    const branch=await call(page,"snapshot",{action:"fork",revision:reply.revision,snapshot:snapshot.id,name:"Exploration"});
+    const branch=await call(page,"snapshot",{action:"fork",open:true,revision:reply.revision,snapshot:snapshot.id,name:"Exploration"});
     expect(branch.id).not.toBe(original);
     await expect(block(page,"a")).toHaveText("Design for change");
     await call(page,"open",{id:original});
@@ -258,7 +258,7 @@ test.describe("drafts and references",()=>{
     const c=await read(page);
     expect(c.editing).toBe("$note");
     expect((await call(page,"open",{id:start.id})).ok).toBe(false);
-    expect((await call(page,"snapshot",{action:"fork",name:"Interrupt",revision:c.revision})).ok).toBe(false);
+    expect((await call(page,"snapshot",{action:"fork",open:true,name:"Interrupt",revision:c.revision})).ok).toBe(false);
     await click(page,"Close panel");
     await click(page,"Notes");
     await expect(page.getByLabel("Note text")).toHaveValue("I am thinking");
@@ -355,7 +355,7 @@ test("upgrade in place with unchanged source until first write, old undo and lat
   const backup=(await call(page,"export",{format:"json"})).canvas;
   expect(backup.css).toContain("position:fixed");
   expect(backup.blocks.find(b=>b.id==="rate").props.literal).toBe(true);
-  const fork=await call(page,"snapshot",{action:"fork",name:"Old version",snapshot:"s_old",revision:revert.revision});
+  const fork=await call(page,"snapshot",{action:"fork",open:true,name:"Old version",snapshot:"s_old",revision:revert.revision});
   expect(fork.id).not.toEqual("c_old");
   await expect(block(page,"old")).toContainText("{{Customer}}");
   await expect(block(page,"new")).toHaveCount(0);

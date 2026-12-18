@@ -24,6 +24,7 @@
 #page a { color: var(--accent); text-underline-offset: .15em; }
 .cv-grid { display: grid; grid-template-columns: repeat(12,minmax(0,1fr)); gap: var(--gap); align-items: stretch; }
 .cv-grid .cv-grid { gap: calc(.75 * var(--gap)); }
+.cv-grid:not(.cv-board) > .cv-button-block { align-self: start; }
 .cv-section { container: section / inline-size; }
 .cv-block {
   grid-column: span var(--span); position: relative; min-width: 0; min-height: 0;

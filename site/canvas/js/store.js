@@ -173,6 +173,24 @@ export const addSnapshot = (snap, base) => addAtRevision("snapshots", snap, base
 export const addProposal = (item) => addAtRevision("proposals", item, item.base);
 export const rejectProposal = (id) => run(["proposals"], "readwrite", tx => tx.objectStore("proposals").delete(id));
 
+// The host supplies no persistent agent identity. Only the creation response
+// carries the receipt. Check it and remove the still-pending item atomically.
+export async function withdrawProposal(docId, id, token) {
+  const invalid = () => Error("Use the proposal id and withdrawToken from its original canvas_edit response while it is pending.");
+  if (typeof id !== "string" || typeof token !== "string" || !token) throw invalid();
+  let removed = false;
+  await run(["proposals"], "readwrite", tx => {
+    const proposals = tx.objectStore("proposals");
+    const req = proposals.get(id);
+    req.onsuccess = () => {
+      if (req.result?.docId !== docId || req.result.withdrawToken !== token) return;
+      proposals.delete(id);
+      removed = true;
+    };
+  });
+  if (!removed) throw invalid();
+}
+
 export async function listProposals(docId) {
   const db = await open();
   return result(db.transaction("proposals").objectStore("proposals").index("docId").getAll(IDBKeyRange.only(docId)));

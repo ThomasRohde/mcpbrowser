@@ -166,6 +166,12 @@ test("chart and filter controls create real links to table columns", async ({ pa
   expect(chart.labels).toEqual(["May", "Jun", "Jul", "Aug", "Sep"]);
   expect(chart.series[0].name).toBe("Net");
   expect(chart.series[0].values.every(n => n > 0)).toBe(true);
+  await field(page, "Chart type").selectOption("pie");
+  await page.getByText("Category colours",{exact:true}).click();
+  await field(page,"Chart category").selectOption("Jul");
+  await field(page,"Category colour").fill("#ffb178");
+  await apply(page);
+  expect(await page.evaluate(()=>ui.model.resolved[[...ui.selection][0]].colors)).toEqual({Jul:"#ffb178"});
 });
 
 test("edit a column format and a live trend with a reference to the figure itself",async({page})=>{

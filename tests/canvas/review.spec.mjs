@@ -88,6 +88,12 @@ test("overlapping edits and new dependents are blocked, undoing the conflict res
   expect(pending.find(p=>p.id===remove.proposal).reason).toMatch(/gross/);
   await click(page,"Review agent proposals");
   await expect(page.getByRole("button",{name:"Preview proposal"})).toHaveCount(0);
+  const conflict = page.locator('[data-proposal="'+request.proposal+'"]');
+  await expect(conflict).toContainText("Approval blocked");
+  await conflict.getByText("View original changes").click();
+  await expect(conflict.locator("ins").first()).toHaveText("After");
+  await expect(page.getByRole("button",{name:"Accept proposal"})).toHaveCount(0);
+  await expect(block(page,"a")).toHaveText("Newer");
   await expect(block(page,"b")).toHaveText("Protected");
   await click(page,"Undo (Ctrl+Z)");
   await expect(page.getByRole("button",{name:"Preview proposal"})).toHaveCount(2);
@@ -95,17 +101,18 @@ test("overlapping edits and new dependents are blocked, undoing the conflict res
   expect((await read(page)).pending.find(p=>p.id===remove.proposal).stale).toBe(true);
 });
 
-test("an older stored proposal can recover its exact original values without rewriting it",async({page})=>{
-  await edit(page,[text("a","Before"),text("b","Unrelated")]);
-  const p = await edit(page,[change("a","After")],"propose");
-  await edit(page,[change("b","Keep this")]);
+test("the published radio script proposal can be previewed after unrelated changes and a reload",async({page},info)=>{
+  await call(page,"create",{example:"air"});
+  const trim="For thirty years Mara has watched for two little white circles in the upper right corner of the screen. The first is a warning. At the second she switches projectors without losing a frame. Once, during a snowstorm, a room full of children applauded the change. They knew about the circles. She laughed so hard she nearly missed the next one.";
+  const p=await edit(page,[change("middle",trim)],"propose",undefined,"Trim the changeover scene to fit 90 s");
+  await edit(page,[change("firstCue","Station ident · 5 s\nOpening · studio mic")]);
   // Simulate the forward-only format shipped before the board feedback.
   await page.evaluate(id=>new Promise((resolve,reject)=>{
     const req=indexedDB.open("webmcp-canvas");
     req.onsuccess=()=>{
       const db=req.result, tx=db.transaction("proposals","readwrite"), store=tx.objectStore("proposals");
       const item=store.get(id);
-      item.onsuccess=()=>{ const {inverse,order,notes,...old}=item.result; store.put(old); };
+      item.onsuccess=()=>{ const {inverse,order,notes,withdrawToken,...old}=item.result; store.put(old); };
       tx.oncomplete=()=>{db.close();resolve();};
       tx.onabort=()=>reject(tx.error);
     };
@@ -115,9 +122,15 @@ test("an older stored proposal can recover its exact original values without rew
   expect((await read(page)).pending[0]).toMatchObject({rebased:true,stale:false});
   expect(await page.evaluate(async ()=>(await (await import("./js/store.js")).listProposals(location.hash.split("=")[1]))[0].inverse)).toBeUndefined();
   await preview(page,p.proposal);
-  await accept(page);
-  await expect(block(page,"a")).toHaveText("After");
-  await expect(block(page,"b")).toHaveText("Keep this");
+  await expect(page.getByRole("button",{name:"Accept proposal"})).toBeVisible();
+  await expect(page.getByRole("button",{name:"Accept changes"})).toBeVisible();
+  await expect(block(page,"desk")).toContainText("On time");
+  await expect(block(page,"middle")).toHaveText(trim);
+  await page.screenshot({path:info.outputPath("radio-review.png"),animations:"disabled"});
+  await click(page,"Accept changes");
+  await expect(page.locator("#review")).toBeHidden();
+  await expect(block(page,"middle")).toHaveText(trim);
+  await expect(block(page,"firstCue")).toContainText("studio mic");
 });
 
 test("a proposal rejected in a second tab cannot be consumed by an old preview",async({page,context})=>{
@@ -163,4 +176,21 @@ test("preview disclosure state is private, even with identical table content",as
   await click(page,"Close panel");
   await call(page,"create",{json:(await call(page,"export",{format:"json"}))});
   await expect(table.locator("tbody tr")).toHaveCount(0);
+});
+
+test("withdrawal from another tab dismisses the active preview without changing saved content",async({page,context})=>{
+  const seed=await edit(page,[text("status","Original")]);
+  const pending=await edit(page,[change("status","Proposed")],"propose");
+  const receipt={proposal:pending.proposal,withdrawToken:pending.withdrawToken};
+  const tab=await context.newPage();
+  await tab.goto(page.url());
+  await expect(tab.locator("#present")).toBeVisible();
+  await preview(page,pending.proposal);
+  await expect(block(page,"status")).toHaveText("Proposed");
+  expect(await call(tab,"withdraw",receipt)).toMatchObject({ok:true,revision:seed.revision,changed:false});
+  await expect(page.locator("#review")).toBeHidden();
+  await expect(block(page,"status")).toHaveText("Original");
+  expect((await read(page)).pending).toHaveLength(0);
+  expect((await call(tab,"withdraw",receipt)).ok).toBe(false);
+  expect((await call(page,"history")).changes).toHaveLength(1);
 });

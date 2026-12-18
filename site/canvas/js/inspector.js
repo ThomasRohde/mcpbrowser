@@ -219,7 +219,7 @@ export function inspector(ui) {
   const list = (obj, key, label, extra) => field(obj, key, label,
     { rows: 4, format: items => (items ?? []).join("\n"), parse: lines, ...extra });
 
-  function color(obj, key, label) {
+  function color(obj, key, label, after) {
     const value = obj[key];
     const swatch = el("input", { type: "color", "aria-label": "Pick " + label.toLowerCase() });
     const text = el("input", { type: "text", spellcheck: "false", "aria-label": label, placeholder: value === mixed ? "Mixed" : "Auto" });
@@ -229,7 +229,7 @@ export function inspector(ui) {
     };
     text.value = value === mixed ? "" : value || "";
     sync();
-    text.oninput = () => { obj[key] = text.value.trim(); sync(); changed(); };
+    text.oninput = () => { obj[key] = text.value.trim(); after?.(obj[key]); sync(); changed(); };
     swatch.oninput = () => { text.value = swatch.value; text.oninput(); };
     return el("div", { class: "ip-field" }, small(label), el("div", { class: "ip-color" }, swatch, text));
   }
@@ -406,7 +406,7 @@ export function inspector(ui) {
   function chartFields() {
     const fields = [
       field(p, "title", "Chart title"),
-      cols(pick(p, "kind", "Chart type", ["bar", "line", "area", "stacked", "pie", "scatter"]),
+      cols(pick(p, "kind", "Chart type", ["bar", "line", "area", "stacked", "pie", "scatter"], {redraw:true}),
         number(p, "height", "Height (px)", 160, 600)),
       tableChoice(p, "Manual values", source => {
         if (source) Object.assign(p, defaults(source));
@@ -415,7 +415,7 @@ export function inspector(ui) {
     ];
     if (p.source) {
       const columns = ui.model.tables[p.source]?.columns ?? [];
-      fields.push(pick(p, "x", "Labels", columns.map(c => [c,c])),
+      fields.push(pick(p, "x", "Labels", columns.map(c => [c,c]), {redraw:true}),
         pick(p, "aggregate", "Group matching labels", [["none", "Keep rows separate"], ["sum", "Sum"], ["mean", "Average"], ["count", "Count rows"]], { redraw: true }),
         p.aggregate !== "count" && multiChoice(p, "y", "Value columns", columns, 8));
     } else {
@@ -424,6 +424,27 @@ export function inspector(ui) {
           i => ({ name: "Series " + (i + 1), values: [] }),
           s => [field(s, "name", "Series name"), color(s, "color", "Series colour"),
             list(s, "values", "Values or formulas, one per line", { class: "ip-code" })]));
+    }
+    if (p.kind === "pie" || (p.kind === "bar" && (p.source ? p.aggregate === "count" || p.y.length === 1 : p.series.length === 1))) {
+      const table = ui.model.tables[p.source];
+      const column = table?.columns.indexOf(p.x);
+      const labels = p.source ? table?.rows.map(r=>String(r[column] ?? "")) || [] :
+        Array.from({length:p.series[0]?.values.length || 0},(_,i)=>p.labels[i] ?? String(i+1));
+      const names = [...new Set([...Object.keys(p.colors || {}), ...labels.slice(0,1000)])];
+      if (names.length) {
+        const category = el("select",{"aria-label":"Chart category"},options(names.map(v=>[v,v || "(blank)"])));
+        const swatch = el("div",{});
+        category.onchange = () => {
+          const name = category.value;
+          const current = {value:Object.hasOwn(p.colors || {},name) ? p.colors[name] : ""};
+          swatch.replaceChildren(color(current,"value","Category colour",value=>{
+            p.colors = {...p.colors,[name]:value};
+            if (!value) delete p.colors[name];
+          }));
+        };
+        category.onchange();
+        fields.push(fold("Category colours",false,category,swatch,hint("Colours follow the label when you filter or sort. Clear a colour to use the palette.")));
+      }
     }
     const filters = controls.filter(b => b.props.kind === "select");
     fields.push(field(p, "unit", "Value suffix"),

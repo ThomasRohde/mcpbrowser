@@ -7,20 +7,35 @@ import {
 } from "./model.js";
 import { changeDiff, prepare, revision } from "./commands.js";
 import { calculate } from "./calc.js";
-import { discussion, patchThreads, previewProposal, proposalData, proposedReplies, recoverProposals } from "./review.js";
+import { discussion, moveAnchors, patchThreads, previewProposal, proposalData, proposedReplies, recoverProposals } from "./review.js";
 
 const conflict = () => Object.assign(Error("The canvas changed. Read the current context and retry against its revision."), { code: "stale" });
 const summary = tx => summarize(tx.ops).slice(0, 180);
 const stackLimit = 200;
+
+// Keep dry runs small, even when a draft links many charts to a large table.
+// The full committed series and source row mappings remain in inspect.data.
+function chartObservation({kind, labels, series}) {
+  const count = Math.max(0,...series.map(s=>s.values.length));
+  const size = Math.min(count,100);
+  const short = text => text.length > 160 ? text.slice(0,159)+"…" : text;
+  return {
+    kind, count, truncated:count > size,
+    labels:Array.from({length:size},(_,i)=>short(labels[i] ?? String(i+1))),
+    series:series.map(s=>({name:short(s.name),values:s.values.slice(0,size)})),
+  };
+}
 
 function observations(model, requested) {
   const ids = requested ?? Object.keys(model.values).slice(0,30);
   if (!Array.isArray(ids) || ids.length > 30) throw Error("Observe up to 30 element ids.");
   return Object.fromEntries(ids.map(id => {
     if (typeof id !== "string" || !Object.hasOwn(model.resolved,id)) throw Error("Unknown observation id '" + id + "'.");
+    const props = model.resolved[id];
     const value = model.errors[id] ? { error:model.errors[id] } :
       model.tables[id] ? { rows:model.tables[id].rows.length } :
-      Object.hasOwn(model.values,id) ? model.values[id] : model.resolved[id].text ?? null;
+      Array.isArray(props.series) ? chartObservation(props) :
+      Object.hasOwn(model.values,id) ? model.values[id] : props.text ?? null;
     return [id, typeof value === "string" && value.length > 400 ? value.slice(0,399)+"…" : value];
   }));
 }
@@ -113,11 +128,15 @@ export class Session {
 
   open(id) { return this.run(() => this.openNow(id)); }
 
-  async createNow(title = "Untitled canvas", content = null) {
+  async createNow(title = "Untitled canvas", content = null, open = true) {
     const doc = newDoc(title);
     if (content) Object.assign(doc, fromExport(content));
     await store.putDoc(doc);
     this.announce(doc.id);
+    if (!open) {
+      this.onChange({ library:true });
+      return {id:doc.id,title:doc.title,revision:revision(doc),elements:doc.blocks.length};
+    }
     return this.openNow(doc.id);
   }
 
@@ -193,19 +212,21 @@ export class Session {
         result.formulasValid = result.formulaErrorCount === 0;
         if (mode === "validate" || options.observe) result.values = observations(model,options.observe);
       }
-      if (mode === "validate") return { ...result, valid: true, diff: changeDiff({ ops: tx.ops, inverse: tx.inverse() }) };
+      if (mode === "validate") return { ...result, valid:result.formulasValid, structureValid:true,
+        diff: changeDiff({ ops: tx.ops, inverse: tx.inverse() }) };
       const deletes = tx.ops.some(op => op.op === "delete");
       if (mode === "propose" || (actor === "agent" && (this.reviewOnly || deletes))) {
         if (!tx.ops.length) return { ...result, changed: false };
         if (this.pending.length >= 20) throw Error("Review existing proposals before adding another.");
-        const item = { id: newId("p"), docId, base: this.doc.updatedAt, summary: label, at: Date.now(), ...proposalData(this.doc,tx) };
+        const item = { id: newId("p"), docId, base: this.doc.updatedAt, summary: label, at: Date.now(),
+          ...(actor === "agent" && {withdrawToken:crypto.randomUUID()}), ...proposalData(this.doc,tx) };
         signal?.throwIfAborted?.();
         await store.addProposal(item);
         this.pending.push(item);
         this.announce();
         this.onChange({ proposal: item, library: true });
         const pendingReplies = proposedReplies(item).length;
-        return { ...result, changed:false, proposal:item.id, pendingReplies,
+        return { ...result, changed:false, proposal:item.id, withdrawToken:item.withdrawToken, pendingReplies,
           status:pendingReplies ? "Replies are visible in Notes as pending. Acceptance posts them once. Rejection removes them." :
             "Awaiting human review. No document changes yet." };
       }
@@ -253,6 +274,19 @@ export class Session {
   }
 
   history(limit = 50) { return store.listChanges(this.doc.id, limit); }
+  withdraw(id, token, signal) {
+    const docId = this.doc.id;
+    return this.run(async () => {
+      if (docId !== this.doc.id) throw conflict();
+      signal?.throwIfAborted?.();
+      await store.withdrawProposal(docId,id,token);
+      this.pending = this.pending.filter(p => p.id !== id);
+      this.announce();
+      this.onChange({ library:true });
+      return {withdrawn:id,changed:false,revision:this.revision};
+    });
+  }
+
   snapshots() { return store.listSnapshots(this.doc.id); }
   list() { return store.listDocs(); }
 
@@ -270,6 +304,8 @@ export class Session {
       const c = migrateChange(saved);
       const tx = new Tx(clone(this.doc));
       const mixed = c.ops.some(op => !discussion(op));
+      const positions = kind === "revert" && c.ops.some(op=>op.op==="move") ?
+        await moveAnchors(this.doc,c,store.visitChanges) : null;
       for (const [i, raw] of (kind === "redo" ? c.ops : c.inverse).entries()) {
         // Discussion in a mixed edit stays attached across undo/redo. An
         // explicit selective revert can still address the whole change.
@@ -280,7 +316,7 @@ export class Session {
           tx.apply({...raw,value});
           continue;
         }
-        const op = kind === "revert" ? rebaseInverse(tx.doc, c.ops.at(-1 - i), raw, tx.skipped) : raw;
+        const op = kind === "revert" ? rebaseInverse(tx.doc, c.ops.at(-1 - i), raw, tx.skipped, positions?.get(i)) : raw;
         if (!op) continue;
         if (kind === "revert" && op.op === "insert" && tx.doc.blocks.some(b => b.id === op.block.id)) {
           tx.skipped.push("An element with that id already exists.");

@@ -196,6 +196,7 @@ function render(event = {}) {
 
 function onChange(event) {
   if (event.opened) {
+    $("#toast").hidden = true;
     $("#top .space").textContent = "";
     history.replaceState(null,"","#doc="+encodeURIComponent(s.doc.id));
     ui.selection.clear();
@@ -457,7 +458,7 @@ async function openLink(initial) {
 }
 
 async function boot() {
-  Object.assign(ui,{command,render,sync,renderPins,showPreview,dismiss,saveStatus,revealFrame});
+  Object.assign(ui,{command,render,sync,renderPins,showPreview,dismiss,saveStatus,revealFrame,enterEditor:()=>mode("edit")});
   setupChrome();
   bindPanels(ui);
   bindEditing(ui);

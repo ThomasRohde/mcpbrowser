@@ -203,6 +203,7 @@ export const BLOCK_TYPES = {
       source: "optional table id", x: "label column", y: "value column names, string[]", aggregate: "none | sum | mean | count", target: "optional select control id for click to filter",
       title: "string",
       labels: "string[] (x axis / slice labels)",
+      colors: "Map exact labels to CSS colours for pie slices and single-series bars, e.g. {Atlas:'#b45309'}. Keys stay with labels through filtering.",
       series: "[{ name, values: (number or =formula)[], color? }]",
       height: "px, 160-600 (default 280)",
       unit: "string appended to values, e.g. '%'",
@@ -211,8 +212,14 @@ export const BLOCK_TYPES = {
     normalize: (p) => {
       if (p.series != null && (!Array.isArray(p.series) || p.series.length > 8)) throw Error("Use up to eight series.");
       if (p.labels?.length > 1000 || p.y?.length > 8) throw Error("Use at most 1000 labels and eight value columns.");
+      const palette = p.colors === undefined ? {} : p.colors;
+      if (!palette || typeof palette !== "object" || Array.isArray(palette) || Object.keys(palette).length > 1000)
+        throw Error("Set colors to an object mapping up to 1000 chart labels to CSS colours.");
+      const colors = Object.fromEntries(Object.entries(palette).map(([label,value]) =>
+        [label,color(value,"colors." + label)]).filter(([,value])=>value));
       return {
         kind: oneOf(p.kind, ["bar", "line", "pie", "area", "scatter", "stacked"], "bar", "kind"),
+        ...(Object.keys(colors).length && {colors}),
         title: str(p.title),
         labels: strArr(p.labels, "labels"),
         source: str(p.source), x: str(p.x), y: strArr(p.y, "y"), target: str(p.target),
@@ -552,7 +559,7 @@ function mergeBack(current, before, after, label, conflicts) {
  * Turn the inverse of an old op into one that fits the current doc, so a
  * revert only undoes what that op changed. Returns null when nothing is left.
  */
-export function rebaseInverse(doc, fwd, inv, conflicts) {
+export function rebaseInverse(doc, fwd, inv, conflicts, anchors) {
   if (fwd.op === "replace" && !same(contentOf(doc), fwd.value)) {
     conflicts.push("The document has changed since replacement. Use a snapshot or make a copy.");
     return null;
@@ -564,9 +571,20 @@ export function rebaseInverse(doc, fwd, inv, conflicts) {
       return null;
     }
   }
-  if (fwd.op === "move" && doc.blocks[fwd.index]?.id !== fwd.id) {
-    conflicts.push("The position of " + fwd.id + " changed again.");
-    return null;
+  if (fwd.op === "move") {
+    const ids = doc.blocks.map(b=>b.id), current = ids.indexOf(fwd.id);
+    if (current < 0 || anchors?.conflict) {
+      conflicts.push("Kept the later move or removal of " + fwd.id + ".");
+      return null;
+    }
+    ids.splice(current,1);
+    const left = ids.indexOf(anchors?.left), right = ids.indexOf(anchors?.right);
+    if (left < 0 && right < 0 || right >= 0 && left >= right) {
+      conflicts.push("Cannot locate the original neighbors of " + fwd.id + ".");
+      return null;
+    }
+    const index = right >= 0 ? right : left + 1;
+    return index === current ? null : {...inv,index};
   }
   if (fwd.op === "update" && inv.op === "update") {
     const cur = doc.blocks.find((b) => b.id === inv.block.id);

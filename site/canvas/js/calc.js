@@ -13,10 +13,12 @@ export const FORMULA_HELP = {
   names: "Use case-sensitive control or stat ids. In table rows, column names win. Use $price to force an id, [any-name] for spaces or hyphens, sales.[Net sales] for a column.",
   syntax: "Start a stat value or chart series cell with =. Use {{expression}} inside heading, text, quote or callout text. Set literal:true for verbatim stat or text. Strings take single or double quotes and dates compare as ISO strings.",
   operators: "+ - * / % ^, = == != <> < <= > >=, && || !, AND OR NOT. Booleans true and false, blank null.",
-  functions: "IF(test,yes,no), AND, OR, NOT, ROUND(n,digits=0), ABS, SQRT, POW, FLOOR, CEIL, LN, LOG10, EXP, SIN, COS, TAN, PI(), MIN, MAX, SUM, COUNT, AVERAGE, MEAN, MEDIAN, AT(table.column,1), WORDS(textId)",
+  functions: "IF(test,yes,no), AND, OR, NOT, ROUND(n,digits=0), FORMAT(n,'eur',digits), ABS, SQRT, POW, FLOOR, CEIL, LN, LOG10, EXP, SIN, COS, TAN, PI(), MIN, MAX, SUM, COUNT, AVERAGE, MEAN, MEDIAN, AT(table.column,1), MATCH(value,table.column), WORDS(textId)",
+  format: "FORMAT returns text. Use 'number', 'integer', 'percent', 'usd' or 'eur'. Optional digits (0–12) set an exact decimal count. For numeric table cells and stats use display formats instead.",
+  lookup: "MATCH returns the first exact match's visible row number, starting at 1 like AT. Find the largest line with AT(orders.Product,MATCH(MAX(orders.Revenue),orders.Revenue)).",
   stats: "plain, number, integer, percent (0.25 displays 25%), usd, eur. For a table use formats:{Margin:'percent',Net:'eur'}. For a stat set trend:'=profit - target' or return 'up', 'down' or 'flat'. Display formatting never changes downstream calculations.",
   rows: "Compute extra columns left to right, then filter. Use source to reference another table. Aggregate its visible rows with COUNT(orders) or SUM(orders.Total).",
-  examples: ["=IF(units > 0, profit / units, 0)", "Profit: {{ROUND(profit, 2)}}", "region == 'All' || Region == region"],
+  examples: ["=IF(units > 0, profit / units, 0)", "Profit: {{FORMAT(profit, 'eur')}}", "region == 'All' || Region == region"],
 };
 
 const PRECEDENCE = new Map([
@@ -215,6 +217,26 @@ function call(name, args, evaluate, spend) {
     if (!Number.isInteger(index) || index < 1 || index > column.length) fail("AT needs an existing row number, starting at 1.");
     return column[index - 1];
   }
+  if (name === "MATCH") {
+    if (size !== 2) fail("Use MATCH(value, orders.Total).");
+    const target = scalar(evaluate(args[0])), column = evaluate(args[1]);
+    if (!Array.isArray(column)) fail("MATCH expects a table column as its second argument.");
+    for (const [i,value] of column.entries()) {
+      spend(1);
+      if (value === target) return i + 1;
+    }
+    fail("MATCH found no exact match in the visible rows.");
+  }
+  if (name === "FORMAT") {
+    if (size < 2 || size > 3) fail("Use FORMAT(value, 'eur') or FORMAT(value, 'number', 2).");
+    const value = numeric(evaluate(args[0]));
+    const format = String(scalar(evaluate(args[1]))).toLowerCase();
+    if (!FORMATS.has(format)) fail("FORMAT expects 'number', 'integer', 'percent', 'usd', 'eur' or 'auto'.");
+    const digits = size === 3 ? numeric(evaluate(args[2])) : undefined;
+    if (size === 3 && (!Number.isInteger(digits) || digits < 0 || digits > 12))
+      fail("FORMAT digits must be an integer from 0 to 12.");
+    return formatted(value,format,digits);
+  }
   if (name === "IF") {
     if (size !== 3) fail("Use IF(condition, yes, no).");
     return evaluate(args[truth(evaluate(args[0])) ? 1 : 2]);
@@ -322,11 +344,19 @@ const FORMATS = new Map([
   ["percent", { style: "percent", maximumFractionDigits: 1 }],
   ["usd", { style: "currency", currency: "USD" }],
   ["eur", { style: "currency", currency: "EUR" }],
-].map(([key, options]) => [key, new Intl.NumberFormat("en-US", options)]));
+]);
+const formatters = new Map();
 
-export function formatted(value, format) {
+export function formatted(value, format, digits) {
   if (value === null) return "";
-  return FORMATS.has(format) ? FORMATS.get(format).format(numeric(value)) : String(value);
+  if (!FORMATS.has(format)) return String(value);
+  const key = format + (digits ?? "");
+  if (!formatters.has(key)) {
+    const options = { ...FORMATS.get(format) };
+    if (digits !== undefined) options.minimumFractionDigits = options.maximumFractionDigits = digits;
+    formatters.set(key,new Intl.NumberFormat("en-US",options));
+  }
+  return formatters.get(key).format(numeric(value));
 }
 
 function checkSize(rows, columns) {

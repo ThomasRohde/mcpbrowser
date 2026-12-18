@@ -183,7 +183,7 @@ test("formula errors and structural issues are independent and every invalid bat
   const copy = "Price {{price}} per cup. Next {{ 1 + @ }}";
   const draft = await edit(page,[change("brief",copy),...Array.from({length:8},(_,i)=>
     ({action:"add",type:"stat",id:"bad"+i,props:{value:"=1/0"}}))],"validate");
-  expect(draft).toMatchObject({ok:true,valid:true,formulaErrorCount:9,formulasValid:false});
+  expect(draft).toMatchObject({ok:true,valid:false,structureValid:true,formulaErrorCount:9,formulasValid:false});
   expect(draft.errors.brief).toContain("at "+(copy.indexOf("@")+1)+".");
   const invalid = await edit(page,[
     change("brief","Must not persist"),

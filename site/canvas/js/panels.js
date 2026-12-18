@@ -65,13 +65,28 @@ function proposals(ui) {
   if (!ui.s.pending.length) container.append(hint("Agent proposals appear here. You can try the preview before accepting."));
   for (const p of ui.s.pending) {
     const {stale,rebased,reason} = ui.s.assessment(p);
-    const actions = row(!stale && button("present","Preview proposal",()=>ui.showPreview(p.id),"Preview","primary"),
+    const previewing = ui.preview?.id === p.id;
+    const actions = row(!stale && (previewing
+      ? button("check","Accept changes",()=>ui.command("accept"),"Accept","primary")
+      : button("present","Preview proposal",()=>ui.showPreview(p.id),"Preview","primary")),
       sub("Reject",async()=>{await ui.s.review(p.id,false); ui.dismiss();}));
-    const box = entry(label(p.summary),hint(when(p.at)),actions);
+    const box = entry(label(p.summary),hint(when(p.at)));
     box.dataset.proposal = p.id;
-    if (rebased) box.append(hint("Checked against your latest edits. Preview includes those edits."));
-    if (!stale) box.append(diffs(ui.s.preview(p.id).diff));
-    else box.append(hint(reason + " Request a fresh proposal."));
+    if (stale) {
+      box.append(label("Approval blocked"),hint(reason + " Request a fresh proposal."));
+      if (p.inverse) {
+        const original = el("details",{},el("summary",{text:"View original changes"}));
+        original.ontoggle = () => {
+          if (original.open && original.childElementCount === 1) original.append(diffs(changeDiff(p)));
+        };
+        box.append(original);
+      }
+      box.append(actions);
+    } else {
+      const message = previewing ? "Previewing these changes. Adjustments to controls are temporary." :
+        "Open Preview to check the result and accept it.";
+      box.append(hint((rebased ? "Your latest edits are included. " : "") + message),actions,diffs(ui.s.preview(p.id).diff));
+    }
     container.append(box);
   }
   return container;

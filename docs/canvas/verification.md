@@ -27,12 +27,12 @@ On Windows the browser suite uses installed Chrome by default. To repeat in Edge
 
 | Check | Observed result |
 | --- | --- |
-| Node 25.9.0 | 37 passed. Expressions, transactions, migrations, limits, reference remapping, the gallery, agent handoffs and public examples. |
-| Chrome | 72 Playwright tests passed. Presentation links, direct editing, rendering, storage, the page tool contract, responsive layouts and offline files. |
-| Edge | The same 72 tests passed. |
-| MCP Browser and WebView2 | 12 tools discovered through the actual stdio bridge. Rebuilt all six examples from blank documents and completed the handoff below. |
+| Node 25.9.0 | 40 passed. Expressions, transactions, migrations, limits, reference remapping, the gallery, agent handoffs and public examples. |
+| Chrome | 80 Playwright tests passed. Presentation links, direct editing, rendering, storage, the page tool contract, responsive layouts and offline files. |
+| Edge | The same 80 tests passed. |
+| MCP Browser and WebView2 | 14 tools discovered through the actual stdio bridge. Rebuilt all six examples from blank documents and completed the handoff below. |
 | ChatGPT in-app browser | Native discovery and invocation of page tools, round trip between UI and agent, proposal, selective revert, reopen, export and a separate chart selection test. |
-| Downloaded artifacts | All six gallery files, two agent handoffs and Harbour Roast opened offline via `file:`. All block counts matched the editable files, with no error blocks. The two handoffs responded to input changes. |
+| Downloaded artifacts | All six gallery files, two agent handoffs, Harbour Roast and Northstar Robotics opened offline via `file:`. All block counts matched the editable files, with no error blocks. The two handoffs responded to input changes. |
 
 The browser tests include ordinary UI paths without any agent and a **test-only** registration harness in [contract.mjs](../../tests/canvas/contract.mjs). It captures the public descriptors so tests can interleave calls, UI input, navigation and injected failures. Only the two host checks below establish native WebMCP behavior.
 
@@ -62,6 +62,16 @@ The [Harbour Roast fixture](../../tests/canvas/board.mjs) builds 45 synthetic bl
 
 The [board tests](../../tests/canvas/board.spec.mjs) also check all nine columns at seven grid spans, phone scrolling, formatted and raw cell values, CSV, link parsing, one-based text positions, nine simultaneous calculation faults, atomic multi-error reporting and a delayed IndexedDB write during Escape. [Review tests](../../tests/canvas/review.spec.mjs) cover acceptance and rejection, intervening edits, undo and redo, old records and a competing tab.
 
+### Dispatch dashboard and review recovery
+
+The [dispatch test](../../tests/canvas/ops.spec.mjs) builds [Northstar Robotics](examples/northstar.json) in seven batches. It checks every chart in dry runs, the first 100 points of a longer series, seven invalid operations, a formula failure with `valid:false`, and the empty date range. At 1.2× volume with 2.5% off, selected APAC orders total €98,226.18. Updating the third order moves the largest-order callout to Vale. The exported HTML retains colours, amounts and controls at desktop and phone widths.
+
+The WebView2 journey builds the same 34 blocks and observes the APAC calculation without saving. It selects the lower diagram, creates a background fork and withdraws a proposed delete with the receipt. Browser tests also exercise wrong receipts, retry after withdrawal and live review in another tab. The [move tests](../../tests/canvas/review.test.mjs) cover 36 destination combinations, including later moves, additions and lost neighbors.
+
+The radio-script test recreates a forward-only proposal from the previous release. It changes a different cue, reloads the document and previews a 61-word middle scene with an exact 90-second total. Accepting from the sidebar keeps the new cue. Conflicting edits instead expose the original proposed changes when the inverse is available.
+
+![Preview of a radio-script change with the sidebar Accept button](screenshots/radio-review.png)
+
 ### One continuous handoff
 
 1. A client created a blank document and added the 22-block island ferry budget and theme through public operations. A separate edit replaced its headline.
@@ -87,7 +97,9 @@ The first sessions had trouble getting formulas alongside type schemas, testing 
 
 ## ChatGPT built-in browser
 
-The available browser identified itself as **ChatGPT in-app browser** (`iab`). The feedback build exposed **12 tools** with host-specific suffixes on a separate local origin. The ferry example opened in Present. Plain inspection read 122110. Scrolling to `plan` brought the route budget into the screenshot and `y:0` returned to the top with the same revision. A dry run reported one syntax error at position 18. After Escape, a real edit folded the budget and displayed a downward arrow against a €150,000 target.
+The available browser identified itself as **ChatGPT in-app browser** (`iab`). The latest feedback build exposed **14 tools** with host-specific suffixes on a separate local origin. A three-block test displayed €48,262.50 in the table. A dry run changed the leading product from Kite to Vale and returned the chart values 92000 and 70000. Division by zero returned `valid:false`. In Present, selection required an explicit `openEditor:true`. A withdrawal left the revision and both selected IDs intact. A second proposal survived an independent paragraph edit and was accepted from the sidebar, retaining the new paragraph.
+
+An earlier pass checked the ferry. The ferry example opened in Present. Plain inspection read 122110. Scrolling to `plan` brought the route budget into the screenshot and `y:0` returned to the top with the same revision. A dry run reported one syntax error at position 18. After Escape, a real edit folded the budget and displayed a downward arrow against a €150,000 target.
 
 The earlier handoff test used fetched tool handles and normal browser controls. There was no registration shim in this lane.
 

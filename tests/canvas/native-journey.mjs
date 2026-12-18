@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { writeFile } from "node:fs/promises";
 import { GALLERY } from "../../site/canvas/js/gallery.js";
 import { board, buildBoard } from "./board.mjs";
+import { batches, opsName } from "./ops.mjs";
 
 const block = (page,id) => page.locator('#page [data-id="'+id+'"]');
 const click = (page,name) => page.getByRole("button",{name,exact:true}).click();
@@ -54,6 +55,36 @@ async function boardReview(invoke,page,shot) {
   console.log("WebView2 board · 45 blocks, 9 columns, scroll to appendix and back, rebased proposal and retained reply");
 }
 
+async function dispatchReview(invoke,page,shot) {
+  const fresh = await invoke("canvas_create",{title:opsName});
+  let {revision} = fresh;
+  for (const operations of batches) {
+    const result = await invoke("canvas_edit",{mode:"apply",operations,revision});
+    expect(result,result.error).toMatchObject({changed:true,formulaErrorCount:0});
+    revision = result.revision;
+  }
+  const draft = await invoke("canvas_edit",{mode:"validate",revision,observe:["mix","stress","net","win"],operations:[
+    {action:"update",id:"region",props:{value:"APAC"}},{action:"update",id:"volume",props:{value:1.2}},
+  ]});
+  expect(draft.valid).toBe(true);
+  expect(draft.values.net).toBeCloseTo(98226.18,2);
+  expect(draft.values.win).toContain("Atlas");
+  expect(draft.values.mix.series[0].values).toHaveLength(3);
+  const error = await invoke("canvas_edit",{mode:"validate",revision,operations:[{action:"update",id:"booked",props:{value:"=1/0"}}]});
+  expect(error).toMatchObject({ok:true,valid:false,structureValid:true});
+  const fork = await invoke("canvas_snapshot",{action:"fork",revision,name:"Dispatch alternative"});
+  expect(fork).toMatchObject({opened:false,currentId:fresh.id,revision});
+  const selection=await invoke("canvas_select",{ids:["route"]});
+  expect(selection).toMatchObject({focused:"route",revision});
+  await expect(block(page,"route")).toBeInViewport();
+  await expect(block(page,"route").locator(".cv-viz-wire").last()).toHaveAttribute("d",/^M/);
+  await shot("northstar-route");
+  const {proposal,withdrawToken}=await invoke("canvas_edit",{mode:"apply",revision,operations:[{action:"delete",id:"rule"}]});
+  expect(await invoke("canvas_withdraw",{proposal,withdrawToken})).toMatchObject({withdrawn:proposal,changed:false,revision});
+  expect(await invoke("canvas_context")).toMatchObject({id:fresh.id,pending:[],count:34,revision});
+  console.log("WebView2 dispatch · 34 blocks, APAC €98,226.18, observed charts, selection, background fork, withdrawal");
+}
+
 export async function journey(invoke,uiPort,directory) {
   if (!uiPort) throw Error("Run native.ps1 -Journey with a fresh isolated profile.");
   const host = await chromium.connectOverCDP("http://127.0.0.1:"+uiPort,{timeout:8000});
@@ -82,6 +113,7 @@ export async function journey(invoke,uiPort,directory) {
     expect(await read()).toMatchObject({mode:"edit",id:presenting.id});
     console.log("WebView2 URL opened in Present. Escape and Exit restored the same editor.");
     await boardReview(invoke,page,shot);
+    await dispatchReview(invoke,page,shot);
     const example = GALLERY.find(g=>g.id==="ferry");
     const fresh = await invoke("canvas_create",{title:"The island line · handoff"});
     const operations = [{action:"theme",value:example.theme},...example.blocks.map(b=>({...b,action:"add"}))];

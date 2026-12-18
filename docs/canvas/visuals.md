@@ -6,6 +6,8 @@ Select a plotted point or bar, then ask the agent to explain it. From the keyboa
 
 The next `canvas_context` read includes the selected chart point, with its zero-based index, label, series and value. For a table-backed chart, `source` names the table or view. `sourceRows` gives up to 25 zero-based row indices in the original dataset, `rowCount` gives the total number of contributing rows, and `row` identifies a single contributor. Request `data` from `canvas_inspect` on the source to trace values through the view’s `indices`. This is inspection context for an agent to read. Selecting a mark does not send a message.
 
+Choose **Properties → Category colours** for a pie or a single-series bar chart. Set a colour per label, or supply `"colors":{"Kite":"#86aeff","Atlas":"#61e1c4"}` in chart props. A filtered or reordered label keeps its colour. The legend and the slice use the same swatch. Unassigned labels use the chart palette.
+
 ## Wire a chart to a filter
 
 On a blank canvas, read `canvas_context` and pass its revision to `canvas_edit`. Use these operations with `mode` set to `validate`, then `apply`. The sample uses synthetic order counts.
@@ -38,7 +40,7 @@ Select **East**. The total changes from 53 to 35 and the view shows two rows. Se
 
 Ask `canvas_guide` for `diagram` and `timeline` to get complete, editable examples.
 
-In a diagram, a node’s `id` is local to that map. Directed edges run from `from` to `to`. Groups become columns in order of appearance. With no groups, the map arranges nodes by dependency depth and pools unresolved cycles in the last column. A narrow page stacks columns and carries the links down the side. Select a node to highlight its links and follow incoming or outgoing connections in the detail view. The selected `nodeId` is available in point context. A map accepts 120 nodes and 360 edges. Prefer a few related groups for readability.
+In a diagram, a node’s `id` is local to that map. Directed edges run from `from` to `to`. Groups become columns in order of appearance. With no groups, the map arranges nodes by dependency depth and pools unresolved cycles in the last column. Long connections cross the nearest open space between rows or pass below intervening nodes. A narrow page stacks columns and carries the links down the side. Select a node to highlight its links and follow incoming or outgoing connections in the detail view. The selected `nodeId` is available in point context. A map accepts 120 nodes and 360 edges. Prefer a few related groups for readability.
 
 A timeline accepts 300 items, ordered as supplied. A new `group` begins a labelled section. Use ISO dates such as `2027-03-01`. Start and end dates are inclusive. Omit `end` to mark a milestone. A `progress` from 0 to 100 fills the corresponding part of the task. Select a row to inspect exact dates and notes. Map and timeline labels accept up to 512 characters, with 4,000 for each detail.
 

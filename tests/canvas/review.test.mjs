@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { newDoc } from "../../site/canvas/js/model.js";
+import { newDoc, rebaseInverse, Tx } from "../../site/canvas/js/model.js";
 import { prepare } from "../../site/canvas/js/commands.js";
-import { previewProposal, proposalData, recoverProposals } from "../../site/canvas/js/review.js";
+import { moveAnchors, previewProposal, proposalData, recoverProposals } from "../../site/canvas/js/review.js";
 
 const add = id => ({action:"add",type:"text",id,props:{text:id}});
 const base = prepare(newDoc(),[add("a"),add("b"),add("c"),{
@@ -45,4 +45,40 @@ test("a missing legacy revision is never guessed",async()=>{
   await recoverProposals(doc,[item],async()=>{});
   assert.throws(()=>previewProposal(doc,item),/unavailable/);
   assert.equal(doc.blocks.length,4);
+});
+
+test("old moves restore relative order for every pair of destinations despite a later insertion and sibling move",async()=>{
+  const move=(id,index)=>({action:"move",id,position:{index}});
+  const seed=prepare(newDoc(),[..."abcdef"].map(add)).doc;
+  const entry=(tx,seq)=>({seq,at:seq,ops:tx.ops,inverse:tx.inverse()});
+  for (let first=0;first<6;first++) for(let second=0;second<6;second++) {
+    const earlier=prepare(seed,[move("b",first),move("d",second)]);
+    const target=entry(earlier,1);
+    const later=prepare(earlier.doc,[{...add("x"),position:{index:2}},move("f",1)]);
+    const tx=new Tx({...later.doc,updatedAt:2});
+    const unaffected=ids(tx).filter(id=>id!=="b" && id!=="d");
+    const plan=await moveAnchors(tx.doc,target,async(id,visit)=>{visit(entry(later,2));visit(target);});
+    for (const [i,raw] of target.inverse.entries()) {
+      const op=rebaseInverse(tx.doc,target.ops.at(-1-i),raw,tx.skipped,plan.get(i));
+      if (op) tx.apply(op);
+    }
+    assert.deepEqual(tx.skipped,[]);
+    assert.deepEqual(ids(tx).filter(id=>id!=="x" && id!=="f"),[..."abcde"]);
+    assert.deepEqual(ids(tx).filter(id=>id!=="b" && id!=="d"),unaffected);
+  }
+});
+
+test("a missing move history or lost neighbors cannot silently use a stale numeric index",async()=>{
+  const earlier=prepare(base,[{action:"move",id:"a",position:{after:"b"}}]);
+  const later=prepare(earlier.doc,[{action:"delete",id:"b"},{action:"delete",id:"c"},{action:"delete",id:"data"},add("unrelated")]);
+  const target={seq:10,at:10,ops:earlier.ops,inverse:earlier.inverse()};
+  const doc={...later.doc,updatedAt:11};
+  const removed={seq:11,at:11,ops:later.ops,inverse:later.inverse()};
+  for (const log of [[],[removed,target]]) {
+    const plan=await moveAnchors(doc,target,async(id,visit)=>log.every(visit));
+    const conflicts=[];
+    assert.equal(rebaseInverse(doc,target.ops[0],target.inverse[0],conflicts,plan.get(0)),null);
+    assert.match(conflicts.join(" "),/neighbors of a/);
+    assert.deepEqual(doc.blocks.map(b=>b.id),["a","unrelated"]);
+  }
 });

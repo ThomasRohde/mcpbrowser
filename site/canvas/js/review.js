@@ -99,6 +99,66 @@ export async function recoverProposals(doc, items, visitChanges) {
   if (complete && count) recover(doc.createdAt);
 }
 
+// Recover positions in the revision where the edit actually happened. The
+// append-only log also covers old documents with index-only move records.
+// Replay just ids, never the tables or images carried by an inverse insert.
+export async function moveAnchors(doc, change, visitChanges) {
+  const shadow = {blocks:doc.blocks.map(({id})=>({id}))};
+  const moved = new Set(), active = new Map(), anchors = new Map();
+  function rewind(op) {
+    if (op.op === "replace") return false;
+    try {
+      if (op.op === "insert") applyOp(shadow,{...op,block:{id:op.block.id}});
+      if (op.op === "delete" || op.op === "move") applyOp(shadow,op);
+      return true;
+    } catch { return false; }
+  }
+  let found = change.at === doc.updatedAt, previous;
+  if (!found) await visitChanges(doc.id,later=>{
+    if (later.at > doc.updatedAt) return true;
+    if (previous === undefined ? later.at !== doc.updatedAt : later.at >= previous) return false;
+    previous = later.at;
+    if (later.seq === change.seq) {
+      found = later.at === change.at;
+      return false;
+    }
+    if (later.seq < change.seq) return false;
+    // The most recent undo or redo of an edit decides whether that later
+    // move is still intentional. Its physical operations always rewind.
+    const stack = later.kind === "undo" || later.kind === "redo";
+    if (stack && !active.has(later.ref)) active.set(later.ref,later.kind === "redo");
+    const protect = stack ? later.ref <= change.seq : active.get(later.seq) !== false;
+    for (const [i,op] of later.inverse.entries()) {
+      if (!rewind(op)) return false;
+      if (!protect) continue;
+      if (op.op === "move" || op.op === "delete") moved.add(op.id);
+      if (op.op === "insert" || (op.op === "update" && op.block.parent !== later.ops.at(-1-i).block.parent))
+        moved.add(op.block.id);
+    }
+    return true;
+  });
+  if (!found) return anchors;
+  for (const [i,op] of change.inverse.entries()) {
+    if (op.op === "move" && shadow.blocks[change.ops.at(-1-i).index]?.id !== op.id) return new Map();
+    if (!rewind(op)) return new Map();
+    if (op.op !== "move") continue;
+    if (moved.has(op.id)) {
+      anchors.set(i,{conflict:true});
+      continue;
+    }
+    // Other elements deliberately moved later cannot identify the old gap.
+    // Each inverse in a batch sees the preceding inverse's restored order.
+    const neighbor = step => {
+      for (let j=op.index+step; shadow.blocks[j]; j+=step) {
+        const {id} = shadow.blocks[j];
+        if (!moved.has(id)) return id;
+      }
+    };
+    anchors.set(i,{left:neighbor(-1),right:neighbor(1)});
+  }
+  return anchors;
+}
+
 function adjustPosition(order, doc, op) {
   // Numerical positions are safe to reuse only while the same gap exists.
   // End insertions can still append after an unrelated addition.
