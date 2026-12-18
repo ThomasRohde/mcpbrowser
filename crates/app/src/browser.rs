@@ -257,6 +257,10 @@ impl TabState {
         self.url == NEW_TAB_URL
     }
 
+    fn can_attach(&self) -> bool {
+        !self.is_inprivate && !self.is_new_tab()
+    }
+
     fn discovery(&self) -> ToolDiscovery {
         ToolDiscovery {
             loading: self.loading,
@@ -285,6 +289,31 @@ impl TabState {
         self.selected_tool = None;
         self.last_result = None;
     }
+}
+
+/// A pending first turn must not silently follow a tab switch or navigation
+/// during connection. Never hold a private URL or title in the queued message.
+#[derive(Debug, PartialEq, Eq)]
+struct PromptTargets {
+    active: Option<(TabId, String)>,
+    attached: Vec<(TabId, String)>,
+}
+
+impl PromptTargets {
+    fn capture(active: Option<&TabState>, tabs: &[TabState], attached: &[TabId]) -> Self {
+        Self {
+            active: active.filter(|t| !t.is_inprivate).map(|t| (t.id, t.url.clone())),
+            attached: attached.iter().filter_map(|id| {
+                tabs.iter().find(|t| t.id == *id && t.can_attach()).map(|t| (t.id, t.url.clone()))
+            }).collect(),
+        }
+    }
+}
+
+struct QueuedPrompt {
+    entry_id: usize,
+    text: String,
+    targets: PromptTargets,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -691,7 +720,7 @@ pub struct BrowserApp {
     remember_session_pickers: bool,
     agent_permissions: Vec<(Uuid, String, oneshot::Sender<bool>)>,
     agent_busy: bool,
-    queued_prompt: Option<(usize, String)>,
+    queued_prompt: Option<QueuedPrompt>,
     last_user_prompt: Option<String>,
     chat_entries: Vec<ChatEntry>,
     chat_history: Vec<SavedChatSession>,
@@ -1685,7 +1714,7 @@ impl BrowserApp {
     fn toggle_attached_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
         if let Some(pos) = self.attached_tab_ids.iter().position(|id| *id == tab_id) {
             self.attached_tab_ids.remove(pos);
-        } else {
+        } else if self.tabs.iter().any(|t| t.id == tab_id && t.can_attach()) {
             self.attached_tab_ids.push(tab_id);
         }
         cx.notify();
@@ -1721,6 +1750,7 @@ impl BrowserApp {
     }
 
     fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.attached_tab_ids.clear();
         let had_messages = !self.chat_entries.is_empty();
         self.archive_current_chat();
         self.expanded_tool_calls.clear();
@@ -1769,18 +1799,21 @@ impl BrowserApp {
         self.chat_scroller.update(cx, |scroller, cx| {
             scroller.reset(len, cx);
         });
+        // Even two chats with the same agent have distinct conversation state.
+        // Retire the old generation before it can append late replies here.
+        let was_connected = self.agent_session.is_some();
+        self.teardown_agent_session("Cancelled because you restored a different chat");
+        self.attached_tab_ids.clear();
         if restored.agent != self.settings.selected_agent {
-            let was_connected = self.agent_session.is_some();
-            self.teardown_agent_session("Cancelled because you restored a chat from another agent");
             self.settings.selected_agent = restored.agent;
             self.agent_selectors = self.settings.cached_agent_selectors();
             self.save_settings();
-            if was_connected {
-                self.connect_agent(window, cx);
-            }
+        }
+        if was_connected {
+            self.connect_agent(window, cx);
         }
         self.save_chat_history();
-        self.set_status_toast(format!("Restored chat · {}", restored.title), false, cx);
+        self.set_status_toast("Chat history restored. The agent starts with a fresh session.", false, cx);
     }
 
     fn toggle_tool_call_expanded(&mut self, entry_id: usize, row_ix: usize, cx: &mut Context<Self>) {
@@ -1982,9 +2015,11 @@ impl BrowserApp {
         }
     }
 
-    fn stop_agent_turn(&mut self, cx: &mut Context<Self>) {
+    fn stop_agent_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.agent_permissions.clear();
-        if self.queued_prompt.take().is_some() {
+        if self.queued_prompt.is_some() {
+            let text = self.recover_queued_prompt("Stopped while connecting.".into(), window, cx);
+            self.set_status_toast(text, false, cx);
             self.agent_busy = false;
         } else if let Some(handle) = &self.agent_session {
             handle.cancel_turn();
@@ -2304,7 +2339,7 @@ impl BrowserApp {
             return;
         }
         if self.agent_busy {
-            self.stop_agent_turn(cx);
+            self.stop_agent_turn(window, cx);
         }
     }
 
@@ -5272,6 +5307,7 @@ impl BrowserApp {
         }
 
         self.teardown_agent_session("Cancelled because you switched agents");
+        self.attached_tab_ids.clear();
         self.settings.selected_agent = kind;
         self.agent_selectors = self.settings.cached_agent_selectors();
         self.save_settings();
@@ -5361,7 +5397,11 @@ impl BrowserApp {
         cx.notify();
     }
 
-    fn disconnect_agent(&mut self, cx: &mut Context<Self>) {
+    fn disconnect_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.queued_prompt.is_some() {
+            let text = self.recover_queued_prompt("Disconnected while connecting.".into(), window, cx);
+            self.set_status_toast(text, false, cx);
+        }
         self.teardown_agent_session("Cancelled because the agent disconnected");
         cx.notify();
     }
@@ -5378,7 +5418,14 @@ impl BrowserApp {
         if self.settings.selected_agent == AgentKind::OpenAiCodex {
             prefix.push_str(agent_host::CODEX_BROWSER_CONTEXT);
         }
-        if let Some(tab) = self.active_tab() {
+        prefix.push_str(&Self::agent_page_context(self.active_tab(), &self.tabs, &self.attached_tab_ids));
+        prefix.push('\n');
+        format!("{prefix}{trimmed}")
+    }
+
+    fn agent_page_context(active: Option<&TabState>, tabs: &[TabState], attached_ids: &[TabId]) -> String {
+        let mut prefix = String::new();
+        if let Some(tab) = active.filter(|t| !t.is_inprivate) {
             let names: Vec<&str> = tab.tools.iter().map(|t| t.name.as_str()).collect();
             prefix.push_str(&format!(
                 "[mcpbrowser active tab {}: \"{}\" ({}) | WebMCP tools: {} | Universal tools: browser_read_page, browser_get_selection, browser_extract_links, browser_capture_screenshot]\n",
@@ -5391,17 +5438,16 @@ impl BrowserApp {
                     names.join(", ")
                 }
             ));
-            if !tab.is_inprivate && !tab.is_new_tab() {
+            if !tab.is_new_tab() {
                 let custom = tab.tools.iter().any(|t| t.source.is_custom());
                 if let Some(hint) = tab.discovery().guidance(custom) {
                     prefix.push_str(&format!("[mcpbrowser tool access] {hint}\n"));
                 }
             }
         }
-        let attached: Vec<String> = self
-            .attached_tab_ids
+        let attached: Vec<String> = attached_ids
             .iter()
-            .filter_map(|tid| self.tabs.iter().find(|t| t.id == *tid))
+            .filter_map(|tid| tabs.iter().find(|t| t.id == *tid && t.can_attach()))
             .map(|t| format!("tab {} (\"{}\" - {})", t.id.0, t.title, t.url))
             .collect();
         if !attached.is_empty() {
@@ -5410,8 +5456,7 @@ impl BrowserApp {
                 attached.join("; ")
             ));
         }
-        prefix.push('\n');
-        format!("{prefix}{trimmed}")
+        prefix
     }
 
     fn send_agent_prompt(
@@ -5451,7 +5496,11 @@ impl BrowserApp {
 
         // Wait for the agent to confirm its model and effort before the first turn.
         if self.agent_connected_name.is_none() {
-            self.queued_prompt = Some((id, trimmed));
+            self.queued_prompt = Some(QueuedPrompt {
+                entry_id: id,
+                text: trimmed,
+                targets: PromptTargets::capture(self.active_tab(), &self.tabs, &self.attached_tab_ids),
+            });
             self.agent_busy = true;
             self.unseen_agent_completion = false;
             self.sync_taskbar_attention(false);
@@ -5472,7 +5521,7 @@ impl BrowserApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        let Some((queued_id, prompt)) = self.queued_prompt.take() else {
+        let Some(QueuedPrompt { entry_id: queued_id, text: prompt, .. }) = self.queued_prompt.take() else {
             return message;
         };
         if self.prompt_input.read(cx).value().is_empty() {
@@ -5482,6 +5531,7 @@ impl BrowserApp {
             });
             let len = self.chat_entries.len();
             self.chat_scroller.update(cx, |scroller, cx| scroller.reset(len, cx));
+            self.schedule_chat_save(cx);
         }
         format!("Your message was not sent. {message}")
     }
@@ -5540,8 +5590,18 @@ impl BrowserApp {
                 self.agent_selectors = selectors;
                 self.remember_agent_selectors();
                 self.agent_status = format!("Connected · {agent_name}");
-                if let Some((_, pending)) = self.queued_prompt.take() {
-                    self.dispatch_prompt_now(&pending, cx);
+                if self.queued_prompt.as_ref().is_some_and(|pending| {
+                    pending.targets != PromptTargets::capture(self.active_tab(), &self.tabs, &self.attached_tab_ids)
+                }) {
+                    self.agent_busy = false;
+                    let text = self.recover_queued_prompt(
+                        "A tab changed while connecting. Check the page and send again.".into(),
+                        window,
+                        cx,
+                    );
+                    self.push_chat_entry(ChatEntry::Notice { text, is_error: false }, cx);
+                } else if let Some(pending) = self.queued_prompt.take() {
+                    self.dispatch_prompt_now(&pending.text, cx);
                 }
             }
             AgentEvent::SelectorsUpdated(selectors) => {
@@ -5951,6 +6011,9 @@ impl BrowserApp {
                 }
             }
             HostEvent::ContextMenuAction { tab_id, action } => {
+                if !self.tabs.iter().any(|t| t.id == tab_id && t.can_attach()) {
+                    return;
+                }
                 if self.active_tab_id != tab_id {
                     self.switch_tab(tab_id, window, cx);
                 }
@@ -8675,14 +8738,14 @@ impl BrowserApp {
             .filter_map(|tid| {
                 self.tabs
                     .iter()
-                    .find(|t| t.id == *tid)
+                    .find(|t| t.id == *tid && t.can_attach())
                     .map(|t| (t.id, truncate_str(&t.title, 20)))
             })
             .collect();
         let open_tabs_for_menu: Vec<(TabId, String, bool)> = self
             .tabs
             .iter()
-            .filter(|t| !t.is_new_tab())
+            .filter(|t| t.can_attach())
             .map(|t| {
                 (
                     t.id,
@@ -8815,8 +8878,8 @@ impl BrowserApp {
                                     .ghost()
                                     .icon(IconName::X)
                                     .tooltip("Disconnect Agent")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.disconnect_agent(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.disconnect_agent(window, cx);
                                     }))
                             } else {
                                 Button::new("btn-agent-connect")
@@ -9222,13 +9285,15 @@ impl BrowserApp {
                                     .text_xs()
                                     .text_center()
                                     .text_color(theme.muted_foreground)
-                                    .child(if is_connected {
+                                    .child(if self.active_tab().is_some_and(|t| t.is_inprivate) {
+                                        "Agents cannot see InPrivate pages. Chat messages are saved to this profile."
+                                    } else if is_connected {
                                         "Connected to your open tabs & WebMCP tools. Try one of these:"
                                     } else {
                                         "Pick an agent above and send a prompt — it connects automatically."
                                     }),
                             )
-                            .child({
+                            .when(!self.active_tab().is_some_and(|t| t.is_inprivate), |this| this.child({
                                 let has_webmcp = self
                                     .active_tab()
                                     .is_some_and(|t| !t.tools.is_empty());
@@ -9297,7 +9362,7 @@ impl BrowserApp {
                                                 );
                                             })),
                                     )
-                            }),
+                            })),
                     )
                     .into_any_element()
             } else {
@@ -10314,8 +10379,8 @@ impl BrowserApp {
                                                     .rounded(ButtonRounded::Size(px(999.0)))
                                                     .icon(IconName::Square)
                                                     .tooltip("Stop (Esc)")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.stop_agent_turn(cx);
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.stop_agent_turn(window, cx);
                                                     }))
                                             } else {
                                                 Button::new("btn-send-prompt")
@@ -15050,6 +15115,46 @@ mod tests {
         );
         assert_eq!(origin_from_url("mcpbrowser://newtab"), "mcpbrowser://newtab");
         assert_eq!(origin_from_url("about:blank"), "");
+    }
+
+    #[::core::prelude::v1::test]
+    fn private_tabs_never_enter_agent_context_or_queued_targets() {
+        let mut hidden = TabState::new(TabId(10), "https://private.test/secret-marker".into());
+        hidden.title = "secret-marker".into();
+        hidden.is_inprivate = true;
+        hidden.tools.push(serde_json::from_value(serde_json::json!({
+            "name": "secret-marker", "description": "test", "source": "imperativeDocument",
+            "inputSchema": {"type":"object"}
+        })).unwrap());
+        let public = TabState::new(TabId(11), "https://example.test/".into());
+        let tabs = vec![hidden, public];
+        let ids = [TabId(10), TabId(11), TabId(99)];
+        assert!(!tabs[0].can_attach());
+        let context = BrowserApp::agent_page_context(Some(&tabs[0]), &tabs, &ids);
+        assert!(!context.contains("secret-marker"));
+        assert!(context.contains("example.test"));
+        assert!(BrowserApp::agent_page_context(Some(&tabs[0]), &tabs, &[]).is_empty());
+        let targets = PromptTargets::capture(Some(&tabs[0]), &tabs, &ids);
+        assert_eq!(targets.active, None);
+        assert_eq!(targets.attached, vec![(TabId(11), tabs[1].url.clone())]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn queued_agent_turn_detects_tab_switch_navigation_and_closed_attachment() {
+        let mut tabs = vec![
+            TabState::new(TabId(1), "https://example.test/".into()),
+            TabState::new(TabId(2), "https://fixture.test/".into()),
+        ];
+        let capture = |tabs: &[TabState], index: usize| {
+            PromptTargets::capture(Some(&tabs[index]), tabs, &[TabId(2)])
+        };
+        let submitted = capture(&tabs, 0);
+        tabs[0].title = "Title finished loading".into();
+        assert_eq!(submitted, capture(&tabs, 0));
+        assert_ne!(submitted, capture(&tabs, 1));
+        assert_ne!(submitted, capture(&tabs[..1], 0));
+        tabs[0].url.push_str("different");
+        assert_ne!(submitted, capture(&tabs, 0));
     }
 
     #[::core::prelude::v1::test]

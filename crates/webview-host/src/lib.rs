@@ -1932,7 +1932,14 @@ mod win {
             env.cast::<ICoreWebView2Environment9>(),
         ) {
             let tx = tx.clone();
+            let host = Rc::downgrade(&inner);
             let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_wv, args| {
+                // Private selections must never enter a persisted agent conversation.
+                if !host.upgrade().is_some_and(|inner| {
+                    inner.borrow().tabs.get(&tab_id).is_some_and(|tab| !tab.in_private)
+                }) {
+                    return Ok(());
+                }
                 let Some(args) = args else {
                     return Ok(());
                 };
