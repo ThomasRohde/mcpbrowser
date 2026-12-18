@@ -24,6 +24,13 @@ async function drag(p,from,to) {
   await p.mouse.move(to.x,to.y,{steps:10});
   await p.mouse.up();
 }
+async function expectAlignedTops(pair) {
+  // Layout commits asynchronously. Measure both blocks in the same frame on each retry.
+  await expect.poll(()=>pair.evaluateAll(nodes=>{
+    const tops = nodes.map(node=>node.getBoundingClientRect().top);
+    return tops.length===2 ? tops[0]-tops[1] : NaN;
+  })).toBeCloseTo(0);
+}
 async function choose(p,button,file) {
   const wait = p.waitForEvent("filechooser");
   await click(p,button);
@@ -68,7 +75,7 @@ test("from a blank page, write and format, compose, group, copy and navigate",as
   await expect(selected(p)).toHaveCount(2);
   await click(p,"Arrange selection");
   await click(p,"Share 12 columns evenly");
-  await expect.poll(async()=> (await block(p,"heading").boundingBox()).y).toBeCloseTo((await block(p,"text").boundingBox()).y);
+  await expectAlignedTops(block(p,"heading").or(block(p,"text")));
   await p.keyboard.press("Control+g");
   await expect(selected(p)).toHaveAttribute("data-type","group");
   await expect(p.locator(".cv-root > section")).toHaveCount(1);
@@ -136,7 +143,7 @@ test("draw a rough layout, mark an empty region, return to its pin and insert th
   await board.locator(".placed").first().click({modifiers:["Shift"]});
   await click(p,"Arrange selection");
   await click(p,"Align top edges");
-  await expect.poll(async()=> (await board.locator(".placed").last().boundingBox()).y).toBeCloseTo((await board.locator(".placed").first().boundingBox()).y);
+  await expectAlignedTops(board.locator(".placed"));
   await drag(p,at(1,5),at(5,7));
   await expect(p.locator(".region")).toBeVisible();
   await p.keyboard.press("c");
