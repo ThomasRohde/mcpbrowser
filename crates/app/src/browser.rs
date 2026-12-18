@@ -303,11 +303,21 @@ enum SettingsSection {
     Updates,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ClosedTab {
     url: String,
     title: String,
     pinned: bool,
+}
+
+fn restore_tab_details(tabs: &mut [TabState], id: TabId, closed: ClosedTab) {
+    if let Some(tab) = tabs.iter_mut().find(|t| t.id == id) {
+        tab.pinned = closed.pinned;
+        if !closed.title.trim().is_empty() {
+            tab.title = closed.title;
+        }
+    }
+    tabs.sort_by_key(|t| !t.pinned);
 }
 
 #[derive(Debug, Clone)]
@@ -318,6 +328,18 @@ struct DownloadItem {
     received_bytes: i64,
     total_bytes: i64,
     state: DownloadState,
+}
+
+/// Keep the latest 25 finished downloads without evicting an active transfer.
+fn trim_downloads(items: &mut Vec<DownloadItem>) {
+    let mut finished = 0;
+    items.retain(|item| {
+        if item.state == DownloadState::InProgress {
+            return true;
+        }
+        finished += 1;
+        finished <= 25
+    });
 }
 
 struct PendingCustomExec {
@@ -2201,15 +2223,24 @@ impl BrowserApp {
             self.set_status_toast("No recently closed tabs", false, cx);
             return;
         };
-        let url = closed.url.clone();
-        self.open_new_tab(url, window, cx);
-        if let Some(tab) = self.active_tab_mut() {
-            tab.pinned = closed.pinned;
-            if !closed.title.trim().is_empty() {
-                tab.title = closed.title;
-            }
+        self.restore_closed_tab(closed, false, window, cx);
+    }
+
+    fn restore_closed_tab(
+        &mut self,
+        closed: ClosedTab,
+        reuse_search: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if reuse_search && self.active_tab().is_some_and(|t| t.is_new_tab() && !t.pinned) {
+            self.navigate_active_to(&closed.url, window, cx);
+        } else {
+            self.open_new_tab(closed.url.clone(), window, cx);
         }
+        restore_tab_details(&mut self.tabs, self.active_tab_id, closed);
         self.save_session();
+        self.sync_mcp_hub();
         cx.notify();
     }
 
@@ -5985,15 +6016,15 @@ impl BrowserApp {
                             state,
                         },
                     );
-                    if self.downloads.len() > 25 {
-                        self.downloads.truncate(25);
-                    }
                 }
+                trim_downloads(&mut self.downloads);
                 if is_new {
                     self.downloads_open = true;
                     self.set_status_toast(format!("Downloading {filename}..."), false, cx);
                 } else if state == DownloadState::Completed {
                     self.set_status_toast(format!("Downloaded {filename}"), false, cx);
+                } else if state == DownloadState::Interrupted {
+                    self.set_status_toast(format!("Download interrupted: {filename}"), true, cx);
                 }
             }
             HostEvent::ContextMenuAction { tab_id, action } => {
@@ -7524,14 +7555,16 @@ impl BrowserApp {
                                         .flex_wrap()
                                         .gap_2()
                                         .children(recent_closed.into_iter().enumerate().map(|(ix, closed)| {
-                                            let nav = closed.url.clone();
                                             Button::new(SharedString::from(format!("ntp-closed-{ix}")))
                                                 .xsmall()
                                                 .outline()
                                                 .icon(IconName::RotateCw)
                                                 .label(truncate_str(&closed.title, 26))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.navigate_active_to(&nav, window, cx);
+                                                    if let Some(index) = this.closed_tabs.iter().rposition(|t| t == &closed) {
+                                                        let item = this.closed_tabs.remove(index);
+                                                        this.restore_closed_tab(item, true, window, cx);
+                                                    }
                                                 }))
                                         })),
                                 ),
@@ -8157,17 +8190,21 @@ impl BrowserApp {
             .border_color(theme.border)
             .child(
                 div()
+                    .id("downloads-scroll")
                     .flex()
+                    .flex_1()
                     .items_center()
                     .flex_wrap()
                     .gap_2()
                     .min_w_0()
+                    .max_h(px(120.0))
+                    .overflow_y_scroll()
                     .child(
                         div()
                             .text_xs()
                             .font_semibold()
                             .text_color(theme.muted_foreground)
-                            .child("DOWNLOADS"),
+                            .child(format!("Downloads ({})", items.len())),
                     )
                     .when(items.is_empty(), |d| {
                         d.child(
@@ -8177,7 +8214,7 @@ impl BrowserApp {
                                 .child("No downloads in this session yet."),
                         )
                     })
-                    .children(items.into_iter().take(5).enumerate().map(|(ix, dl)| {
+                    .children(items.into_iter().map(|dl| {
                         let open_path = dl.path.clone();
                         let reveal_path = dl.path.clone();
                         let delete_id = dl.id.clone();
@@ -8186,7 +8223,8 @@ impl BrowserApp {
                             DownloadState::Interrupted => "Interrupted".to_string(),
                             DownloadState::InProgress => {
                                 if dl.total_bytes > 0 {
-                                    let pct = ((dl.received_bytes * 100) / dl.total_bytes).clamp(0, 100);
+                                    let pct = ((dl.received_bytes as i128 * 100) / dl.total_bytes as i128)
+                                        .clamp(0, 100);
                                     format!("{pct}%")
                                 } else {
                                     format!("{} KB", dl.received_bytes / 1024)
@@ -8221,16 +8259,17 @@ impl BrowserApp {
                             )
                             .when(dl.state == DownloadState::Completed, |d| {
                                 d.child(
-                                    Button::new(SharedString::from(format!("dl-open-{ix}")))
+                                    Button::new(SharedString::from(format!("dl-open-{}", dl.id)))
                                         .xsmall()
                                         .ghost()
                                         .label("Open")
+                                        .tooltip(dl.filename.clone())
                                         .on_click(move |_, _, _| {
                                             Self::open_download_file(&open_path);
                                         }),
                                 )
                                 .child(
-                                    Button::new(SharedString::from(format!("dl-folder-{ix}")))
+                                    Button::new(SharedString::from(format!("dl-folder-{}", dl.id)))
                                         .xsmall()
                                         .ghost()
                                         .icon(IconName::FolderOpen)
@@ -8242,7 +8281,7 @@ impl BrowserApp {
                             })
                             .when(dl.state != DownloadState::InProgress, |d| {
                                 d.child(
-                                    Button::new(SharedString::from(format!("dl-delete-{ix}")))
+                                    Button::new(SharedString::from(format!("dl-delete-{}", dl.id)))
                                         .xsmall()
                                         .ghost()
                                         .icon(IconName::Trash)
@@ -8259,6 +8298,7 @@ impl BrowserApp {
                     .xsmall()
                     .ghost()
                     .icon(IconName::X)
+                    .tooltip("Close downloads (Ctrl+J)")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.downloads_open = false;
                         cx.notify();
@@ -14966,6 +15006,45 @@ mod tests {
             title: String::new(),
             pinned: false,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn reopened_pinned_tab_goes_back_in_the_pinned_group() {
+        let mut tabs = vec![
+            TabState::new(TabId(1), "https://first.test".into()),
+            TabState::new(TabId(2), NEW_TAB_URL.into()),
+            TabState::new(TabId(3), "https://reopened.test".into()),
+        ];
+        tabs[0].pinned = true;
+        let closed = ClosedTab {
+            url: tabs[2].url.clone(),
+            title: "Reopened".into(),
+            pinned: true,
+        };
+        restore_tab_details(&mut tabs, TabId(3), closed);
+        assert_eq!(tabs.iter().map(|t| t.id.0).collect::<Vec<_>>(), [1, 3, 2]);
+        assert_eq!(tabs[1].title, "Reopened");
+        assert!(tabs[1].pinned);
+    }
+
+    #[::core::prelude::v1::test]
+    fn downloads_keep_active_transfers_even_after_many_newer_files() {
+        let mut items: Vec<_> = (0..30).map(|id| DownloadItem {
+            id: id.to_string(),
+            filename: "file".into(),
+            path: String::new(),
+            received_bytes: 0,
+            total_bytes: 0,
+            state: DownloadState::Completed,
+        }).collect();
+        items[29].state = DownloadState::InProgress;
+        trim_downloads(&mut items);
+        assert_eq!(items.len(), 26);
+        assert_eq!(items[24].id, "24");
+        assert_eq!(items[25].id, "29");
+        items[25].state = DownloadState::Interrupted;
+        trim_downloads(&mut items);
+        assert_eq!(items.len(), 25);
     }
 
     #[::core::prelude::v1::test]
