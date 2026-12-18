@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "agent-host"
-version = "1.13.0"
+version = "1.13.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1580,7 +1580,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "edge-import"
-version = "1.13.0"
+version = "1.13.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4399,7 +4399,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-hub"
-version = "1.13.0"
+version = "1.13.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -4415,7 +4415,7 @@ dependencies = [
 
 [[package]]
 name = "mcpbrowser"
-version = "1.13.0"
+version = "1.13.1"
 dependencies = [
  "agent-host",
  "anyhow",
@@ -8156,7 +8156,7 @@ dependencies = [
 
 [[package]]
 name = "webmcp-bridge-js"
-version = "1.13.0"
+version = "1.13.1"
 dependencies = [
  "serde_json",
  "webmcp-protocol",
@@ -8164,7 +8164,7 @@ dependencies = [
 
 [[package]]
 name = "webmcp-protocol"
-version = "1.13.0"
+version = "1.13.1"
 dependencies = [
  "chrono",
  "serde",
@@ -8183,7 +8183,7 @@ dependencies = [
 
 [[package]]
 name = "webview-host"
-version = "1.13.0"
+version = "1.13.1"
 dependencies = [
  "anyhow",
  "serde",

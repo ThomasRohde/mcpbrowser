@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-18
+
 ### Fixed
 - Kept InPrivate pages and their popups out of automatic agent context, shared traces, reports and session history. Leaving a private tab also clears its Find text and undo history.
 - Restricted automatic Direct API credentials to their provider origins, cleared stale keys when changing servers and kept echoed credentials out of error notices. Stop now interrupts stalled requests, and retries omit failed turns.
