@@ -84,6 +84,20 @@ The runner fills in required samples and schema defaults. Leave other optional f
 - **Favorites Page with Agent Tools (`mcpbrowser://favorites`):** Import favorites from Edge, Chrome, Brave, Vivaldi, Opera, Firefox and other browsers on this PC, or from an exported bookmarks HTML file. Favorites show their site icons on the bar and on the page. Search, edit, move and delete favorites by folder, find duplicates and dead links, and undo changes. The page exposes 21 WebMCP tools (`list_favorites`, `import_favorites`, `search_favorites`, `analyze_favorites`, `find_duplicate_favorites`, `get_prune_candidates`, `suggest_new_favorites`, `suggest_folders`, `check_favorite_links`, `add_favorite`, `update_favorite`, `move_favorites`, `sort_favorites`, `delete_favorites`, `undo_favorites_change` and more), so an agent can clean up and organize your favorites. Delete tools always need your approval.
 - **Tabs & Browsing Controls:** Real tab Favicons (`ICoreWebView2_15::GetFavicon`), live Audio indicator & click-to-mute (`ICoreWebView2_8`), Pinned Tabs, middle-click close, Duplicate / Close Other Tabs, Session Restore, `Ctrl+Shift+T` reopen closed tabs, Per-Tab Zoom (`Ctrl+`/`Ctrl-`/`Ctrl+0` + zoom reset pill), Find in Page (`Ctrl+F`), Download Manager (`Ctrl+J`) with Open & Show in Folder, Multi-Profile switcher, and ephemeral **InPrivate Tabs** (`Ctrl+Shift+N`).
 
+### WebMCP Canvas (live demo on GitHub Pages)
+[**WebMCP Canvas**](https://thomasrohde.github.io/mcpbrowser/canvas/) is a blank page that an agent builds while you watch. Open it in MCP Browser and ask the agent for a landing page, a dashboard or a report.
+
+![WebMCP Canvas](docs/screenshots/webmcp-canvas.png)
+
+- **Elements:** heading, text (safe Markdown subset), image, list, table, chart (bar, line, pie), stat, callout, quote, code, button, embed, divider and spacer, in a 12-column grid.
+- **Tools (27):** read (`get_canvas`, `list_elements`, `get_element`, `list_block_types`), write (`add_element`, `update_element`, `move_element`, `delete_element`, `batch_apply`, `clear_canvas`), style (`set_title`, `set_theme`, `set_css`), history (`undo`, `redo`, `get_history`, `revert_change`, `create_snapshot`, `list_snapshots`, `restore_snapshot`), files (`export_json`, `import_json`, `export_html`) and canvases (`list_canvases`, `create_canvas`, `open_canvas`, `delete_canvas`).
+- **Change log:** every edit shows in the side panel with who made it (agent or you) and a **Revert** button that undoes only that edit.
+- **Storage:** canvases, the change log and snapshots stay in the browser's IndexedDB. Export to JSON or standalone HTML to keep or share a copy.
+- **Safety:** agent text is never parsed as HTML, links and images must be `https://`, embeds run in a sandboxed iframe, and custom CSS is scoped to the canvas.
+- **Approvals:** each write tool asks for approval. To let an agent work without cards, choose **Always Allow Origin** on the first card.
+
+The source is in `site/canvas/` (plain ES modules, no build step). To run it locally, serve `site/` with any static server, for example `python -m http.server -d site`.
+
 ### Universal AI Browsing & Embedded Multi-Agent Workspace (`agent-host` + `mcp-hub`)
 | Agent Backend | Transport | Notes |
 |---|---|---|
@@ -204,6 +218,7 @@ mcpbrowser/
 ├── extensions/edge-handoff/   # Bundled Manifest V3 Microsoft Edge Companion Extension
 ├── docs/screenshots/          # README screenshots
 ├── fixtures/playground/       # Bundled WebMCP test fixture (accessible via Ctrl+K or Settings)
+├── site/                      # GitHub Pages: WebMCP Canvas demo (site/canvas/)
 ├── installer/                 # Lightweight Inno Setup 6 Windows installer script
 └── .github/workflows/         # Windows CI & tag-triggered GitHub Release workflows
 ```
