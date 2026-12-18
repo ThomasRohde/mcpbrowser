@@ -78,11 +78,11 @@ pub fn resolve_alias(raw: &str, server_base: &str) -> Option<String> {
 }
 
 /// Normalize a URL so near-identical favorites compare equal: lowercase scheme and
-/// host, no `www.`, no default port, no fragment, no `utm_*` tracking params, no
-/// trailing slash. `http` and `https` stay different.
+/// host, no `www.`, no default port, no simple anchor, no `utm_*` tracking params,
+/// no trailing slash. Keep routes and document IDs that live in the fragment.
 pub fn normalize_url(url: &str) -> String {
     let trimmed = url.trim();
-    let no_frag = trimmed.split('#').next().unwrap_or("");
+    let (no_frag, fragment) = trimmed.split_once('#').unwrap_or((trimmed, ""));
     let (scheme, rest) = match no_frag.split_once("://") {
         Some((s, r)) => (s.to_ascii_lowercase(), r),
         None => return no_frag.trim_end_matches('/').to_string(),
@@ -116,6 +116,10 @@ pub fn normalize_url(url: &str) -> String {
     if !kept.is_empty() {
         out.push('?');
         out.push_str(&kept.join("&"));
+    }
+    if fragment.contains(['/', '=', '?']) || fragment.starts_with('!') {
+        out.push('#');
+        out.push_str(fragment);
     }
     out
 }
@@ -235,6 +239,9 @@ fn ids_arg(args: &Value) -> Result<Vec<String>, String> {
 fn validate_url(url: &str) -> Result<String, String> {
     let u = url.trim();
     let lower = u.to_ascii_lowercase();
+    if lower.trim_end_matches('/') == crate::playground_server::PLAYGROUND_ALIAS {
+        return Ok(crate::playground_server::PLAYGROUND_ALIAS.to_string());
+    }
     if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
     {
         Ok(u.to_string())
@@ -302,7 +309,7 @@ pub fn describe_op(op: &str, args: &Value, bookmarks: &[Bookmark]) -> Option<Str
             .ok()
             .map(|ids| format!("Delete {} favorite(s): {}", ids.len(), list(&ids))),
         "move" => ids_arg(args).ok().map(|ids| {
-            let folder = str_arg(args, "folder").filter(|f| !f.trim().is_empty());
+            let folder = str_arg(args, "folder").map(str::trim).filter(|f| !f.is_empty());
             format!(
                 "Move {} favorite(s) to {}: {}",
                 ids.len(),
@@ -322,11 +329,9 @@ pub fn describe_op(op: &str, args: &Value, bookmarks: &[Bookmark]) -> Option<Str
             ))
         }
         "delete_folder" => {
-            let folder = str_arg(args, "folder").unwrap_or("");
-            let count = bookmarks
-                .iter()
-                .filter(|b| matches_folder(b, &Some(folder.to_string())))
-                .count();
+            let key = folder_arg(args, "folder")?;
+            let folder = key.as_deref()?;
+            let count = bookmarks.iter().filter(|b| matches_folder(b, &key)).count();
             Some(if bool_arg(args, "deleteFavorites").unwrap_or(false) {
                 format!("Delete folder '{folder}' and its {count} favorite(s)")
             } else {
@@ -335,8 +340,8 @@ pub fn describe_op(op: &str, args: &Value, bookmarks: &[Bookmark]) -> Option<Str
         }
         "rename_folder" => Some(format!(
             "Rename folder '{}' to '{}'",
-            str_arg(args, "from").unwrap_or(""),
-            str_arg(args, "to").unwrap_or("")
+            str_arg(args, "from").unwrap_or("").trim(),
+            str_arg(args, "to").unwrap_or("").trim()
         )),
         "update" => str_arg(args, "id").map(|id| format!("Edit {}", name_of(id))),
         "add" => str_arg(args, "url").map(|u| format!("Add favorite {u}")),
@@ -706,11 +711,8 @@ pub fn execute(
             Ok(OpOutcome::write(json!({ "renamed": n, "folder": to })))
         }
         "delete_folder" => {
-            let folder = str_arg(args, "folder").map(str::trim).unwrap_or("");
-            if folder.is_empty() {
-                return Err("Pass `folder`.".into());
-            }
-            let key = Some(folder.to_string());
+            let key = folder_arg(args, "folder").flatten();
+            let folder = key.as_deref().ok_or("Pass `folder`.")?;
             let count = bookmarks.iter().filter(|b| matches_folder(b, &key)).count();
             if count == 0 {
                 return Err(format!("No folder named '{folder}'."));
@@ -964,6 +966,26 @@ mod tests {
     }
 
     #[test]
+    fn import_and_cleanup_preserve_distinct_document_and_route_favorites() {
+        let links = [
+            "https://example.com/canvas/#doc=one",
+            "https://example.com/canvas/#doc=two",
+            "https://example.com/canvas/#example=ferry",
+            "https://example.com/canvas/#/project/one",
+            "https://example.com/canvas/#/project/two",
+        ];
+        let mut favorites = Vec::new();
+        let items = links.iter().map(|url| item(url, url, None, true)).collect();
+        let counts = merge_imported(&mut favorites, items);
+        assert_eq!(counts.added, links.len());
+        run("remove_duplicates", json!({}), &mut favorites, &[]);
+        assert_eq!(favorites.len(), links.len());
+        let fixture = crate::playground_server::PLAYGROUND_ALIAS;
+        run("add", json!({"url": fixture}), &mut favorites, &[]);
+        assert_eq!(favorites.last().unwrap().url, fixture);
+    }
+
+    #[test]
     fn normalize_url_folds_trivial_differences() {
         assert_eq!(
             normalize_url("https://WWW.Example.com:443/a/?utm_source=x&b=1#top"),
@@ -1145,6 +1167,21 @@ mod tests {
         assert_eq!(nf.len(), 1);
         assert_eq!(nf[0]["folder"], "Github");
         assert_eq!(nf[0]["ids"], json!(["1", "2", "3"]));
+    }
+
+    #[test]
+    fn folder_approval_counts_the_same_favorites_as_execution() {
+        let mut bookmarks = vec![
+            bm("a", "Alpha", "https://a.test", Some("Work")),
+            bm("b", "Beta", "https://b.test", Some("WORK")),
+            bm("c", "Gamma", "https://c.test", None),
+        ];
+        let args = json!({"folder":" Work ", "deleteFavorites":true});
+        let preview = describe_op("delete_folder", &args, &bookmarks).unwrap();
+        assert_eq!(preview, "Delete folder 'Work' and its 2 favorite(s)");
+        let outcome = run("delete_folder", args, &mut bookmarks, &[]);
+        assert_eq!(outcome.result["deletedFavorites"], 2);
+        assert_eq!(bookmarks[0].id, "c");
     }
 
     #[test]

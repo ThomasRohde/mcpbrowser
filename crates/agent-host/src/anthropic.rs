@@ -40,19 +40,7 @@ not retry the same call; tell the user what you wanted to do.\n\
 
 /// True when `base_url` points at the Claude API, so the native Messages runner applies.
 pub fn is_anthropic_base_url(base_url: &str) -> bool {
-    let rest = base_url
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    host == "api.anthropic.com"
+    DirectApiConfig::key_variable(base_url) == Some("ANTHROPIC_API_KEY")
 }
 
 /// Messages endpoint for a base URL such as `https://api.anthropic.com`, `.../v1` or `.../v1/messages`.
@@ -456,22 +444,6 @@ fn retry_delay(attempt: u32, headers: &reqwest::header::HeaderMap) -> Duration {
     Duration::from_millis(1000 * 2u64.pow(attempt))
 }
 
-fn api_error_text(status: reqwest::StatusCode, raw: &str) -> String {
-    let parsed: Option<Value> = serde_json::from_str(raw).ok();
-    let msg = parsed
-        .as_ref()
-        .and_then(|v| v.get("error"))
-        .and_then(|e| e.get("message"))
-        .and_then(Value::as_str);
-    match (status.as_u16(), msg) {
-        (401, _) => "Claude API: the API key is missing or invalid. Set it in Settings, or set \
-                     ANTHROPIC_API_KEY."
-            .to_string(),
-        (_, Some(m)) => format!("Claude API HTTP {status}: {m}"),
-        _ => format!("Claude API HTTP {status}: {raw}"),
-    }
-}
-
 enum StepEnd {
     Message(Box<StreamedMessage>),
     Failed(String),
@@ -490,7 +462,7 @@ async fn next_chunk_or_cmd(
                 return match chunk {
                     Ok(Some(b)) => Ok(Some(b.to_vec())),
                     Ok(None) => Ok(None),
-                    Err(err) => Err(StepEnd::Failed(format!("Claude stream read error: {err}"))),
+                    Err(err) => Err(StepEnd::Failed(format!("Claude stream read error: {}", err.without_url()))),
                 };
             }
             cmd = cmd_rx.recv() => match cmd {
@@ -571,8 +543,17 @@ async fn run_step(
                     }
                     continue;
                 }
-                let raw = r.text().await.unwrap_or_default();
-                return StepEnd::Failed(api_error_text(status, &raw));
+                let mut raw = Vec::new();
+                let mut response = r;
+                while !matches!(status.as_u16(), 401 | 403) {
+                    match next_chunk_or_cmd(&mut response, cmd_rx).await {
+                        Ok(Some(bytes)) if raw.len() + bytes.len() <= 16 * 1024 => raw.extend_from_slice(&bytes),
+                        Ok(Some(_)) => break,
+                        Ok(None) => break,
+                        Err(end) => return end,
+                    }
+                }
+                return StepEnd::Failed(crate::provider_http_error("Claude API", status, &raw, api_key));
             }
             Err(err) => {
                 if attempt < MAX_RETRIES && (err.is_connect() || err.is_timeout()) {
@@ -583,7 +564,7 @@ async fn run_step(
                     }
                     continue;
                 }
-                return StepEnd::Failed(format!("Claude API request failed: {err}"));
+                return StepEnd::Failed(format!("Claude API request failed: {}", err.without_url()));
             }
         }
     };
@@ -620,7 +601,7 @@ async fn run_step(
                     let _ = ev_tx.send(AgentEvent::ThoughtDelta(t));
                 }
                 Ok(_) => {}
-                Err(e) => return StepEnd::Failed(e),
+                Err(e) => return StepEnd::Failed(crate::provider_diagnostic(&e, api_key)),
             }
         }
         if msg.done {
@@ -637,6 +618,9 @@ pub(crate) fn spawn_claude_api_session(
     config: DirectApiConfig,
     mcp_hub: mcp_hub::McpHubHandle,
 ) -> anyhow::Result<(AgentSessionHandle, mpsc::UnboundedReceiver<AgentEvent>)> {
+    let api_key = config.effective_api_key().ok_or_else(|| anyhow::anyhow!(
+        "No Claude API key. Add it under Settings > Direct API Key, or set ANTHROPIC_API_KEY."
+    ))?;
     let endpoint = messages_endpoint(&config.base_url);
     let model = match config.model.trim() {
         "" => DEFAULT_CLAUDE_MODEL.to_string(),
@@ -654,6 +638,7 @@ pub(crate) fn spawn_claude_api_session(
         // No total timeout: a streamed answer can run for minutes. Guard the connection
         // and the gap between chunks instead.
         let client = match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(30))
             .read_timeout(Duration::from_secs(300))
             .build()
@@ -665,13 +650,6 @@ pub(crate) fn spawn_claude_api_session(
                 return;
             }
         };
-        let api_key = config.effective_api_key();
-        if api_key.is_none() {
-            let _ = ev_tx.send(AgentEvent::Error(
-                "No Claude API key. Add it under Settings > Direct API Key, or set ANTHROPIC_API_KEY."
-                    .to_string(),
-            ));
-        }
 
         let _ = ev_tx.send(AgentEvent::SessionReady {
             agent: AgentKind::DirectApi,
@@ -690,6 +668,7 @@ pub(crate) fn spawn_claude_api_session(
                 }
                 continue;
             };
+            let turn_start = messages.len();
             messages.push(json!({ "role": "user", "content": text }));
 
             let mut stop_reason = "MaxSteps".to_string();
@@ -699,7 +678,7 @@ pub(crate) fn spawn_claude_api_session(
                 let msg = match run_step(
                     &client,
                     &endpoint,
-                    api_key.as_deref(),
+                    Some(&api_key),
                     &body,
                     &ev_tx,
                     &mut cmd_rx,
@@ -736,8 +715,6 @@ pub(crate) fn spawn_claude_api_session(
 
                 match reason.as_str() {
                     "refusal" => {
-                        // The refused output is not kept; the history still ends on a user
-                        // message, so the next prompt continues the conversation.
                         let _ = ev_tx.send(AgentEvent::Error(refusal_message(
                             msg.stop_details.as_ref(),
                         )));
@@ -876,6 +853,10 @@ pub(crate) fn spawn_claude_api_session(
                 }
             }
 
+            // Do not resend a failed, refused or stopped prompt in the next request.
+            if stop_reason.is_empty() || stop_reason == "Cancelled" {
+                messages.truncate(turn_start);
+            }
             if !stop_reason.is_empty() {
                 let _ = ev_tx.send(AgentEvent::TurnCompleted { stop_reason });
             }

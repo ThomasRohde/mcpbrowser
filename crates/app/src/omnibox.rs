@@ -64,19 +64,19 @@ pub fn resolve_omnibox_input(raw: &str, engine: SearchEngine) -> String {
 
     // Never treat input containing whitespace as a bare hostname
     if !trimmed.contains(char::is_whitespace) {
-        if lower == "localhost"
-            || lower.starts_with("localhost:")
-            || lower.starts_with("localhost/")
-            || lower.starts_with("127.0.0.1")
-            || lower.starts_with("[::1]")
-            || is_ipv4_host(&lower)
+        // A query or fragment can follow the host directly. It belongs to the
+        // destination and must not be sent to a search provider.
+        let authority = lower.split(['/', '?', '#']).next().unwrap_or("");
+        let host_no_port = authority.split(':').next().unwrap_or("");
+        if host_no_port == "localhost"
+            || authority == "[::1]"
+            || authority.starts_with("[::1]:")
+            || is_ipv4_host(host_no_port)
         {
             return format!("http://{trimmed}");
         }
 
         // Check for domain-like host (contains '.', non-empty labels, plausible TLD)
-        let host_part = trimmed.split('/').next().unwrap_or("");
-        let host_no_port = host_part.split(':').next().unwrap_or("");
         if let Some((_, tld)) = host_no_port.rsplit_once('.') {
             if !host_no_port.starts_with('.')
                 && !host_no_port.contains("..")
@@ -91,10 +91,8 @@ pub fn resolve_omnibox_input(raw: &str, engine: SearchEngine) -> String {
     engine.search_url(trimmed)
 }
 
-fn is_ipv4_host(lower: &str) -> bool {
-    let host_part = lower.split('/').next().unwrap_or("");
-    let host_no_port = host_part.split(':').next().unwrap_or("");
-    let parts: Vec<&str> = host_no_port.split('.').collect();
+fn is_ipv4_host(host: &str) -> bool {
+    let parts: Vec<&str> = host.split('.').collect();
     parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
 }
 
@@ -118,6 +116,27 @@ fn url_encode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_and_fragment_without_a_path_stay_on_the_intended_host() {
+        for (address, scheme) in [
+            ("example.com?token=Secret#Details", "https"),
+            ("example.com#doc=Project01", "https"),
+            ("localhost?preview=1", "http"),
+            ("192.168.10.1#status", "http"),
+            ("[::1]:3000?x=1", "http"),
+            ("127.0.0.1.example.org?x=1", "https"),
+        ] {
+            assert_eq!(
+                resolve_omnibox_input(address, SearchEngine::Google),
+                format!("{scheme}://{address}")
+            );
+        }
+        assert_eq!(
+            resolve_omnibox_input("search?site=example.com", SearchEngine::Google),
+            SearchEngine::Google.search_url("search?site=example.com")
+        );
+    }
 
     #[test]
     fn omnibox_distinguishes_urls_localhost_and_search_queries() {

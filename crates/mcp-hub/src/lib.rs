@@ -124,7 +124,7 @@ impl Default for BrowserSnapshot {
 
 /// Commands dispatched from an MCP client or Direct LLM runner into the GPUI browser UI.
 pub enum McpCommand {
-    /// A client cancelled or timed out. Drop only cards whose receivers are gone.
+    /// A client cancelled or timed out. Retire only calls whose receivers are gone.
     PruneAbandonedApprovals,
     InvokePageTool {
         call_id: String,
@@ -350,9 +350,22 @@ impl McpHubHandle {
 
     /// Execute any exposed tool directly through the same router & HITL gate as MCP clients.
     pub async fn execute_tool_direct(&self, name: &str, args: Value) -> Result<String, String> {
-        execute_tool_shared(&self.shared, name, args)
+        // A stopped or disconnected in-process runner drops this future. Its
+        // session events may already be detached from the UI at that point.
+        struct OnCancel<'a>(Option<&'a mpsc::UnboundedSender<McpCommand>>);
+        impl Drop for OnCancel<'_> {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0 {
+                    let _ = tx.send(McpCommand::PruneAbandonedApprovals);
+                }
+            }
+        }
+        let mut on_cancel = OnCancel(Some(&self.shared.cmd_tx));
+        let result = execute_tool_shared(&self.shared, name, args)
             .await
-            .map(|result| result.text)
+            .map(|result| result.text);
+        on_cancel.0 = None;
+        result
     }
 }
 
@@ -2072,6 +2085,31 @@ mod tests {
         });
         let res = await_with_approval_timeout(&handle.shared, rx).await;
         assert_eq!(res.unwrap().unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn dropping_direct_page_call_retires_its_receiver_even_after_session_switch() {
+        let (handle, mut commands) = start_mcp_hub().await.unwrap();
+        handle.set_approval_timeout(None);
+        handle.update_snapshot(BrowserSnapshot {
+            active_tools: vec![serde_json::from_value(serde_json::json!({
+                "name": "lookup", "description": "test", "source": "imperativeDocument",
+                "inputSchema": {"type": "object"}
+            })).unwrap()],
+            ..Default::default()
+        });
+        let mut call = Box::pin(handle.execute_tool_direct("lookup", serde_json::json!({})));
+        let command = tokio::select! {
+            command = commands.recv() => command.unwrap(),
+            result = &mut call => panic!("unexpected early result {result:?}"),
+        };
+        let McpCommand::InvokePageTool { response_tx, .. } = command else {
+            panic!("expected page call");
+        };
+        assert!(!response_tx.is_closed());
+        drop(call);
+        assert!(response_tx.is_closed());
+        assert!(matches!(commands.try_recv(), Ok(McpCommand::PruneAbandonedApprovals)));
     }
 
     #[tokio::test]

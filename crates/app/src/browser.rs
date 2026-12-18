@@ -59,8 +59,6 @@ const CUSTOM_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// tells the agent to make smaller, faster calls.
 const SLOW_TOOL_NOTE_MS: u64 = 2_000;
 
-/// Height of the agent chips strip at the top of the right dock.
-const AGENT_CHIPS_HEIGHT: f32 = 44.0;
 /// Height of the page tools and trace drawer when it is expanded.
 const DRAWER_HEIGHT: f32 = 320.0;
 /// Height of the drawer header, which stays visible when the drawer is collapsed.
@@ -94,6 +92,7 @@ use crate::favicon_cache::{self, FaviconCache};
 use crate::favorites;
 use crate::tool_form::{self, Field, FieldKind};
 use crate::omnibox::{SearchEngine, resolve_omnibox_input};
+use crate::playground_server;
 use crate::report::WebMcpReport;
 use crate::settings::{APPROVAL_TIMEOUT_CHOICES, AppSettings, Bookmark, ThemePreset};
 use crate::storage::{
@@ -169,6 +168,7 @@ pub fn bind_browser_keys(cx: &mut App) {
         KeyBinding::new("ctrl-f", FindInPage, None),
         KeyBinding::new("ctrl-j", ToggleDownloads, None),
         KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl-shift-=", ZoomIn, None),
         KeyBinding::new("ctrl--", ZoomOut, None),
         KeyBinding::new("ctrl-0", ZoomReset, None),
         KeyBinding::new("ctrl-i", FocusAgentChat, None),
@@ -198,6 +198,7 @@ struct TabState {
     loading: bool,
     ready: bool,
     webview_created: bool,
+    creation_error: Option<String>,
     pinned: bool,
     is_inprivate: bool,
     zoom_factor: f64,
@@ -233,6 +234,7 @@ impl TabState {
             loading: !is_nt,
             ready: is_nt,
             webview_created: false,
+            creation_error: None,
             pinned: false,
             is_inprivate: false,
             zoom_factor: 1.0,
@@ -257,6 +259,75 @@ impl TabState {
         self.url == NEW_TAB_URL
     }
 
+    fn can_attach(&self) -> bool {
+        !self.is_inprivate && !self.is_new_tab()
+    }
+
+    fn can_inspect(&self) -> bool {
+        !self.is_new_tab() && self.webview_created && self.ready
+    }
+
+    fn accepts_bridge_document(&self, reported: &str) -> bool {
+        // Only WebView2 navigation events own the address and origin. In particular
+        // the bridge also runs on Chromium's internal network error document.
+        !self.is_new_tab()
+            && !reported.starts_with("chrome-error:")
+            && origin_from_url(reported) == origin_from_url(&self.url)
+    }
+
+    fn rescan_unavailable(&self) -> Option<&'static str> {
+        if self.is_new_tab() {
+            Some("Open a page before rescanning its tools")
+        } else if self.creation_error.is_some() {
+            Some("Reload this tab before rescanning its tools")
+        } else if self.loading || !self.ready {
+            Some("Wait for the page to load before rescanning its tools")
+        } else {
+            None
+        }
+    }
+
+    fn agent_starters(&self, can_compare: bool) -> Vec<(&'static str, &'static str)> {
+        if self.is_inprivate {
+            return Vec::new();
+        }
+        let mut prompts = Vec::new();
+        if self.can_attach() && !self.loading && self.creation_error.is_none() {
+            if self.tools.is_empty() {
+                prompts.push((
+                    "Summarize this page",
+                    "Use browser_read_page to read the active webpage and summarize the key takeaways concisely.",
+                ));
+                prompts.push((
+                    "Extract important links",
+                    "Use browser_extract_links on the active page and group the most useful links.",
+                ));
+            } else {
+                prompts.push((
+                    "Explain this page’s WebMCP tools",
+                    "Inspect the active webpage's WebMCP tools and explain what actions you can perform here.",
+                ));
+                prompts.push((
+                    "Summarize this page and its data",
+                    "Read the active webpage and summarize its key information in a clean table.",
+                ));
+                if self.tools.iter().any(ToolDescriptor::is_read_only) {
+                    prompts.push((
+                        "Run a read-only WebMCP query",
+                        "Use a read-only WebMCP tool on this page to retrieve the current data and summarize it.",
+                    ));
+                }
+            }
+        }
+        if can_compare && prompts.len() < 3 {
+            prompts.push((
+                "Compare my open tabs",
+                "List my open tabs with browser_list_tabs and compare what is open across them.",
+            ));
+        }
+        prompts
+    }
+
     fn discovery(&self) -> ToolDiscovery {
         ToolDiscovery {
             loading: self.loading,
@@ -277,6 +348,26 @@ impl TabState {
             && pack.use_custom(self.has_site_tools_control || !self.native_tools.is_empty())
     }
 
+    fn restore_retained_source(&mut self, source: Option<String>) -> bool {
+        let Some(url) = source.filter(|s| *s != self.url) else {
+            return false;
+        };
+        if self.is_new_tab() || !self.webview_created {
+            return false;
+        }
+        if url.is_empty() || url == "about:blank" {
+            // A download can be the very first navigation. Keep the controller alive for
+            // the transfer, but never replay the attachment on a session restore.
+            self.url = NEW_TAB_URL.to_string();
+            self.title = "New Tab".to_string();
+            self.origin.clear();
+        } else {
+            self.origin = origin_from_url(&url);
+            self.url = url;
+        }
+        true
+    }
+
     fn reset_tools(&mut self) {
         self.native_tools.clear();
         self.has_site_tools_control = false;
@@ -287,6 +378,32 @@ impl TabState {
     }
 }
 
+/// A pending first turn must not silently follow a tab switch or navigation
+/// during connection. Never hold a private URL or title in the queued message.
+#[derive(Debug, PartialEq, Eq)]
+struct PromptTargets {
+    active: Option<(TabId, String)>,
+    attached: Vec<(TabId, String)>,
+}
+
+impl PromptTargets {
+    fn capture(active: Option<&TabState>, tabs: &[TabState], attached: &[TabId]) -> Self {
+        Self {
+            active: active.filter(|t| !t.is_inprivate).map(|t| (t.id, t.url.clone())),
+            attached: attached.iter().filter_map(|id| {
+                tabs.iter().find(|t| t.id == *id && t.can_attach()).map(|t| (t.id, t.url.clone()))
+            }).collect(),
+        }
+    }
+}
+
+struct QueuedPrompt {
+    entry_id: usize,
+    text: String,
+    targets: PromptTargets,
+}
+
+/// The discriminants are direct child indices in `render_settings_panel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SettingsSection {
     Appearance,
@@ -299,11 +416,21 @@ enum SettingsSection {
     Updates,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ClosedTab {
     url: String,
     title: String,
     pinned: bool,
+}
+
+fn restore_tab_details(tabs: &mut [TabState], id: TabId, closed: ClosedTab) {
+    if let Some(tab) = tabs.iter_mut().find(|t| t.id == id) {
+        tab.pinned = closed.pinned;
+        if !closed.title.trim().is_empty() {
+            tab.title = closed.title;
+        }
+    }
+    tabs.sort_by_key(|t| !t.pinned);
 }
 
 #[derive(Debug, Clone)]
@@ -316,12 +443,70 @@ struct DownloadItem {
     state: DownloadState,
 }
 
-struct PendingCustomExec {
+/// Keep the latest 25 finished downloads without evicting an active transfer.
+fn trim_downloads(items: &mut Vec<DownloadItem>) {
+    let mut finished = 0;
+    items.retain(|item| {
+        if item.state == DownloadState::InProgress {
+            return true;
+        }
+        finished += 1;
+        finished <= 25
+    });
+}
+
+/// Both inspector and MCP calls belong to a specific tab and tool registration.
+/// A tab may have several concurrent MCP requests even though the runner shows one.
+struct PendingToolCall {
     call_id: String,
     tab_id: TabId,
-    tool_name: String,
+    tool: ToolDescriptor,
     started_at: std::time::Instant,
     response_tx: Option<oneshot::Sender<Result<ToolInvocationResult, String>>>,
+}
+
+impl PendingToolCall {
+    fn failure(&self, reason: &str) -> ToolInvocationResult {
+        failed_invocation(
+            self.call_id.clone(),
+            self.tool.name.clone(),
+            self.started_at.elapsed().as_millis() as u64,
+            reason.to_string(),
+        )
+    }
+
+    fn abandoned(&self) -> bool {
+        self.response_tx.as_ref().is_some_and(|tx| tx.is_closed())
+    }
+
+    fn matches(&self, tab_id: TabId, tool_name: &str) -> bool {
+        self.tab_id == tab_id && self.tool.name == tool_name
+    }
+
+    fn take_bridge_result(
+        pending: &mut HashMap<String, Self>,
+        tab_id: TabId,
+        result: &ToolInvocationResult,
+    ) -> Option<Self> {
+        let call = pending.get(&result.call_id)?;
+        if !call.matches(tab_id, &result.tool_name) {
+            return None;
+        }
+        pending.remove(&result.call_id)
+    }
+
+    fn bridge_ids_for_tab(pending: &HashMap<String, Self>, tab_id: TabId) -> Vec<String> {
+        pending.values()
+            .filter(|call| call.tab_id == tab_id)
+            .map(|call| call.call_id.clone())
+            .collect()
+    }
+}
+
+struct PendingCdpCall {
+    tab_id: TabId,
+    /// Only the inspector's explicit probe has no MCP recipient.
+    response_tx: Option<oneshot::Sender<Result<String, String>>>,
 }
 
 enum PendingApprovalAction {
@@ -372,9 +557,21 @@ struct PendingApproval {
     tool_name: String,
     origin: String,
     arguments: serde_json::Value,
-    /// Plain-language summary shown above the raw arguments (for example which favorites a delete removes).
-    preview: Option<String>,
+    /// What will change in the current Favorites list. Invalidated by any edit.
+    favorites_preview: Option<String>,
     action: PendingApprovalAction,
+}
+
+fn cancel_stale_favorites_previews(pending: &mut Vec<PendingApproval>) -> bool {
+    let before = pending.len();
+    for request in pending.extract_if(.., |r| r.favorites_preview.is_some()) {
+        if let PendingApprovalAction::WebMcp { response_tx, .. } = request.action {
+            let _ = response_tx.send(Err(
+                "Favorites changed while waiting for approval. Review the list and request the change again.".into(),
+            ));
+        }
+    }
+    pending.len() != before
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +591,26 @@ struct RunnerField {
     field: Field,
     control: FormControl,
     _edit: Option<Subscription>,
+}
+
+/// Kept only in memory while another tab is active. Preserve the controls and
+/// raw JSON, since an in-progress edit may not be valid tool arguments yet.
+struct RunnerDraft {
+    tool: ToolDescriptor,
+    mode: RunnerMode,
+    json: String,
+    fields: Vec<RunnerField>,
+    error: Option<String>,
+}
+
+impl RunnerDraft {
+    fn take_for(
+        drafts: &mut HashMap<TabId, Self>,
+        tab_id: TabId,
+        tool: &ToolDescriptor,
+    ) -> Option<Self> {
+        drafts.remove(&tab_id).filter(|draft| &draft.tool == tool)
+    }
 }
 
 impl RunnerField {
@@ -481,6 +698,9 @@ const OMNIBOX_SUGGESTION_LIMIT: usize = 8;
 #[derive(Debug, Default)]
 struct OmniboxDropdown {
     open: bool,
+    /// An in-page URL change should not overwrite an address the user is typing.
+    editing: bool,
+    deferred_url_change: bool,
     /// The text the user typed, without the inline completion.
     typed: String,
     suggestions: Vec<UrlSuggestion>,
@@ -491,6 +711,24 @@ struct OmniboxDropdown {
     last_edit_inserted: bool,
     /// The pointer is over the dropdown, which is outside the address bar's bounds.
     pointer_inside: bool,
+}
+
+impl OmniboxDropdown {
+    fn submit_target(&self, raw: &str) -> String {
+        if let Some(inline) = &self.inline {
+            if inline.text == raw {
+                return inline.url.clone();
+            }
+        }
+        // Arrow selection already puts the full URL in the input. Always honor
+        // the displayed text, even if a stale selection survived a focus change.
+        raw.to_string()
+    }
+
+    fn defer_url_change(&mut self) -> bool {
+        self.deferred_url_change = self.editing;
+        self.editing
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -533,6 +771,20 @@ struct PersistedChats {
 }
 
 impl PersistedChats {
+    fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        storage::write_profile_file(path, serde_json::to_vec(self)?)
+    }
+
+    fn clear_archive(
+        path: &std::path::Path,
+        active_entries: &[ChatEntry],
+        history: &mut Vec<SavedChatSession>,
+    ) -> std::io::Result<()> {
+        Self { active_entries: active_entries.to_vec(), history: Vec::new() }.save(path)?;
+        history.clear();
+        Ok(())
+    }
+
     fn load(path: &std::path::Path) -> Self {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
@@ -576,6 +828,8 @@ enum ChatEntry {
     ToolCall {
         id: usize,
         tool_call_id: String,
+        // A live request ID is only meaningful in its originating process.
+        #[serde(skip)]
         bridge_call_id: Option<String>,
         title: String,
         raw_tool_name: String,
@@ -591,6 +845,23 @@ enum ChatEntry {
     },
 }
 
+/// A transcript can outlive a session or even the browser process. A pending
+/// card must no longer accept a same-name call once the turn has ended.
+fn interrupt_pending_cards(entries: &mut [ChatEntry]) -> bool {
+    let mut changed = false;
+    for entry in entries {
+        if let ChatEntry::ToolCall { status, ok, bridge_call_id, .. } = entry {
+            if ok.is_none() && matches!(status.as_str(), "Running" | "Pending" | "InProgress") {
+                *status = "Interrupted".into();
+                *ok = Some(false);
+                *bridge_call_id = None;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 pub struct BrowserApp {
     playground_url: String,
     /// Base URL of the separate loopback server for the Favorites page (its own origin).
@@ -602,6 +873,7 @@ pub struct BrowserApp {
 
     profile_name: String,
     settings_path: PathBuf,
+    settings_save_failed: bool,
     history_path: PathBuf,
     session_path: PathBuf,
     chats_path: PathBuf,
@@ -626,10 +898,13 @@ pub struct BrowserApp {
     tabs: Vec<TabState>,
     active_tab_id: TabId,
     next_tab_id: u64,
+    tab_strip_scroll: ScrollHandle,
+    last_tab_layout: Option<(usize, usize, Pixels)>,
 
     url_input: Entity<InputState>,
     start_search_input: Entity<InputState>,
     find_input: Entity<InputState>,
+    _find_subscription: Subscription,
     find_bar_open: bool,
     downloads: Vec<DownloadItem>,
     downloads_open: bool,
@@ -642,6 +917,8 @@ pub struct BrowserApp {
     direct_url_input: Entity<InputState>,
     direct_model_input: Entity<InputState>,
     direct_key_input: Entity<InputState>,
+    direct_key_url: String,
+    direct_session_config: Option<agent_host::DirectApiConfig>,
     cookie_paste_input: Entity<TextareaState>,
     skill_editor_input: Entity<TextareaState>,
     site_skill_editor_input: Entity<TextareaState>,
@@ -663,13 +940,13 @@ pub struct BrowserApp {
     drawer_tab: DrawerTab,
     traces: Vec<TraceEvent>,
     report_notice: Option<String>,
-    last_action_summary: Option<String>,
-    status_toast: Option<(String, bool)>,
+    status_toast: Option<(TabId, String, bool)>,
+    status_toast_timer: Option<Task<()>>,
 
     // MCP <-> WebView2 bridge routing & HITL
-    pending_mcp_calls: HashMap<String, oneshot::Sender<Result<ToolInvocationResult, String>>>,
-    pending_cdp_calls: HashMap<String, oneshot::Sender<Result<String, String>>>,
-    pending_custom_execs: HashMap<String, PendingCustomExec>,
+    pending_bridge_calls: HashMap<String, PendingToolCall>,
+    pending_cdp_calls: HashMap<String, PendingCdpCall>,
+    pending_custom_execs: HashMap<String, PendingToolCall>,
     /// Custom tools that hit the timeout but whose `Runtime.evaluate` has not settled yet.
     /// `Runtime.terminateExecution` cannot cancel pending timers or awaits, so the tab stays
     /// busy until the late reply arrives or the tab navigates. Maps request id to tab.
@@ -691,7 +968,7 @@ pub struct BrowserApp {
     remember_session_pickers: bool,
     agent_permissions: Vec<(Uuid, String, oneshot::Sender<bool>)>,
     agent_busy: bool,
-    queued_prompt: Option<(usize, String)>,
+    queued_prompt: Option<QueuedPrompt>,
     last_user_prompt: Option<String>,
     chat_entries: Vec<ChatEntry>,
     chat_history: Vec<SavedChatSession>,
@@ -703,6 +980,7 @@ pub struct BrowserApp {
     runner_mode: RunnerMode,
     form_fields: Vec<RunnerField>,
     runner_error: Option<String>,
+    runner_drafts: HashMap<TabId, RunnerDraft>,
 
     // Tools inspector disclosure state
     tool_runner_collapsed: bool,
@@ -710,6 +988,7 @@ pub struct BrowserApp {
     tool_code_open: bool,
     site_skill_preview_open: bool,
     open_settings_sections: HashSet<SettingsSection>,
+    settings_scroll: ScrollHandle,
 
     // GitHub Releases Auto-Updater state
     update_tx: mpsc::UnboundedSender<UpdateEvent>,
@@ -737,7 +1016,11 @@ pub struct BrowserApp {
 
 const CANVAS_URL: &str = "https://thomasrohde.github.io/mcpbrowser/canvas/";
 
-fn startup_tabs(saved: SavedSession, favorites_base_url: &str) -> (Vec<TabState>, usize) {
+fn startup_tabs(
+    saved: SavedSession,
+    favorites_base_url: &str,
+    playground_url: &str,
+) -> (Vec<TabState>, usize) {
     let mut tabs = Vec::new();
     let mut active = 0;
     for (index, saved_tab) in saved.tabs.into_iter().enumerate() {
@@ -747,8 +1030,9 @@ fn startup_tabs(saved: SavedSession, favorites_base_url: &str) -> (Vec<TabState>
         if index == saved.active_index {
             active = tabs.len();
         }
-        // The Favorites page is saved by alias because the local port changes per run.
+        // Built-in pages are saved by alias because their local ports change per run.
         let url = favorites::resolve_alias(&saved_tab.url, favorites_base_url)
+            .or_else(|| playground_server::resolve_alias(&saved_tab.url, playground_url))
             .unwrap_or(saved_tab.url);
         let mut tab = TabState::new(TabId(tabs.len() as u64 + 1), url);
         if !saved_tab.title.trim().is_empty() {
@@ -770,8 +1054,24 @@ fn startup_tabs(saved: SavedSession, favorites_base_url: &str) -> (Vec<TabState>
     (tabs, active)
 }
 
+/// A queued event can arrive after the source tab closes. Missing tabs must
+/// never implicitly become regular tabs, either for new windows or diagnostics.
+fn tab_is_inprivate(tabs: &[TabState], id: TabId) -> Option<bool> {
+    tabs.iter().find(|t| t.id == id).map(|t| t.is_inprivate)
+}
+
+fn record_tab_trace(tabs: &[TabState], traces: &mut Vec<TraceEvent>, event: TraceEvent) {
+    // Reports include this shared trace even after switching or closing tabs.
+    if tab_is_inprivate(tabs, event.tab_id) == Some(false) {
+        traces.insert(0, event);
+        traces.truncate(250);
+    }
+}
+
 impl BrowserApp {
     pub fn new(
+        profile_name: String,
+        settings: AppSettings,
         playground_url: String,
         favorites_base_url: String,
         runtime: Arc<tokio::runtime::Runtime>,
@@ -780,19 +1080,7 @@ impl BrowserApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let default_settings_path = AppSettings::default_path();
-        let default_settings = AppSettings::load_from(&default_settings_path);
-        let profile_name = if default_settings.active_profile.trim().is_empty() {
-            "Default".to_string()
-        } else {
-            default_settings.active_profile.clone()
-        };
         let settings_path = storage::settings_path_for_profile(&profile_name);
-        let settings = if profile_name == "Default" {
-            default_settings
-        } else {
-            AppSettings::load_from(&settings_path)
-        };
         let history_path = storage::history_path_for_profile(&profile_name);
         let session_path = storage::session_path_for_profile(&profile_name);
         let chats_path = storage::chats_path_for_profile(&profile_name);
@@ -810,7 +1098,8 @@ impl BrowserApp {
         }
         let custom_skill_text = CustomToolSkillStore::load_or_seed(&skill_path);
         let persisted_store = PersistedChats::load(&chats_path);
-        let persisted_active_chat = persisted_store.active_entries;
+        let mut persisted_active_chat = persisted_store.active_entries;
+        interrupt_pending_cards(&mut persisted_active_chat);
         let persisted_chats = persisted_store.history;
         let next_session_id = persisted_chats
             .iter()
@@ -847,9 +1136,7 @@ impl BrowserApp {
                 ))
         });
 
-        let find_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Find in page...")
-        });
+        let (find_input, find_sub) = Self::new_find_input(window, cx);
 
         let args_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -860,12 +1147,15 @@ impl BrowserApp {
         let prompt_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .submit_on_enter(true)
-                .placeholder("Ask anything about this page...")
+                .placeholder("Ask the agent…")
         });
         let initial_chat_count = persisted_active_chat.len();
         let chat_scroller = cx.new(|cx| MessageScrollerState::new(initial_chat_count, cx));
         let command_state = cx.new(|cx| CommandState::new(window, cx));
         let root_focus = cx.focus_handle();
+        // Keyboard shortcuts need a mounted dispatch target even before the
+        // first click and after a transient text field leaves the view tree.
+        root_focus.focus(window, cx);
         let app_logo = Arc::new(gpui_kit::Image::from_bytes(
             gpui_kit::ImageFormat::Png,
             include_bytes!("../../../assets/mcpbrowser-logo.png").to_vec(),
@@ -910,8 +1200,16 @@ impl BrowserApp {
         let direct_key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("Optional (falls back to ANTHROPIC_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY)")
+                .placeholder("Optional for local servers")
                 .default_value(settings.direct_api.api_key.clone())
+        });
+
+        let direct_key_url = settings.direct_api.base_url.clone();
+        let direct_url_sub = cx.subscribe_in(&direct_url_input, window, |this, input, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                let url = input.read(cx).value().to_string();
+                this.clear_key_on_provider_change(&url, window, cx);
+            }
         });
 
         let cookie_paste_input = cx.new(|cx| {
@@ -933,11 +1231,17 @@ impl BrowserApp {
             match event {
                 InputEvent::PressEnter { .. } => {
                     let raw = state.read(cx).value().to_string();
-                    let target = this.omnibox_submit_target(&raw);
+                    let target = this.omnibox.submit_target(&raw);
                     this.navigate_active_to(&target, window, cx);
                 }
                 InputEvent::Change => this.on_url_input_changed(window, cx),
-                InputEvent::Blur => this.close_omnibox_dropdown(cx),
+                InputEvent::Blur => {
+                    this.close_omnibox_dropdown(cx);
+                    this.omnibox.editing = false;
+                    if this.omnibox.deferred_url_change {
+                        this.reset_address_for_active_tab(window, cx);
+                    }
+                }
                 InputEvent::Focus => {}
             }
         });
@@ -964,12 +1268,6 @@ impl BrowserApp {
             },
         );
 
-        let find_sub = cx.subscribe_in(&find_input, window, |this, _, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.run_find_in_page(false, cx);
-            }
-        });
-
         let args_sub = cx.subscribe(&args_input, |this, _, event, cx| {
             this.on_runner_edit(event, cx);
         });
@@ -988,7 +1286,8 @@ impl BrowserApp {
         } else {
             SavedSession::default()
         };
-        let (mut initial_tabs, active_tab_index) = startup_tabs(saved, &favorites_base_url);
+        let (mut initial_tabs, active_tab_index) =
+            startup_tabs(saved, &favorites_base_url, &playground_url);
         let next_tab_id = initial_tabs.len() as u64 + 1;
 
         let active_tab_id = initial_tabs[active_tab_index].id;
@@ -1091,6 +1390,7 @@ impl BrowserApp {
             app_logo,
             profile_name,
             settings_path,
+            settings_save_failed: false,
             history_path,
             session_path,
             chats_path,
@@ -1112,9 +1412,12 @@ impl BrowserApp {
             tabs: initial_tabs,
             active_tab_id,
             next_tab_id,
+            tab_strip_scroll: ScrollHandle::new(),
+            last_tab_layout: None,
             url_input,
             start_search_input,
             find_input,
+            _find_subscription: find_sub,
             find_bar_open: false,
             downloads: Vec::new(),
             downloads_open: false,
@@ -1127,6 +1430,8 @@ impl BrowserApp {
             direct_url_input,
             direct_model_input,
             direct_key_input,
+            direct_key_url,
+            direct_session_config: None,
             cookie_paste_input,
             skill_editor_input,
             site_skill_editor_input,
@@ -1139,10 +1444,10 @@ impl BrowserApp {
             command_palette_open: false,
             omnibox: OmniboxDropdown::default(),
             _subscriptions: vec![
+                direct_url_sub,
                 url_sub,
                 url_edits_sub,
                 start_search_sub,
-                find_sub,
                 args_sub,
                 prompt_sub,
                 window_bounds_sub,
@@ -1161,9 +1466,9 @@ impl BrowserApp {
             drawer_tab: DrawerTab::Tools,
             traces: Vec::new(),
             report_notice: None,
-            last_action_summary: None,
             status_toast: None,
-            pending_mcp_calls: HashMap::new(),
+            status_toast_timer: None,
+            pending_bridge_calls: HashMap::new(),
             pending_cdp_calls: HashMap::new(),
             pending_custom_execs: HashMap::new(),
             expired_custom_execs: HashMap::new(),
@@ -1190,10 +1495,12 @@ impl BrowserApp {
             runner_mode: RunnerMode::Form,
             form_fields: Vec::new(),
             runner_error: None,
+            runner_drafts: HashMap::new(),
             tool_runner_collapsed: false,
             tool_schema_open: false,
             tool_code_open: false,
             site_skill_preview_open: false,
+            settings_scroll: ScrollHandle::new(),
             open_settings_sections: HashSet::from([
                 SettingsSection::Appearance,
                 SettingsSection::General,
@@ -1234,8 +1541,16 @@ impl BrowserApp {
         app
     }
 
-    fn save_settings(&self) {
-        self.settings.save_to(&self.settings_path);
+    fn save_settings(&mut self) -> bool {
+        self.settings_save_failed = match self.settings.save_to(&self.settings_path) {
+            Ok(()) => false,
+            Err(error) => {
+                tracing::warn!(%error, "Settings could not be saved");
+                self.settings_saved_notice = None;
+                true
+            }
+        };
+        !self.settings_save_failed
     }
 
     fn set_approval_timeout_secs(&mut self, secs: u64, cx: &mut Context<Self>) {
@@ -1632,6 +1947,7 @@ impl BrowserApp {
         self.inspector_open = true;
         self.settings_sheet_open = true;
         self.open_settings_sections.insert(section);
+        self.settings_scroll.scroll_to_top_of_item(section as usize);
         cx.notify();
     }
 
@@ -1670,22 +1986,33 @@ impl BrowserApp {
 
     fn save_chat_history(&mut self) {
         self.chat_save_scheduled = false;
-        if let Some(parent) = self.chats_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let store = PersistedChats {
             active_entries: self.chat_entries.clone(),
             history: self.chat_history.clone(),
         };
-        if let Ok(json) = serde_json::to_string(&store) {
-            let _ = std::fs::write(&self.chats_path, json);
+        if let Err(error) = store.save(&self.chats_path) {
+            tracing::warn!(%error, "Chat history could not be saved");
         }
+    }
+
+    fn clear_archived_chats(&mut self, cx: &mut Context<Self>) {
+        match PersistedChats::clear_archive(&self.chats_path, &self.chat_entries, &mut self.chat_history) {
+            Ok(()) => {
+                self.chat_save_scheduled = false;
+                self.set_status_toast("Cleared saved chats. Current chat kept.", false, cx);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Could not clear saved chats");
+                self.set_status_toast("Could not clear saved chats. Check profile access and retry.", true, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn toggle_attached_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
         if let Some(pos) = self.attached_tab_ids.iter().position(|id| *id == tab_id) {
             self.attached_tab_ids.remove(pos);
-        } else {
+        } else if self.tabs.iter().any(|t| t.id == tab_id && t.can_attach()) {
             self.attached_tab_ids.push(tab_id);
         }
         cx.notify();
@@ -1695,6 +2022,7 @@ impl BrowserApp {
         if self.chat_entries.is_empty() {
             return;
         }
+        interrupt_pending_cards(&mut self.chat_entries);
         let title = self
             .chat_entries
             .iter()
@@ -1721,6 +2049,7 @@ impl BrowserApp {
     }
 
     fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.attached_tab_ids.clear();
         let had_messages = !self.chat_entries.is_empty();
         self.archive_current_chat();
         self.expanded_tool_calls.clear();
@@ -1752,6 +2081,7 @@ impl BrowserApp {
             return;
         };
         let mut restored = self.chat_history.remove(pos);
+        interrupt_pending_cards(&mut restored.entries);
         let fallback_agent = restored.agent.short_label().to_string();
         for entry in &mut restored.entries {
             if let ChatEntry::Assistant { agent_name, .. } = entry {
@@ -1769,18 +2099,21 @@ impl BrowserApp {
         self.chat_scroller.update(cx, |scroller, cx| {
             scroller.reset(len, cx);
         });
+        // Even two chats with the same agent have distinct conversation state.
+        // Retire the old generation before it can append late replies here.
+        let was_connected = self.agent_session.is_some();
+        self.teardown_agent_session("Cancelled because you restored a different chat");
+        self.attached_tab_ids.clear();
         if restored.agent != self.settings.selected_agent {
-            let was_connected = self.agent_session.is_some();
-            self.teardown_agent_session("Cancelled because you restored a chat from another agent");
             self.settings.selected_agent = restored.agent;
             self.agent_selectors = self.settings.cached_agent_selectors();
             self.save_settings();
-            if was_connected {
-                self.connect_agent(window, cx);
-            }
+        }
+        if was_connected {
+            self.connect_agent(window, cx);
         }
         self.save_chat_history();
-        self.set_status_toast(format!("Restored chat · {}", restored.title), false, cx);
+        self.set_status_toast("Chat history restored. The agent starts with a fresh session.", false, cx);
     }
 
     fn toggle_tool_call_expanded(&mut self, entry_id: usize, row_ix: usize, cx: &mut Context<Self>) {
@@ -1824,6 +2157,39 @@ impl BrowserApp {
         }
     }
 
+    fn release_runner_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // A saved draft keeps its editors alive outside the focus tree. Leaving
+        // focus on one of them also disconnects browser shortcuts from the root.
+        let focused = self.args_input.read(cx).focus_handle(cx).contains_focused(window, cx)
+            || self.form_fields.iter().any(|entry| match &entry.control {
+                FormControl::Input(editor) => editor.read(cx).focus_handle(cx).contains_focused(window, cx),
+                FormControl::Multiline(editor) => editor.read(cx).focus_handle(cx).contains_focused(window, cx),
+                _ => false,
+            });
+        if focused {
+            self.root_focus.focus(window, cx);
+        }
+    }
+
+    fn save_runner_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_runner_focus(window, cx);
+        let Some(tool) = self.active_tab().and_then(|tab| {
+            let name = tab.selected_tool.as_ref()?;
+            tab.tools.iter().find(|tool| &tool.name == name).cloned()
+        }) else {
+            self.form_fields.clear();
+            self.runner_error = None;
+            return;
+        };
+        self.runner_drafts.insert(self.active_tab_id, RunnerDraft {
+            tool,
+            mode: self.runner_mode,
+            json: self.args_input.read(cx).value().to_string(),
+            fields: std::mem::take(&mut self.form_fields),
+            error: self.runner_error.take(),
+        });
+    }
+
     fn set_tool_arguments(
         &mut self,
         tool: &ToolDescriptor,
@@ -1831,6 +2197,7 @@ impl BrowserApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.release_runner_focus(window, cx);
         self.runner_error = None;
         self.write_json_arguments(args, window, cx);
         let fields = tool_form::fields(&tool.input_schema, args);
@@ -1982,9 +2349,11 @@ impl BrowserApp {
         }
     }
 
-    fn stop_agent_turn(&mut self, cx: &mut Context<Self>) {
+    fn stop_agent_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.agent_permissions.clear();
-        if self.queued_prompt.take().is_some() {
+        if self.queued_prompt.is_some() {
+            let text = self.recover_queued_prompt("Stopped while connecting.".into(), window, cx);
+            self.set_status_toast(text, false, cx);
             self.agent_busy = false;
         } else if let Some(handle) = &self.agent_session {
             handle.cancel_turn();
@@ -2002,6 +2371,14 @@ impl BrowserApp {
             input.focus(window, cx);
             input.select_all(window, cx);
         });
+    }
+
+    fn toggle_side_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspector_open = !self.inspector_open;
+        if !self.inspector_open {
+            self.root_focus.focus(window, cx);
+        }
+        cx.notify();
     }
 
     fn focus_agent_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2044,26 +2421,41 @@ impl BrowserApp {
     }
 
     fn set_status_toast(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
-        self.status_toast = Some((msg.into(), is_error));
+        self.status_toast = Some((self.active_tab_id, msg.into(), is_error));
+        // Replacing a GPUI task cancels it, so an old timeout cannot hide a new message.
+        self.status_toast_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(if is_error { 9 } else { 4 }))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.status_toast = None;
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
     fn is_url_bookmarked(&self, url: &str) -> bool {
+        let url = playground_server::persistent_url(url, &self.playground_url);
         self.settings.bookmarks.iter().any(|b| b.url == url)
     }
 
+    fn can_bookmark(&self, tab: &TabState) -> bool {
+        !matches!(tab.url.trim(), "" | "about:blank" | NEW_TAB_URL) && !self.is_favorites_tab(tab)
+    }
+
     fn toggle_bookmark_active(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab().cloned() else {
+        let Some(tab) = self.active_tab().filter(|tab| self.can_bookmark(tab)).cloned() else {
             return;
         };
-        let url = tab.url.trim().to_string();
-        if url.is_empty() || url == "about:blank" || url == NEW_TAB_URL || self.is_favorites_tab(&tab)
-        {
-            return;
-        }
+        let url = playground_server::persistent_url(tab.url.trim(), &self.playground_url).to_string();
         if let Some(pos) = self.settings.bookmarks.iter().position(|b| b.url == url) {
             let removed = self.settings.bookmarks.remove(pos);
-            self.save_settings();
+            if !self.save_settings() {
+                self.settings.bookmarks.insert(pos, removed);
+                cx.notify();
+                return;
+            }
             self.favorites_changed_elsewhere(cx);
             self.set_status_toast(format!("Removed bookmark · {}", removed.title), false, cx);
         } else {
@@ -2075,7 +2467,11 @@ impl BrowserApp {
             self.settings
                 .bookmarks
                 .push(Bookmark::new(title.clone(), url, None, true));
-            self.save_settings();
+            if !self.save_settings() {
+                self.settings.bookmarks.pop();
+                cx.notify();
+                return;
+            }
             self.favorites_changed_elsewhere(cx);
             self.set_status_toast(format!("Bookmarked · {title}"), false, cx);
         }
@@ -2110,7 +2506,7 @@ impl BrowserApp {
                     url: if self.is_favorites_tab(t) {
                         favorites::FAVORITES_ALIAS.to_string()
                     } else {
-                        t.url.clone()
+                        playground_server::persistent_url(&t.url, &self.playground_url).to_string()
                     },
                     title: t.title.clone(),
                     pinned: t.pinned,
@@ -2121,19 +2517,25 @@ impl BrowserApp {
         session.save(&self.session_path);
     }
 
-    fn sync_url_input_for_tab(&self, tab: &TabState, window: &mut Window, cx: &mut Context<Self>) {
-        let display = if tab.is_new_tab() {
-            String::new()
-        } else {
-            tab.url.clone()
-        };
+    fn reset_address_for_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.omnibox = OmniboxDropdown::default();
+        let display = self.active_tab()
+            .filter(|tab| !tab.is_new_tab())
+            .map(|tab| tab.url.clone())
+            .unwrap_or_default();
         self.url_input.update(cx, |s, cx| {
             s.set_value(display, window, cx);
         });
     }
 
-    fn set_search_engine(&mut self, engine: SearchEngine, cx: &mut Context<Self>) {
+    fn set_search_engine(&mut self, engine: SearchEngine, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.search_engine = engine;
+        self.url_input.update(cx, |s, cx| {
+            s.set_placeholder(format!("Search with {} or enter address", engine.label()), window, cx);
+        });
+        self.start_search_input.update(cx, |s, cx| {
+            s.set_placeholder(format!("Search with {} or enter a URL...", engine.label()), window, cx);
+        });
         self.save_settings();
         self.set_status_toast(format!("Search engine -> {}", engine.label()), false, cx);
     }
@@ -2143,15 +2545,24 @@ impl BrowserApp {
             self.set_status_toast("No recently closed tabs", false, cx);
             return;
         };
-        let url = closed.url.clone();
-        self.open_new_tab(url, window, cx);
-        if let Some(tab) = self.active_tab_mut() {
-            tab.pinned = closed.pinned;
-            if !closed.title.trim().is_empty() {
-                tab.title = closed.title;
-            }
+        self.restore_closed_tab(closed, false, window, cx);
+    }
+
+    fn restore_closed_tab(
+        &mut self,
+        closed: ClosedTab,
+        reuse_search: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if reuse_search && self.active_tab().is_some_and(|t| t.is_new_tab() && !t.pinned) {
+            self.navigate_active_to(&closed.url, window, cx);
+        } else {
+            self.open_new_tab(closed.url.clone(), window, cx);
         }
+        restore_tab_details(&mut self.tabs, self.active_tab_id, closed);
         self.save_session();
+        self.sync_mcp_hub();
         cx.notify();
     }
 
@@ -2174,11 +2585,12 @@ impl BrowserApp {
         cx.notify();
     }
 
-    fn close_command_palette(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.command_palette_open {
             return;
         }
         self.command_palette_open = false;
+        self.root_focus.focus(window, cx);
         self.sync_viewport_visibility();
         cx.notify();
     }
@@ -2215,12 +2627,11 @@ impl BrowserApp {
                 cx.notify();
             }
             PaletteAction::SetSearchEngine(engine) => {
-                self.set_search_engine(engine, cx);
+                self.set_search_engine(engine, window, cx);
             }
             PaletteAction::ToggleTheme => self.toggle_theme(window, cx),
             PaletteAction::ToggleDock => {
-                self.inspector_open = !self.inspector_open;
-                cx.notify();
+                self.toggle_side_dock(window, cx);
             }
             PaletteAction::ToggleBookmarksBar => {
                 self.settings.show_bookmarks_bar = !self.settings.show_bookmarks_bar;
@@ -2264,18 +2675,13 @@ impl BrowserApp {
                 self.open_settings_section(SettingsSection::Updates, cx);
                 self.trigger_update_check(true, cx);
             }
-            PaletteAction::RescanTools => {
-                self.refresh_active_tools(cx);
-                self.set_status_toast("Rescanned page WebMCP tools", false, cx);
-            }
+            PaletteAction::RescanTools => self.refresh_active_tools(cx),
             PaletteAction::RunCdpProbe => {
                 self.open_settings_section(SettingsSection::WebMcp, cx);
                 self.run_cdp_webmcp_probe(cx);
             }
             PaletteAction::OpenDevTools => {
-                if let Some(host) = &self.webview_host {
-                    host.open_devtools(self.active_tab_id);
-                }
+                self.handle_shortcut(BrowserShortcut::OpenDevTools, window, cx);
             }
             PaletteAction::ExportMarkdown => self.export_report(false, cx),
             PaletteAction::ExportJson => self.export_report(true, cx),
@@ -2290,7 +2696,7 @@ impl BrowserApp {
             return;
         }
         if self.find_bar_open {
-            self.close_find_bar(cx);
+            self.close_find_bar(window, cx);
             return;
         }
         if self.downloads_open {
@@ -2299,12 +2705,13 @@ impl BrowserApp {
             return;
         }
         if self.settings_sheet_open {
+            self.root_focus.focus(window, cx);
             self.settings_sheet_open = false;
             cx.notify();
             return;
         }
         if self.agent_busy {
-            self.stop_agent_turn(cx);
+            self.stop_agent_turn(window, cx);
         }
     }
 
@@ -2344,7 +2751,13 @@ impl BrowserApp {
                 }
             }
             BrowserShortcut::Reload => {
-                if let Some(host) = &self.webview_host {
+                if self.active_tab_is_new_tab() {
+                    return;
+                }
+                if let Some(tab) = self.active_tab().filter(|t| t.creation_error.is_some()) {
+                    let url = tab.url.clone();
+                    self.navigate_active_to(&url, window, cx);
+                } else if let Some(host) = &self.webview_host {
                     host.reload(active_id);
                 }
             }
@@ -2368,8 +2781,7 @@ impl BrowserApp {
                 cx.notify();
             }
             BrowserShortcut::ToggleDock => {
-                self.inspector_open = !self.inspector_open;
-                cx.notify();
+                self.toggle_side_dock(window, cx);
             }
             BrowserShortcut::ToggleBookmarksBar => {
                 self.settings.show_bookmarks_bar = !self.settings.show_bookmarks_bar;
@@ -2377,6 +2789,9 @@ impl BrowserApp {
                 cx.notify();
             }
             BrowserShortcut::OpenDevTools => {
+                if !self.active_tab().is_some_and(TabState::can_inspect) {
+                    return;
+                }
                 if let Some(host) = &self.webview_host {
                     host.open_devtools(active_id);
                 }
@@ -2385,27 +2800,7 @@ impl BrowserApp {
     }
 
     fn open_inprivate_tab(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        let tab_id = TabId(self.next_tab_id);
-        self.next_tab_id += 1;
-        let resolved = self.resolve_url(&url);
-        let mut tab = TabState::new(tab_id, resolved.clone());
-        tab.is_inprivate = true;
-        tab.webview_created = true;
-
-        if let Some(host) = &self.webview_host {
-            host.create_tab_with_options(tab_id, resolved.clone(), true);
-            host.set_active_tab(tab_id);
-        }
-
-        self.tabs.push(tab);
-        self.active_tab_id = tab_id;
-        self.url_input.update(cx, |s, cx| {
-            s.set_value(resolved.clone(), window, cx);
-        });
-        self.sync_viewport_visibility();
-        self.sync_mcp_hub();
-        self.set_status_toast("Opened InPrivate tab (no history or cookies saved)", false, cx);
-        cx.notify();
+        self.open_tab(url, true, window, cx);
     }
 
     fn toggle_tab_mute(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
@@ -2436,17 +2831,8 @@ impl BrowserApp {
     }
 
     fn duplicate_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((url, is_inprivate)) = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .map(|t| (t.url.clone(), t.is_inprivate))
-        {
-            if is_inprivate {
-                self.open_inprivate_tab(url, window, cx);
-            } else {
-                self.open_new_tab(url, window, cx);
-            }
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+            self.open_tab(tab.url.clone(), tab.is_inprivate, window, cx);
         }
     }
 
@@ -2487,6 +2873,30 @@ impl BrowserApp {
         self.set_status_toast(format!("Zoom {}%", (next_zoom * 100.0).round() as i32), false, cx);
     }
 
+    fn new_find_input(window: &mut Window, cx: &mut Context<Self>) -> (Entity<InputState>, Subscription) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in page..."));
+        let subscription = cx.subscribe(&input, |this, _, event, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.run_find_in_page(false, cx);
+            }
+        });
+        (input, subscription)
+    }
+
+    fn leave_tab_context(&mut self, next_private: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.start_search_input.read(cx).focus_handle(cx).contains_focused(window, cx) {
+            self.root_focus.focus(window, cx);
+        }
+        if self.find_bar_open {
+            self.close_find_bar(window, cx);
+        }
+        if next_private || self.active_tab().is_some_and(|tab| tab.is_inprivate) {
+            // Replace the editor as well as its visible value so Ctrl+Z cannot
+            // resurrect a private query after switching, including after Escape.
+            (self.find_input, self._find_subscription) = Self::new_find_input(window, cx);
+        }
+    }
+
     fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab_is_new_tab() {
             return;
@@ -2506,8 +2916,9 @@ impl BrowserApp {
         cx.notify();
     }
 
-    fn close_find_bar(&mut self, cx: &mut Context<Self>) {
+    fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find_bar_open = false;
+        self.root_focus.focus(window, cx);
         if let Some(host) = &self.webview_host {
             host.execute_script(self.active_tab_id, "window.getSelection && window.getSelection().removeAllRanges();");
         }
@@ -2532,13 +2943,19 @@ impl BrowserApp {
         if clean.is_empty() {
             return;
         }
-        let _ = std::fs::create_dir_all(storage::profile_dir(&clean));
         let default_path = AppSettings::default_path();
         let mut root_settings = AppSettings::load_from(&default_path);
         root_settings.active_profile = clean.clone();
-        root_settings.save_to(&default_path);
-        self.settings.active_profile = clean.clone();
-        self.save_settings();
+        if let Err(error) = std::fs::create_dir_all(storage::profile_dir(&clean))
+            .and_then(|_| root_settings.save_to(&default_path))
+        {
+            self.set_status_toast(format!("Couldn't select {clean}: {error}"), true, cx);
+            return;
+        }
+        // Keep the live Default settings in sync with the startup choice.
+        if self.settings_path == default_path {
+            self.settings.active_profile = clean.clone();
+        }
         self.set_status_toast(
             format!("Profile '{clean}' selected — restart mcpbrowser to switch WebView2 session"),
             false,
@@ -2763,15 +3180,17 @@ impl BrowserApp {
         summary: impl Into<String>,
         detail: Option<serde_json::Value>,
     ) {
-        self.traces
-            .insert(0, TraceEvent::new(tab_id, kind, summary, detail));
-        if self.traces.len() > 250 {
-            self.traces.truncate(250);
-        }
+        record_tab_trace(
+            &self.tabs,
+            &mut self.traces,
+            TraceEvent::new(tab_id, kind, summary, detail),
+        );
     }
 
     /// Update the address bar predictions after the user edits the address bar.
     fn on_url_input_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.omnibox.editing = true;
+        self.omnibox.inline = None;
         let inserted = std::mem::take(&mut self.omnibox.last_edit_inserted);
         let (value, caret_at_end) = {
             let input = self.url_input.read(cx);
@@ -2794,7 +3213,6 @@ impl BrowserApp {
             OMNIBOX_SUGGESTION_LIMIT,
         );
         self.omnibox.suggestions = prediction.suggestions;
-        self.omnibox.inline = None;
         if inserted && caret_at_end {
             if let Some(mut inline) = prediction.inline {
                 let typed_len = value.trim_start().len();
@@ -2824,30 +3242,13 @@ impl BrowserApp {
         self.omnibox.pointer_inside = false;
         self.omnibox.selected = None;
         // Keep `inline`: Enter on the completed text after a blur must still open
-        // the visited URL. `omnibox_submit_target` only uses it while the text matches.
+        // the visited URL. `submit_target` only uses it while the text matches.
         self.omnibox.suggestions.clear();
         if self.omnibox.open {
             self.omnibox.open = false;
             self.sync_viewport_visibility();
             cx.notify();
         }
-    }
-
-    /// The URL to open when Enter is pressed in the address bar.
-    fn omnibox_submit_target(&self, raw: &str) -> String {
-        if let Some(row) = self
-            .omnibox
-            .selected
-            .and_then(|i| self.omnibox.suggestions.get(i))
-        {
-            return row.url.clone();
-        }
-        if let Some(inline) = &self.omnibox.inline {
-            if inline.text == raw {
-                return inline.url.clone();
-            }
-        }
-        raw.to_string()
     }
 
     /// Move the dropdown selection with the arrow keys and show the row's URL in the address bar.
@@ -2877,6 +3278,7 @@ impl BrowserApp {
 
     /// Escape in the address bar: close the dropdown and show what the user typed.
     fn cancel_omnibox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.omnibox.inline = None;
         let typed = self.omnibox.typed.clone();
         let changed = self.url_input.read(cx).value().as_ref() != typed.as_str();
         if changed {
@@ -2888,8 +3290,15 @@ impl BrowserApp {
     }
 
     fn remove_history_entry(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.history.remove(url) {
-            self.history.save(&self.history_path);
+        if let Err(error) = self.history.delete_and_save(&self.history_path, Some(url)) {
+            tracing::warn!(%error, "Could not remove history entry");
+            self.set_status_toast("Could not remove history entry. Check profile access and retry.", true, cx);
+            return;
+        }
+        if self.omnibox.selected.is_some() || self.omnibox.inline.is_some() {
+            let typed = self.omnibox.typed.clone();
+            self.url_input.update(cx, |s, cx| s.set_value(typed, window, cx));
+            self.omnibox.inline = None;
         }
         self.omnibox.suggestions.retain(|s| s.url != url);
         self.omnibox.selected = None;
@@ -2901,8 +3310,14 @@ impl BrowserApp {
     }
 
     fn clear_browsing_history(&mut self, cx: &mut Context<Self>) {
-        let removed = self.history.clear();
-        self.history.save(&self.history_path);
+        let removed = match self.history.delete_and_save(&self.history_path, None) {
+            Ok(removed) => removed,
+            Err(error) => {
+                tracing::warn!(%error, "Could not clear browsing history");
+                self.set_status_toast("Could not clear history. Check profile access and retry.", true, cx);
+                return;
+            }
+        };
         self.close_omnibox_dropdown(cx);
         self.set_status_toast(
             format!(
@@ -2916,22 +3331,25 @@ impl BrowserApp {
     }
 
     fn resolve_url(&self, raw: &str) -> String {
-        if let Some(url) = favorites::resolve_alias(raw, &self.favorites_base_url) {
+        if let Some(url) = favorites::resolve_alias(raw, &self.favorites_base_url)
+            .or_else(|| playground_server::resolve_alias(raw, &self.playground_url))
+        {
             return url;
         }
         resolve_omnibox_input(raw, self.settings.search_engine)
     }
 
     fn navigate_active_to(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_omnibox_dropdown(cx);
-        self.omnibox.inline = None;
         let url = self.resolve_url(raw_url);
         let tab_id = self.active_tab_id;
-        self.cancel_pending_approvals_for_tab(
-            tab_id,
-            "Cancelled because the tab navigated before approval completed",
-        );
         let is_nt = url == NEW_TAB_URL;
+        if is_nt {
+            self.leave_tab_context(false, window, cx);
+            self.release_runner_focus(window, cx);
+        } else {
+            self.save_runner_draft(window, cx);
+        }
+        self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", is_nt, cx);
         let mut needs_create = false;
         let mut needs_dispose = false;
         let mut is_inprivate = false;
@@ -2940,6 +3358,7 @@ impl BrowserApp {
             is_inprivate = tab.is_inprivate;
             tab.url = url.clone();
             tab.loading = !is_nt;
+            tab.creation_error = None;
             tab.reset_tools();
             tab.pending_hitl = None;
             if is_nt {
@@ -2961,13 +3380,7 @@ impl BrowserApp {
             }
         }
 
-        self.url_input.update(cx, |s, cx| {
-            s.set_value(
-                if is_nt { String::new() } else { url.clone() },
-                window,
-                cx,
-            );
-        });
+        self.reset_address_for_active_tab(window, cx);
 
         if needs_dispose {
             if let Some(host) = &self.webview_host {
@@ -2979,6 +3392,8 @@ impl BrowserApp {
                     host.create_tab_with_options(tab_id, url.clone(), is_inprivate);
                     host.set_active_tab(tab_id);
                 } else {
+                    // A first-navigation download leaves a hidden controller on New Tab.
+                    host.set_active_tab(tab_id);
                     host.navigate(tab_id, &url);
                 }
             }
@@ -2996,15 +3411,34 @@ impl BrowserApp {
     }
 
     fn open_new_tab(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab(url, false, window, cx);
+    }
+
+    fn open_child_tab(
+        &mut self,
+        source: TabId,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(private) = tab_is_inprivate(&self.tabs, source) {
+            self.open_tab(url, private, window, cx);
+        }
+    }
+
+    fn open_tab(&mut self, url: String, private: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_tab_context(private, window, cx);
+        self.save_runner_draft(window, cx);
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let resolved = self.resolve_url(&url);
         let is_nt = resolved == NEW_TAB_URL;
         let mut tab = TabState::new(tab_id, resolved.clone());
+        tab.is_inprivate = private;
 
         if !is_nt {
             if let Some(host) = &self.webview_host {
-                host.create_tab(tab_id, resolved.clone());
+                host.create_tab_with_options(tab_id, resolved.clone(), private);
                 host.set_active_tab(tab_id);
             }
             tab.webview_created = true;
@@ -3013,15 +3447,11 @@ impl BrowserApp {
         self.tabs.push(tab);
         self.active_tab_id = tab_id;
 
-        self.url_input.update(cx, |s, cx| {
-            s.set_value(
-                if is_nt { String::new() } else { resolved.clone() },
-                window,
-                cx,
-            );
-        });
+        self.reset_address_for_active_tab(window, cx);
         self.sync_viewport_visibility();
-        self.save_session();
+        if !private {
+            self.save_session();
+        }
         self.sync_mcp_hub();
         self.push_trace(
             tab_id,
@@ -3060,23 +3490,25 @@ impl BrowserApp {
     }
 
     fn switch_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab_id == tab_id {
+        if self.active_tab_id == tab_id || !self.tabs.iter().any(|tab| tab.id == tab_id) {
             return;
         }
+        self.leave_tab_context(tab_is_inprivate(&self.tabs, tab_id) == Some(true), window, cx);
+        self.save_runner_draft(window, cx);
         self.active_tab_id = tab_id;
         if let Some(tab) = self.active_tab().cloned() {
-            if tab.webview_created {
+            if !tab.is_new_tab() {
                 if let Some(host) = &self.webview_host {
                     host.set_active_tab(tab_id);
                 }
             }
-            self.sync_url_input_for_tab(&tab, window, cx);
+            self.reset_address_for_active_tab(window, cx);
             if let Some(tool) = tab
                 .selected_tool
                 .as_ref()
                 .and_then(|name| tab.tools.iter().find(|t| &t.name == name))
             {
-                self.set_tool_arguments(tool, &tool.sample_arguments(), window, cx);
+                self.restore_tool_arguments(tab_id, tool, window, cx);
             } else {
                 self.form_fields.clear();
                 self.runner_error = None;
@@ -3089,10 +3521,12 @@ impl BrowserApp {
     }
 
     fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_pending_approvals_for_tab(
-            tab_id,
-            "Cancelled because the tab was closed before approval completed",
-        );
+        if self.active_tab_id == tab_id {
+            self.leave_tab_context(false, window, cx);
+            self.release_runner_focus(window, cx);
+        }
+        self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab was closed", true, cx);
+        self.attached_tab_ids.retain(|id| *id != tab_id);
         if self.tabs.len() <= 1 {
             // Closing the last tab disposes its live WebView2 controller (stopping scripts/audio)
             // and resets the slot to a clean regular New Tab page.
@@ -3118,9 +3552,7 @@ impl BrowserApp {
                 *tab = TabState::new(fresh_id, NEW_TAB_URL.to_string());
                 self.active_tab_id = fresh_id;
             }
-            self.url_input.update(cx, |s, cx| {
-                s.set_value(String::new(), window, cx);
-            });
+            self.reset_address_for_active_tab(window, cx);
             self.sync_viewport_visibility();
             self.save_session();
             self.sync_mcp_hub();
@@ -3192,75 +3624,45 @@ impl BrowserApp {
         self.runner_error = None;
 
         let call_id = Uuid::new_v4().to_string();
-        let is_custom = tab
-            .tools
-            .iter()
-            .find(|t| t.name == tool_name)
-            .is_some_and(|t| t.source.is_custom());
-
-        if is_custom {
-            self.dispatch_custom_tool_call(
-                call_id,
-                tab.id,
-                tool_name,
-                parsed_args,
-                None,
-                cx,
-            );
-            cx.notify();
-            return;
-        }
-
-        let msg = HostToBridgeMessage::InvokeTool {
-            call_id: call_id.clone(),
-            tool_name: tool_name.clone(),
-            arguments: parsed_args.clone(),
-        };
-
-        if let Some(host) = &self.webview_host {
-            match host.send_bridge_message(tab.id, &msg) {
-                Ok(()) => {
-                    if let Some(t) = self.tab_mut(tab.id) {
-                        t.in_flight_call_id = Some(call_id);
-                        t.pending_hitl = None;
-                    }
-                    self.push_trace(
-                        tab.id,
-                        TraceKind::InvocationStart,
-                        format!("Manual invoke '{tool_name}'"),
-                        Some(parsed_args),
-                    );
-                }
-                Err(err) => {
-                    self.push_trace(
-                        tab.id,
-                        TraceKind::Error,
-                        format!("Failed to invoke '{tool_name}': {err}"),
-                        None,
-                    );
-                }
-            }
-        }
+        self.dispatch_page_tool(call_id, tab.id, tool_name, parsed_args, None, cx);
         cx.notify();
     }
 
     fn cancel_in_flight(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab().cloned() else {
-            return;
-        };
-        let Some(call_id) = tab.in_flight_call_id.clone() else {
-            return;
-        };
-        if let Some(host) = &self.webview_host {
-            let _ = host.send_bridge_message(
-                tab.id,
-                &HostToBridgeMessage::CancelInvocation { call_id },
-            );
+        if let Some(id) = self.active_tab().and_then(|t| t.in_flight_call_id.clone()) {
+            self.cancel_tool_call(&id, "Cancelled in Page tools", cx);
         }
         cx.notify();
     }
 
+    fn cancel_tool_call(&mut self, id: &str, reason: &str, cx: &mut Context<Self>) {
+        let pending = if let Some(call) = self.pending_bridge_calls.remove(id) {
+            if let Some(host) = &self.webview_host {
+                let _ = host.send_bridge_message(
+                    call.tab_id,
+                    &HostToBridgeMessage::CancelInvocation { call_id: id.into() },
+                );
+            }
+            call
+        } else {
+            let Some(request) = self.pending_custom_execs.iter()
+                .find_map(|(key, p)| (p.call_id == id).then(|| key.clone())) else {
+                return;
+            };
+            let Some(call) = self.pending_custom_execs.remove(&request) else { return };
+            self.terminate_custom_exec(call.tab_id, request);
+            call
+        };
+        let res = pending.failure(reason);
+        self.finish_tool_invocation(pending, res, cx);
+    }
+
     fn refresh_active_tools(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.active_tab() else { return };
+        if let Some(message) = active.rescan_unavailable() {
+            self.set_status_toast(message, false, cx);
+            return;
+        }
         let tab_id = self.active_tab_id;
         if self.webview_host.as_ref().is_some_and(|host| {
             host.send_bridge_message(tab_id, &HostToBridgeMessage::RefreshTools).is_ok()
@@ -3268,8 +3670,10 @@ impl BrowserApp {
             if let Some(tab) = self.tab_mut(tab_id) {
                 tab.rescan_pending = !tab.is_inprivate;
             }
+            self.set_status_toast("Requested a page tool rescan", false, cx);
+        } else {
+            self.set_status_toast("Couldn't reach page tools. Reload the page and try again.", true, cx);
         }
-        cx.notify();
     }
 
     fn toggle_legacy_compat(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -3347,12 +3751,9 @@ impl BrowserApp {
         })
         .to_string();
 
-        host.call_devtools_protocol_method(
-            tab_id,
-            Uuid::new_v4().to_string(),
-            "Runtime.evaluate",
-            &params,
-        );
+        let id = Uuid::new_v4().to_string();
+        self.pending_cdp_calls.insert(id.clone(), PendingCdpCall { tab_id, response_tx: None });
+        host.call_devtools_protocol_method(tab_id, id, "Runtime.evaluate", &params);
         self.push_trace(
             tab_id,
             TraceKind::BridgeInit,
@@ -3394,6 +3795,10 @@ impl BrowserApp {
     }
 
     fn export_report(&mut self, as_json: bool, cx: &mut Context<Self>) {
+        if tab_is_inprivate(&self.tabs, self.active_tab_id) != Some(false) {
+            self.set_status_toast("Reports are unavailable in InPrivate tabs.", true, cx);
+            return;
+        }
         let report = self.build_current_report();
         let reports_dir = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
@@ -3417,10 +3822,22 @@ impl BrowserApp {
         }
     }
 
-    /// Fill the Direct API fields with the native Claude API preset and save them.
-    /// The API key field is left as is (empty falls back to `ANTHROPIC_API_KEY`).
+    fn clear_key_on_provider_change(
+        &mut self, to: &str, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !self.direct_key_input.read(cx).value().is_empty()
+            && !agent_host::DirectApiConfig::same_origin(&self.direct_key_url, to)
+        {
+            self.direct_key_input.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            self.set_status_toast("API key cleared for the new provider", false, cx);
+        }
+        self.direct_key_url = to.to_owned();
+    }
+
+    /// Programmatic field changes do not emit InputEvent::Change.
     fn apply_claude_direct_api_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let preset = agent_host::DirectApiConfig::claude();
+        self.clear_key_on_provider_change(&preset.base_url, window, cx);
         self.direct_url_input
             .update(cx, |s, cx| s.set_value(preset.base_url.clone(), window, cx));
         self.direct_model_input
@@ -3456,7 +3873,10 @@ impl BrowserApp {
             }
         }
         self.settings.direct_api = self.direct_api_from_inputs(cx);
-        self.save_settings();
+        if !self.save_settings() {
+            cx.notify();
+            return;
+        }
         self.settings_saved_notice = Some("Settings saved".to_string());
         self.set_status_toast("Settings saved", false, cx);
     }
@@ -3606,6 +4026,9 @@ impl BrowserApp {
     fn handle_mcp_command(&mut self, cmd: McpCommand, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             McpCommand::Navigate { url, response_tx } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 if self.active_tab().is_some_and(|t| t.is_inprivate) {
                     let _ = response_tx.send(Err(
                         "MCP tools cannot navigate or control InPrivate tabs.".to_string(),
@@ -3628,6 +4051,9 @@ impl BrowserApp {
                 tab_id,
                 response_tx,
             } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     if tab.is_inprivate {
                         let _ = response_tx.send(Err(
@@ -3710,6 +4136,9 @@ impl BrowserApp {
                 params_json,
                 response_tx,
             } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 let Some(target_tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
                     let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
                     return;
@@ -3762,7 +4191,7 @@ impl BrowserApp {
                     );
                     self.pending_approvals.push(PendingApproval {
                         call_id,
-                        preview: None,
+                        favorites_preview: None,
                         tab_id,
                         tool_name,
                         origin,
@@ -3780,7 +4209,7 @@ impl BrowserApp {
                 }
             }
             McpCommand::PruneAbandonedApprovals => {
-                self.prune_abandoned_approvals();
+                self.prune_abandoned_calls(cx);
                 cx.notify();
             }
             McpCommand::InvokePageTool {
@@ -3875,7 +4304,7 @@ impl BrowserApp {
                     );
                     self.pending_approvals.push(PendingApproval {
                         call_id,
-                        preview: approval_preview,
+                        favorites_preview: approval_preview,
                         tab_id,
                         tool_name,
                         origin,
@@ -3944,7 +4373,7 @@ impl BrowserApp {
                 });
                 self.pending_approvals.push(PendingApproval {
                     call_id,
-                    preview: None,
+                    favorites_preview: None,
                     tab_id,
                     tool_name: format!("Save {} custom tool(s)", tools.len()),
                     origin: scope,
@@ -3990,7 +4419,7 @@ impl BrowserApp {
                 let call_id = Uuid::new_v4().to_string();
                 self.pending_approvals.push(PendingApproval {
                     call_id,
-                    preview: None,
+                    favorites_preview: None,
                     tab_id,
                     tool_name: label,
                     origin: scope.clone(),
@@ -4112,7 +4541,7 @@ impl BrowserApp {
                 self.push_trace(self.active_tab_id, TraceKind::UserInteraction, trace_label, None);
                 self.pending_approvals.push(PendingApproval {
                     call_id,
-                    preview: None,
+                    favorites_preview: None,
                     tab_id: bound_tab_id,
                     tool_name: format!("Skill Update: {title}"),
                     origin: target_origin,
@@ -4140,6 +4569,23 @@ impl BrowserApp {
 
     /// Reconcile a tab's effective `tools` list from its live `native_tools` and any cached
     /// `SiteCustomToolPack` for its origin (InPrivate tabs always stay native-only).
+    fn restore_tool_arguments(
+        &mut self,
+        tab_id: TabId,
+        tool: &ToolDescriptor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = RunnerDraft::take_for(&mut self.runner_drafts, tab_id, tool) {
+            self.args_input.update(cx, |s, cx| s.set_value(draft.json, window, cx));
+            self.runner_mode = draft.mode;
+            self.form_fields = draft.fields;
+            self.runner_error = draft.error;
+        } else {
+            self.set_tool_arguments(tool, &tool.sample_arguments(), window, cx);
+        }
+    }
+
     fn reconcile_tab_tools(
         &mut self,
         tab_id: TabId,
@@ -4192,14 +4638,20 @@ impl BrowserApp {
                 .selected_tool
                 .as_ref()
                 .and_then(|name| effective.iter().find(|t| &t.name == name));
+            if previous != current {
+                self.runner_drafts.remove(&tab_id);
+            }
             if current.is_none() {
-                tab.selected_tool = effective.first().map(|t| t.name.clone());
+                // A canceled navigation briefly clears the registered tools. Prefer
+                // the previous selection when the same document reports them again.
+                let selection = self.runner_drafts.get(&tab_id)
+                    .and_then(|draft| effective.iter().find(|t| **t == draft.tool))
+                    .or_else(|| effective.first());
+                tab.selected_tool = selection.map(|t| t.name.clone());
                 if is_active_tab {
-                    auto_selected_tool = effective.first().cloned();
+                    auto_selected_tool = selection.cloned();
                 }
-            } else if is_active_tab
-                && previous.map(|t| &t.input_schema) != current.map(|t| &t.input_schema)
-            {
+            } else if is_active_tab && previous != current {
                 auto_selected_tool = current.cloned();
             }
             // Do not show a result for a withdrawn registration under a new
@@ -4214,7 +4666,7 @@ impl BrowserApp {
         }
 
         if let Some(first) = auto_selected_tool {
-            self.set_tool_arguments(&first, &first.sample_arguments(), window, cx);
+            self.restore_tool_arguments(tab_id, &first, window, cx);
         }
 
         if let Some((origin, native_count)) = native_available_origin {
@@ -4466,20 +4918,26 @@ impl BrowserApp {
             .values()
             .find(|p| p.tab_id == tab_id)
         {
+            let error = format!(
+                "Custom tool '{}' is still running on this tab ({} s so far). Wait for it to finish before you call '{tool_name}'.",
+                busy.tool.name,
+                busy.started_at.elapsed().as_secs()
+            );
             if let Some(tx) = response_tx {
-                let _ = tx.send(Err(format!(
-                    "Custom tool '{}' is still running on this tab ({} s so far). Wait for it to finish before you call '{tool_name}'.",
-                    busy.tool_name,
-                    busy.started_at.elapsed().as_secs()
-                )));
+                let _ = tx.send(Err(error));
+            } else {
+                self.runner_error = Some(error);
             }
             return;
         }
         if self.expired_custom_execs.values().any(|t| *t == tab_id) {
+            let error = format!(
+                "An earlier custom tool on this tab was stopped but still has pending work. Reload the tab before running '{tool_name}' again."
+            );
             if let Some(tx) = response_tx {
-                let _ = tx.send(Err(format!(
-                    "An earlier custom tool on this tab timed out and its async work has not stopped yet, so '{tool_name}' was not run. Reload the tab (browser_navigate to the same URL) to reset the page, then try again."
-                )));
+                let _ = tx.send(Err(error));
+            } else {
+                self.runner_error = Some(error);
             }
             return;
         }
@@ -4500,10 +4958,10 @@ impl BrowserApp {
         let req_id = Uuid::new_v4().to_string();
         self.pending_custom_execs.insert(
             req_id.clone(),
-            PendingCustomExec {
+            PendingToolCall {
                 call_id: call_id.clone(),
                 tab_id,
-                tool_name: tool_name.clone(),
+                tool: spec.to_descriptor(&site_scope),
                 started_at: std::time::Instant::now(),
                 response_tx,
             },
@@ -4534,8 +4992,6 @@ impl BrowserApp {
         self.expired_custom_execs.insert(req_id, tab_id);
         if let Some(host) = self.webview_host.clone() {
             let terminate_id = Uuid::new_v4().to_string();
-            let (term_tx, _) = oneshot::channel();
-            self.pending_cdp_calls.insert(terminate_id.clone(), term_tx);
             host.call_devtools_protocol_method(
                 tab_id,
                 terminate_id,
@@ -4554,23 +5010,26 @@ impl BrowserApp {
         self.terminate_custom_exec(pending.tab_id, req_id.to_string());
         let err = format!(
             "Custom tool '{}' did not finish within {secs} s, so mcpbrowser stopped its running script to keep the page responsive. Make the tool return within about 1 s: do less work per call and wait between steps. If the tool still has pending async steps, reload the tab before calling another custom tool.",
-            pending.tool_name
+            pending.tool.name
         );
-        let res = failed_invocation(
-            pending.call_id,
-            pending.tool_name,
-            pending.started_at.elapsed().as_millis() as u64,
-            err,
-        );
-        self.finish_tool_invocation(pending.tab_id, res, pending.response_tx, cx);
+        let res = pending.failure(&err);
+        self.finish_tool_invocation(pending, res, cx);
         cx.notify();
+    }
+
+    fn forget_document_state(&mut self, tab_id: TabId) {
+        self.runner_drafts.remove(&tab_id);
+        if self.active_tab_id == tab_id {
+            self.form_fields.clear();
+            self.runner_error = None;
+        }
+        self.expired_custom_execs.retain(|_, t| *t != tab_id);
     }
 
     /// Fail every tool call that waits on this tab's page. Returns how many were stopped.
     ///
-    /// `context_destroyed` is true when the page's JS context is gone (renderer exited).
-    /// Otherwise (renderer hung) running custom tools are sent `Runtime.terminateExecution`
-    /// and keep the tab busy until they settle or the tab navigates.
+    /// A navigation request can become a download. Until ContentLoading confirms
+    /// replacement, keep the current document busy until terminated calls settle.
     fn fail_in_flight_calls_for_tab(
         &mut self,
         tab_id: TabId,
@@ -4580,7 +5039,7 @@ impl BrowserApp {
     ) -> usize {
         let mut stopped = 0;
         if context_destroyed {
-            self.expired_custom_execs.retain(|_, t| *t != tab_id);
+            self.forget_document_state(tab_id);
         }
         let custom_ids: Vec<String> = self
             .pending_custom_execs
@@ -4590,46 +5049,31 @@ impl BrowserApp {
             .collect();
         for req_id in custom_ids {
             if let Some(pending) = self.pending_custom_execs.remove(&req_id) {
-                if context_destroyed {
-                    let (late_tx, _) = oneshot::channel();
-                    self.pending_cdp_calls.insert(req_id, late_tx);
-                } else {
+                if !context_destroyed {
                     self.terminate_custom_exec(tab_id, req_id);
                 }
-                let res = failed_invocation(
-                    pending.call_id,
-                    pending.tool_name,
-                    pending.started_at.elapsed().as_millis() as u64,
-                    reason.to_string(),
-                );
-                self.finish_tool_invocation(tab_id, res, pending.response_tx, cx);
+                let res = pending.failure(reason);
+                self.finish_tool_invocation(pending, res, cx);
                 stopped += 1;
             }
         }
-        let bridge_call = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .and_then(|t| t.in_flight_call_id.clone())
-            .filter(|id| self.pending_mcp_calls.contains_key(id));
-        if let Some(call_id) = bridge_call {
-            // Use the card's tool name: an empty name would match any unfinished card.
-            let tool_name = self
-                .chat_entries
-                .iter()
-                .rev()
-                .find_map(|e| match e {
-                    ChatEntry::ToolCall {
-                        bridge_call_id: Some(id),
-                        raw_tool_name,
-                        ..
-                    } if *id == call_id => Some(raw_tool_name.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "(page tool)".to_string());
-            let res = failed_invocation(call_id, tool_name, 0, reason.to_string());
-            self.finish_tool_invocation(tab_id, res, None, cx);
+        for id in PendingToolCall::bridge_ids_for_tab(&self.pending_bridge_calls, tab_id) {
+            self.cancel_tool_call(&id, reason, cx);
             stopped += 1;
+        }
+        let cdp_ids: Vec<_> = self.pending_cdp_calls.iter()
+            .filter(|(_, call)| call.tab_id == tab_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in cdp_ids {
+            if let Some(call) = self.pending_cdp_calls.remove(&id) {
+                if let Some(tx) = call.response_tx {
+                    let _ = tx.send(Err(reason.to_string()));
+                } else {
+                    self.cdp_probe_output = Some(reason.to_string());
+                }
+                stopped += 1;
+            }
         }
         self.cancel_pending_approvals_for_tab(tab_id, reason);
         if let Some(tab) = self.tab_mut(tab_id) {
@@ -4705,7 +5149,13 @@ impl BrowserApp {
             .tabs
             .iter()
             .find(|t| t.id == tab_id)
-            .map(|t| truncate_str(&t.title, 40))
+            .map(|t| {
+                if t.is_inprivate {
+                    "InPrivate".into()
+                } else {
+                    truncate_str(&t.title, 40)
+                }
+            })
             .unwrap_or_default();
         let action = if reload {
             "mcpbrowser reloaded it."
@@ -4727,11 +5177,11 @@ impl BrowserApp {
 
     fn finish_tool_invocation(
         &mut self,
-        tab_id: TabId,
+        pending: PendingToolCall,
         res: ToolInvocationResult,
-        direct_response_tx: Option<oneshot::Sender<Result<ToolInvocationResult, String>>>,
         cx: &mut Context<Self>,
     ) {
+        let tab_id = pending.tab_id;
         let summary = if res.ok {
             format!("'{}' succeeded ({} ms)", res.tool_name, res.duration_ms)
         } else {
@@ -4743,7 +5193,6 @@ impl BrowserApp {
             )
         };
         let detail = res.raw_result.clone();
-        self.last_action_summary = Some(format!("{} · {} ms", res.tool_name, res.duration_ms));
 
         let formatted_output = if let Some(err) = &res.error {
             err.clone()
@@ -4757,7 +5206,6 @@ impl BrowserApp {
         for (ix, entry) in self.chat_entries.iter_mut().enumerate().rev() {
             if let ChatEntry::ToolCall {
                 bridge_call_id,
-                raw_tool_name,
                 result,
                 duration_ms,
                 ok,
@@ -4765,10 +5213,9 @@ impl BrowserApp {
                 ..
             } = entry
             {
-                let matches_call = bridge_call_id.as_deref() == Some(res.call_id.as_str());
-                let matches_name = result.is_none()
-                    && (raw_tool_name == &res.tool_name || raw_tool_name.ends_with(&res.tool_name));
-                if matches_call || matches_name {
+                // A manual inspector run, including an InPrivate one, must
+                // never fill a chat card just because its tool has the same name.
+                if pending.response_tx.is_some() && bridge_call_id.as_ref() == Some(&res.call_id) {
                     *result = Some(formatted_output.clone());
                     *duration_ms = Some(res.duration_ms);
                     *ok = Some(res.ok);
@@ -4792,17 +5239,23 @@ impl BrowserApp {
             });
         }
 
-        if let Some(tx) = direct_response_tx.or_else(|| self.pending_mcp_calls.remove(&res.call_id))
-        {
+        if let Some(tx) = pending.response_tx {
             let _ = tx.send(Ok(res.clone()));
         }
+        let next = self.pending_bridge_calls.values().chain(self.pending_custom_execs.values())
+            .filter(|p| p.tab_id == tab_id)
+            .max_by_key(|p| p.started_at)
+            .map(|p| p.call_id.clone());
         if let Some(tab) = self.tab_mut(tab_id) {
             if tab.in_flight_call_id.as_deref() == Some(res.call_id.as_str()) {
-                tab.in_flight_call_id = None;
+                tab.in_flight_call_id = next;
+                tab.pending_hitl = None;
             }
-            tab.pending_hitl = None;
-            tab.last_result = Some(res);
+            if tab.tools.contains(&pending.tool) {
+                tab.last_result = Some(res);
+            }
         }
+        self.sync_taskbar_attention(false);
         self.push_trace(tab_id, TraceKind::InvocationResult, summary, detail);
     }
 
@@ -4815,7 +5268,9 @@ impl BrowserApp {
     ) {
         if let Some(host) = &self.webview_host {
             let req_id = Uuid::new_v4().to_string();
-            self.pending_cdp_calls.insert(req_id.clone(), response_tx);
+            self.pending_cdp_calls.insert(req_id.clone(), PendingCdpCall {
+                tab_id, response_tx: Some(response_tx),
+            });
             host.call_devtools_protocol_method(tab_id, req_id, method, params_json);
         } else {
             let _ = response_tx.send(Err("WebView2 host is not initialized".to_string()));
@@ -4838,11 +5293,13 @@ impl BrowserApp {
                 bridge_call_id,
                 raw_tool_name,
                 arguments: entry_args,
+                status,
+                result,
                 ..
             } = entry
             {
-                if bridge_call_id.is_none()
-                    && (raw_tool_name == &tool_name || raw_tool_name.ends_with(&tool_name))
+                if self.agent_busy && bridge_call_id.is_none() && result.is_none() && status == "Running"
+                    && (raw_tool_name == &tool_name || raw_tool_name.ends_with(&format!("__{tool_name}")))
                 {
                     *bridge_call_id = Some(call_id.clone());
                     *entry_args = Some(arguments.clone());
@@ -4859,22 +5316,30 @@ impl BrowserApp {
             });
         }
 
-        let is_custom = self
-            .tabs
-            .iter()
+        self.dispatch_page_tool(call_id, tab_id, tool_name, arguments, Some(response_tx), cx);
+    }
+
+    fn dispatch_page_tool(
+        &mut self,
+        call_id: String,
+        tab_id: TabId,
+        tool_name: String,
+        arguments: serde_json::Value,
+        response_tx: Option<oneshot::Sender<Result<ToolInvocationResult, String>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tool) = self.tabs.iter()
             .find(|t| t.id == tab_id)
             .and_then(|t| t.tools.iter().find(|tool| tool.name == tool_name))
-            .is_some_and(|tool| tool.source.is_custom());
-
-        if is_custom {
-            self.dispatch_custom_tool_call(
-                call_id,
-                tab_id,
-                tool_name,
-                arguments,
-                Some(response_tx),
-                cx,
-            );
+            .cloned()
+        else {
+            if let Some(tx) = response_tx {
+                let _ = tx.send(Err(format!("Tool '{tool_name}' is no longer available.")));
+            }
+            return;
+        };
+        if tool.source.is_custom() {
+            self.dispatch_custom_tool_call(call_id, tab_id, tool_name, arguments, response_tx, cx);
             return;
         }
 
@@ -4884,27 +5349,28 @@ impl BrowserApp {
             arguments: arguments.clone(),
         };
 
-        if let Some(host) = &self.webview_host {
-            match host.send_bridge_message(tab_id, &msg) {
-                Ok(()) => {
-                    self.pending_mcp_calls.insert(call_id.clone(), response_tx);
-                    if let Some(tab) = self.tab_mut(tab_id) {
-                        tab.in_flight_call_id = Some(call_id);
-                    }
-                    self.push_trace(
-                        tab_id,
-                        TraceKind::InvocationStart,
-                        format!("Agent invoke '{tool_name}'"),
-                        Some(arguments),
-                    );
-                }
-                Err(err) => {
-                    let _ = response_tx.send(Err(format!("WebView2 dispatch failed: {err}")));
-                }
-            }
-        } else {
-            let _ = response_tx.send(Err("WebView2 host is not initialized".to_string()));
+        let source = if response_tx.is_some() { "Agent" } else { "Manual" };
+        let pending = PendingToolCall {
+            call_id: call_id.clone(),
+            tab_id,
+            tool,
+            started_at: std::time::Instant::now(),
+            response_tx,
+        };
+        let dispatch = self.webview_host.as_ref()
+            .ok_or_else(|| "WebView2 host is not initialized".to_string())
+            .and_then(|host| host.send_bridge_message(tab_id, &msg).map_err(|e| e.to_string()));
+        if let Err(err) = dispatch {
+            let res = pending.failure(&format!("WebView2 dispatch failed: {err}"));
+            self.finish_tool_invocation(pending, res, cx);
+            return;
         }
+        self.pending_bridge_calls.insert(call_id.clone(), pending);
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.in_flight_call_id = Some(call_id);
+            tab.pending_hitl = None;
+        }
+        self.push_trace(tab_id, TraceKind::InvocationStart, format!("{source} invoke '{tool_name}'"), Some(arguments));
     }
 
     fn cancel_pending_approvals_for_tab(&mut self, tab_id: TabId, reason: &str) {
@@ -4952,8 +5418,18 @@ impl BrowserApp {
         self.sync_taskbar_attention(false);
     }
 
-    /// Drop approval cards whose tool call is gone (timed out or stopped).
-    fn prune_abandoned_approvals(&mut self) {
+    /// A timeout or Stop can also occur after the user approved a call.
+    fn prune_abandoned_calls(&mut self, cx: &mut Context<Self>) {
+        let abandoned: Vec<_> = self.pending_bridge_calls.values().chain(self.pending_custom_execs.values())
+            .filter(|p| p.abandoned())
+            .map(|p| p.call_id.clone())
+            .collect();
+        for id in abandoned {
+            self.cancel_tool_call(&id, "The caller stopped waiting or timed out", cx);
+        }
+        self.pending_cdp_calls.retain(|_, call| {
+            !call.response_tx.as_ref().is_some_and(|tx| tx.is_closed())
+        });
         let before = self.pending_approvals.len();
         self.pending_approvals.retain(|a| !a.action.is_abandoned());
         if self.pending_approvals.len() != before {
@@ -5236,6 +5712,10 @@ impl BrowserApp {
     // --- Embedded Agent Session Control ---
 
     fn teardown_agent_session(&mut self, cancel_reason: &str) {
+        if interrupt_pending_cards(&mut self.chat_entries) {
+            self.save_chat_history();
+        }
+        self.direct_session_config = None;
         self.agent_session_gen = self.agent_session_gen.wrapping_add(1);
         if let Some(handle) = self.agent_session.take() {
             handle.shutdown();
@@ -5272,6 +5752,7 @@ impl BrowserApp {
         }
 
         self.teardown_agent_session("Cancelled because you switched agents");
+        self.attached_tab_ids.clear();
         self.settings.selected_agent = kind;
         self.agent_selectors = self.settings.cached_agent_selectors();
         self.save_settings();
@@ -5298,6 +5779,9 @@ impl BrowserApp {
 
         if let Some(existing) = self.agent_session.take() {
             existing.shutdown();
+            if interrupt_pending_cards(&mut self.chat_entries) {
+                self.save_chat_history();
+            }
         }
         self.agent_connected_name = None;
         self.agent_selectors = self.settings.cached_agent_selectors();
@@ -5310,6 +5794,7 @@ impl BrowserApp {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let custom_prof = self.custom_profile_from_inputs(cx);
         let direct_api = self.direct_api_from_inputs(cx);
+        self.direct_session_config = (kind == AgentKind::DirectApi).then(|| direct_api.clone());
         self.remember_session_pickers =
             kind != AgentKind::CustomAcp || self.settings.matches_custom_agent(&custom_prof);
         if !self.remember_session_pickers {
@@ -5361,7 +5846,11 @@ impl BrowserApp {
         cx.notify();
     }
 
-    fn disconnect_agent(&mut self, cx: &mut Context<Self>) {
+    fn disconnect_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.queued_prompt.is_some() {
+            let text = self.recover_queued_prompt("Disconnected while connecting.".into(), window, cx);
+            self.set_status_toast(text, false, cx);
+        }
         self.teardown_agent_session("Cancelled because the agent disconnected");
         cx.notify();
     }
@@ -5378,7 +5867,21 @@ impl BrowserApp {
         if self.settings.selected_agent == AgentKind::OpenAiCodex {
             prefix.push_str(agent_host::CODEX_BROWSER_CONTEXT);
         }
-        if let Some(tab) = self.active_tab() {
+        prefix.push_str(&Self::agent_page_context(
+            self.active_tab(), &self.tabs, &self.attached_tab_ids, self.settings.tab_exposure_policy,
+        ));
+        prefix.push('\n');
+        format!("{prefix}{trimmed}")
+    }
+
+    fn agent_page_context(
+        active: Option<&TabState>,
+        tabs: &[TabState],
+        attached_ids: &[TabId],
+        policy: TabExposurePolicy,
+    ) -> String {
+        let mut prefix = String::new();
+        if let Some(tab) = active.filter(|t| !t.is_inprivate) {
             let names: Vec<&str> = tab.tools.iter().map(|t| t.name.as_str()).collect();
             prefix.push_str(&format!(
                 "[mcpbrowser active tab {}: \"{}\" ({}) | WebMCP tools: {} | Universal tools: browser_read_page, browser_get_selection, browser_extract_links, browser_capture_screenshot]\n",
@@ -5391,27 +5894,31 @@ impl BrowserApp {
                     names.join(", ")
                 }
             ));
-            if !tab.is_inprivate && !tab.is_new_tab() {
+            if !tab.is_new_tab() {
                 let custom = tab.tools.iter().any(|t| t.source.is_custom());
                 if let Some(hint) = tab.discovery().guidance(custom) {
                     prefix.push_str(&format!("[mcpbrowser tool access] {hint}\n"));
                 }
             }
         }
-        let attached: Vec<String> = self
-            .attached_tab_ids
+        let attached: Vec<String> = attached_ids
             .iter()
-            .filter_map(|tid| self.tabs.iter().find(|t| t.id == *tid))
+            .filter_map(|tid| tabs.iter().find(|t| t.id == *tid && t.can_attach()))
             .map(|t| format!("tab {} (\"{}\" - {})", t.id.0, t.title, t.url))
             .collect();
         if !attached.is_empty() {
+            let instruction = match policy {
+                TabExposurePolicy::ActiveTabOnly =>
+                    "Only the active tab is readable. For each attached background tab call browser_switch_tab(tabId=...) before browser_read_page().",
+                TabExposurePolicy::AllTabsNamespaced =>
+                    "Use browser_read_page(tabId=...) for each attached tab.",
+            };
             prefix.push_str(&format!(
-                "[User attached @tab context — call browser_read_page(tabId=...) to inspect these tabs: {}]\n",
+                "[User attached @tab context. {instruction} Tabs: {}]\n",
                 attached.join("; ")
             ));
         }
-        prefix.push('\n');
-        format!("{prefix}{trimmed}")
+        prefix
     }
 
     fn send_agent_prompt(
@@ -5449,9 +5956,19 @@ impl BrowserApp {
             cx,
         );
 
+        // Never send the next prompt to a previous provider after editing Settings.
+        if self.settings.selected_agent == AgentKind::DirectApi && self.agent_session.is_some()
+            && self.direct_session_config.as_ref() != Some(&self.direct_api_from_inputs(cx))
+        {
+            self.teardown_agent_session("Direct API settings changed");
+        }
         // Wait for the agent to confirm its model and effort before the first turn.
         if self.agent_connected_name.is_none() {
-            self.queued_prompt = Some((id, trimmed));
+            self.queued_prompt = Some(QueuedPrompt {
+                entry_id: id,
+                text: trimmed,
+                targets: PromptTargets::capture(self.active_tab(), &self.tabs, &self.attached_tab_ids),
+            });
             self.agent_busy = true;
             self.unseen_agent_completion = false;
             self.sync_taskbar_attention(false);
@@ -5472,7 +5989,7 @@ impl BrowserApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        let Some((queued_id, prompt)) = self.queued_prompt.take() else {
+        let Some(QueuedPrompt { entry_id: queued_id, text: prompt, .. }) = self.queued_prompt.take() else {
             return message;
         };
         if self.prompt_input.read(cx).value().is_empty() {
@@ -5482,6 +5999,7 @@ impl BrowserApp {
             });
             let len = self.chat_entries.len();
             self.chat_scroller.update(cx, |scroller, cx| scroller.reset(len, cx));
+            self.schedule_chat_save(cx);
         }
         format!("Your message was not sent. {message}")
     }
@@ -5522,7 +6040,9 @@ impl BrowserApp {
             AgentEvent::Permission { title, reply } => {
                 if self.agent_busy && !reply.is_closed() {
                     self.agent_permissions.push((Uuid::new_v4(), title, reply));
-                    self.sync_taskbar_attention(true);
+                    self.inspector_open = true;
+                    self.settings_sheet_open = false;
+                    self.notify_agent_attention(true, true);
                 }
             }
             AgentEvent::Warning(text) => {
@@ -5540,8 +6060,18 @@ impl BrowserApp {
                 self.agent_selectors = selectors;
                 self.remember_agent_selectors();
                 self.agent_status = format!("Connected · {agent_name}");
-                if let Some((_, pending)) = self.queued_prompt.take() {
-                    self.dispatch_prompt_now(&pending, cx);
+                if self.queued_prompt.as_ref().is_some_and(|pending| {
+                    pending.targets != PromptTargets::capture(self.active_tab(), &self.tabs, &self.attached_tab_ids)
+                }) {
+                    self.agent_busy = false;
+                    let text = self.recover_queued_prompt(
+                        "A tab changed while connecting. Check the page and send again.".into(),
+                        window,
+                        cx,
+                    );
+                    self.push_chat_entry(ChatEntry::Notice { text, is_error: false }, cx);
+                } else if let Some(pending) = self.queued_prompt.take() {
+                    self.dispatch_prompt_now(&pending.text, cx);
                 }
             }
             AgentEvent::SelectorsUpdated(selectors) => {
@@ -5616,7 +6146,7 @@ impl BrowserApp {
                         ..
                     } = entry
                     {
-                        if id == &tool_call_id {
+                        if id == &tool_call_id && st != "Interrupted" {
                             *st = status;
                             updated_ix = Some(ix);
                             break;
@@ -5632,9 +6162,10 @@ impl BrowserApp {
                 }
             }
             AgentEvent::TurnCompleted { .. } => {
+                interrupt_pending_cards(&mut self.chat_entries);
                 self.agent_permissions.clear();
                 // A stopped turn drops its waiting tool call; clear its approval card.
-                self.prune_abandoned_approvals();
+                self.prune_abandoned_calls(cx);
                 self.agent_busy = false;
                 self.agent_status = self
                     .agent_connected_name
@@ -5652,8 +6183,9 @@ impl BrowserApp {
                 }
             }
             AgentEvent::Error(err) => {
+                interrupt_pending_cards(&mut self.chat_entries);
                 self.agent_permissions.clear();
-                self.prune_abandoned_approvals();
+                self.prune_abandoned_calls(cx);
                 self.agent_busy = false;
                 let text = self.recover_queued_prompt(err, window, cx);
                 self.agent_status = "Error".to_string();
@@ -5674,6 +6206,9 @@ impl BrowserApp {
                 }
             }
             AgentEvent::Disconnected => {
+                if interrupt_pending_cards(&mut self.chat_entries) {
+                    self.save_chat_history();
+                }
                 self.agent_permissions.clear();
                 self.sync_taskbar_attention(false);
                 self.agent_session = None;
@@ -5719,13 +6254,21 @@ impl BrowserApp {
                     tab.ready = true;
                 }
             }
+            HostEvent::TabCreationFailed { tab_id, message } => {
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.webview_created = false;
+                    tab.ready = false;
+                    tab.loading = false;
+                    tab.creation_error = Some(format!("{message}. Press F5 to retry."));
+                    self.push_trace(tab_id, TraceKind::Error, message, None);
+                    self.sync_mcp_hub();
+                }
+            }
             HostEvent::NavigationStarting { tab_id, url } => {
-                self.cancel_pending_approvals_for_tab(
-                    tab_id,
-                    "Cancelled because the tab navigated before approval completed",
-                );
-                // A new document has a fresh JS context; timed-out tools there are gone.
-                self.expired_custom_execs.retain(|_, t| *t != tab_id);
+                if tab_id == self.active_tab_id {
+                    self.save_runner_draft(window, cx);
+                }
+                self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", false, cx);
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = true;
                     tab.url = url.clone();
@@ -5736,20 +6279,22 @@ impl BrowserApp {
                     tab.in_flight_call_id = None;
                 }
                 self.sync_taskbar_attention(false);
-                if tab_id == self.active_tab_id {
-                    self.url_input.update(cx, |s, cx| {
-                        s.set_value(url.clone(), window, cx);
-                    });
+                if tab_id == self.active_tab_id && !self.omnibox.defer_url_change() {
+                    self.reset_address_for_active_tab(window, cx);
                 }
                 self.sync_mcp_hub();
             }
-            HostEvent::NavigationCompleted { tab_id, success } => {
+            HostEvent::ContentLoading { tab_id } => self.forget_document_state(tab_id),
+            HostEvent::NavigationCompleted { tab_id, success, retained_source } => {
                 let mut completed_url_title: Option<(String, String, bool)> = None;
+                let mut retained = false;
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = false;
                     if success {
                         completed_url_title =
                             Some((tab.url.clone(), tab.title.clone(), tab.is_inprivate));
+                    } else {
+                        retained = tab.restore_retained_source(retained_source);
                     }
                 }
                 if let Some((url, title, inprivate)) = completed_url_title {
@@ -5760,7 +6305,23 @@ impl BrowserApp {
                     self.save_session();
                     self.reconcile_tab_tools(tab_id, window, cx);
                 }
-                if !success {
+                if retained {
+                    // No new document was created. Ask the live bridge for its current
+                    // registrations without reloading the page or replaying a download.
+                    if tab_id == self.active_tab_id && !self.omnibox.defer_url_change() {
+                        self.reset_address_for_active_tab(window, cx);
+                    }
+                    self.save_session();
+                    if self.tabs.iter().any(|t| t.id == tab_id && t.is_new_tab()) {
+                        self.sync_viewport_visibility();
+                        self.sync_mcp_hub();
+                    } else {
+                        self.reconcile_tab_tools(tab_id, window, cx);
+                        if let Some(host) = &self.webview_host {
+                            let _ = host.send_bridge_message(tab_id, &HostToBridgeMessage::RefreshTools);
+                        }
+                    }
+                } else if !success {
                     self.sync_mcp_hub();
                     self.push_trace(
                         tab_id,
@@ -5771,6 +6332,9 @@ impl BrowserApp {
                 }
             }
             HostEvent::SourceChanged { tab_id, url } => {
+                if url.starts_with("chrome-error:") {
+                    return;
+                }
                 let scope_changed = if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     let old_scope = self.tab_site_scope(tab);
                     let new_pack_scope = if !tab.is_inprivate {
@@ -5791,10 +6355,8 @@ impl BrowserApp {
                         tab.origin = new_origin;
                     }
                 }
-                if tab_id == self.active_tab_id {
-                    self.url_input.update(cx, |s, cx| {
-                        s.set_value(url, window, cx);
-                    });
+                if tab_id == self.active_tab_id && !self.omnibox.defer_url_change() {
+                    self.reset_address_for_active_tab(window, cx);
                 }
                 self.save_session();
                 if scope_changed {
@@ -5939,18 +6501,21 @@ impl BrowserApp {
                             state,
                         },
                     );
-                    if self.downloads.len() > 25 {
-                        self.downloads.truncate(25);
-                    }
                 }
+                trim_downloads(&mut self.downloads);
                 if is_new {
                     self.downloads_open = true;
                     self.set_status_toast(format!("Downloading {filename}..."), false, cx);
                 } else if state == DownloadState::Completed {
                     self.set_status_toast(format!("Downloaded {filename}"), false, cx);
+                } else if state == DownloadState::Interrupted {
+                    self.set_status_toast(format!("Download interrupted: {filename}"), true, cx);
                 }
             }
             HostEvent::ContextMenuAction { tab_id, action } => {
+                if !self.tabs.iter().any(|t| t.id == tab_id && t.can_attach()) {
+                    return;
+                }
                 if self.active_tab_id != tab_id {
                     self.switch_tab(tab_id, window, cx);
                 }
@@ -5983,16 +6548,7 @@ impl BrowserApp {
                 source_tab_id,
                 url,
             } => {
-                let is_inprivate = self
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == source_tab_id)
-                    .is_some_and(|t| t.is_inprivate);
-                if is_inprivate {
-                    self.open_inprivate_tab(url, window, cx);
-                } else {
-                    self.open_new_tab(url, window, cx);
-                }
+                self.open_child_tab(source_tab_id, url, window, cx);
                 return;
             }
             HostEvent::CdpResult {
@@ -6004,15 +6560,15 @@ impl BrowserApp {
                 if let Some(pending) = self.pending_custom_execs.remove(&request_id) {
                     let duration_ms = pending.started_at.elapsed().as_millis() as u64;
                     let mut inv = parse_cdp_custom_tool_result(
-                        pending.call_id,
-                        pending.tool_name,
+                        pending.call_id.clone(),
+                        pending.tool.name.clone(),
                         duration_ms,
                         result,
                     );
                     if let Some(note) = slow_tool_note(duration_ms) {
                         inv.content.push(ToolContentBlock::Text { text: note });
                     }
-                    self.finish_tool_invocation(pending.tab_id, inv, pending.response_tx, cx);
+                    self.finish_tool_invocation(pending, inv, cx);
                     cx.notify();
                     return;
                 }
@@ -6020,7 +6576,9 @@ impl BrowserApp {
                     // A timed-out custom tool finally settled; the tab is free again.
                     return;
                 }
-                if let Some(tx) = self.pending_cdp_calls.remove(&request_id) {
+                // Late replies to retired calls are not inspector probes.
+                let Some(call) = self.pending_cdp_calls.remove(&request_id) else { return };
+                if let Some(tx) = call.response_tx {
                     let _ = tx.send(result);
                     return;
                 }
@@ -6058,6 +6616,13 @@ impl BrowserApp {
                 self.handle_process_failure(tab_id, kind, exit_code, cx);
             }
             HostEvent::TabError { tab_id, message } => {
+                if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.loading = false;
+                    if self.active_tab_id == tab_id {
+                        self.set_status_toast(message.clone(), true, cx);
+                    }
+                    self.sync_mcp_hub();
+                }
                 self.push_trace(tab_id, TraceKind::Error, message, None);
             }
             HostEvent::BridgeMessage { tab_id, message } => {
@@ -6124,6 +6689,11 @@ impl BrowserApp {
 
     /// Tell every open Favorites page to reload its list, and redraw the Favorites bar.
     fn notify_favorites_changed(&mut self, cx: &mut Context<Self>) {
+        // Even an identical preview count could now refer to different bookmarks.
+        if cancel_stale_favorites_previews(&mut self.pending_approvals) {
+            self.sync_taskbar_attention(false);
+            self.set_status_toast("Favorites changed. Canceled the pending Favorites request.", true, cx);
+        }
         self.send_favorites_page_event("favoritesChanged");
         // New favorites keep the icons seen this session, and get icons from other
         // browsers when they have none.
@@ -6180,15 +6750,18 @@ impl BrowserApp {
     }
 
     fn open_favorites_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(private) = tab_is_inprivate(&self.tabs, self.active_tab_id) else {
+            return;
+        };
         if let Some(id) = self
             .tabs
             .iter()
-            .find(|t| !t.is_inprivate && self.is_favorites_tab(t))
+            .find(|t| t.is_inprivate == private && self.is_favorites_tab(t))
             .map(|t| t.id)
         {
             self.switch_tab(id, window, cx);
         } else {
-            self.open_new_tab(favorites::FAVORITES_ALIAS.to_string(), window, cx);
+            self.open_tab(favorites::FAVORITES_ALIAS.to_string(), private, window, cx);
         }
     }
 
@@ -6251,7 +6824,7 @@ impl BrowserApp {
                 let result = if items.is_empty() {
                     Err("No favorites found in that file. Export bookmarks as HTML from the other browser and pick that file.".to_string())
                 } else {
-                    Ok(self.apply_favorites_import(&name, items, cx))
+                    self.apply_favorites_import(&name, items, cx)
                 };
                 self.reply_internal(tab_id, request_id, result);
             }
@@ -6265,7 +6838,7 @@ impl BrowserApp {
                             request_id,
                             Ok(serde_json::json!({ "opened": url, "title": title, "newTab": true })),
                         );
-                        self.open_new_tab(url, window, cx);
+                        self.open_child_tab(tab_id, url, window, cx);
                     }
                     None => self.reply_internal(
                         tab_id,
@@ -6277,8 +6850,13 @@ impl BrowserApp {
             "undo" => {
                 let result = match self.favorites_undo.pop() {
                     Some(previous) => {
-                        self.settings.bookmarks = previous;
-                        self.save_settings();
+                        let current = std::mem::replace(&mut self.settings.bookmarks, previous);
+                        if !self.save_settings() {
+                            self.favorites_undo.push(std::mem::replace(&mut self.settings.bookmarks, current));
+                            self.reply_internal(tab_id, request_id, Err("Could not save favorites. Try again.".into()));
+                            cx.notify();
+                            return;
+                        }
                         self.notify_favorites_changed(cx);
                         Ok(serde_json::json!({
                             "undone": true,
@@ -6300,16 +6878,28 @@ impl BrowserApp {
                     chrono::Utc::now(),
                 );
                 if matches!(&result, Ok(out) if out.changed) {
-                    self.favorites_undo.push(before);
-                    if self.favorites_undo.len() > FAVORITES_UNDO_LIMIT {
-                        self.favorites_undo.remove(0);
+                    if let Err(error) = self.commit_favorites(before, cx) {
+                        self.reply_internal(tab_id, request_id, Err(error));
+                        return;
                     }
-                    self.save_settings();
-                    self.notify_favorites_changed(cx);
                 }
                 self.reply_internal(tab_id, request_id, result.map(|o| o.result));
             }
         }
+    }
+
+    fn commit_favorites(&mut self, before: Vec<Bookmark>, cx: &mut Context<Self>) -> Result<(), String> {
+        if !self.save_settings() {
+            self.settings.bookmarks = before;
+            cx.notify();
+            return Err("Could not save favorites. Check profile permissions and free space.".into());
+        }
+        self.favorites_undo.push(before);
+        if self.favorites_undo.len() > FAVORITES_UNDO_LIMIT {
+            self.favorites_undo.remove(0);
+        }
+        self.notify_favorites_changed(cx);
+        Ok(())
     }
 
     /// Add imported favorites (skipping ones already present) as one undoable change.
@@ -6318,7 +6908,7 @@ impl BrowserApp {
         source_label: &str,
         items: Vec<edge_import::ImportedBookmark>,
         cx: &mut Context<Self>,
-    ) -> serde_json::Value {
+    ) -> Result<serde_json::Value, String> {
         let found = items.len();
         let before = self.settings.bookmarks.clone();
         let counts = favorites::merge_imported(
@@ -6334,14 +6924,9 @@ impl BrowserApp {
                 .collect(),
         );
         if counts.added > 0 {
-            self.favorites_undo.push(before);
-            if self.favorites_undo.len() > FAVORITES_UNDO_LIMIT {
-                self.favorites_undo.remove(0);
-            }
-            self.save_settings();
-            self.notify_favorites_changed(cx);
+            self.commit_favorites(before, cx)?;
         }
-        serde_json::json!({
+        Ok(serde_json::json!({
             "source": source_label,
             "found": found,
             "added": counts.added,
@@ -6349,7 +6934,7 @@ impl BrowserApp {
             "addedToBar": counts.on_bar,
             "total": self.settings.bookmarks.len(),
             "note": "undo_favorites_change removes this import again.",
-        })
+        }))
     }
 
     /// List the browser profiles on this PC that have favorites to import, with counts.
@@ -6419,7 +7004,7 @@ impl BrowserApp {
                 .await
                 .unwrap_or_else(|err| Err(format!("Import failed: {err}")));
             let _ = this.update(cx, |app, cx| {
-                let result = outcome.map(|(label, items)| app.apply_favorites_import(&label, items, cx));
+                let result = outcome.and_then(|(label, items)| app.apply_favorites_import(&label, items, cx));
                 app.reply_internal(tab_id, request_id, result);
             });
         })
@@ -6486,12 +7071,11 @@ impl BrowserApp {
                 native_document_model_context,
                 native_navigator_model_context,
             } => {
-                if let Some(tab) = self.tab_mut(tab_id) {
-                    tab.url = url.clone();
-                    tab.origin = origin.clone();
-                    tab.native_doc_api = native_document_model_context;
-                    tab.native_nav_api = native_navigator_model_context;
-                }
+                let Some(tab) = self.tab_mut(tab_id).filter(|tab| tab.accepts_bridge_document(&url)) else {
+                    return;
+                };
+                tab.native_doc_api = native_document_model_context;
+                tab.native_nav_api = native_navigator_model_context;
                 self.reconcile_tab_tools(tab_id, window, cx);
                 self.push_trace(
                     tab_id,
@@ -6502,20 +7086,17 @@ impl BrowserApp {
             }
             BridgeToHostMessage::ToolsSnapshot {
                 url,
-                origin,
                 tools,
                 has_site_tools_control,
+                ..
             } => {
-                let mut rescanned = None;
-                if let Some(tab) = self.tab_mut(tab_id) {
-                    if std::mem::take(&mut tab.rescan_pending) && !tab.is_inprivate {
-                        rescanned = Some(tab.tools.clone());
-                    }
-                    tab.url = url;
-                    tab.origin = origin;
-                    tab.has_site_tools_control = has_site_tools_control;
-                    tab.native_tools = tools;
-                }
+                let Some(tab) = self.tab_mut(tab_id).filter(|tab| tab.accepts_bridge_document(&url)) else {
+                    return;
+                };
+                let rescanned = (std::mem::take(&mut tab.rescan_pending) && !tab.is_inprivate)
+                    .then(|| tab.tools.clone());
+                tab.has_site_tools_control = has_site_tools_control;
+                tab.native_tools = tools;
                 self.reconcile_tab_tools(tab_id, window, cx);
                 // Normal changes already notified clients. A deliberate rescan
                 // also lets a client recover from a missed notification without
@@ -6527,24 +7108,32 @@ impl BrowserApp {
                 }
             }
             BridgeToHostMessage::InvocationResult(res) => {
-                self.finish_tool_invocation(tab_id, res, None, cx);
+                if let Some(pending) = PendingToolCall::take_bridge_result(
+                    &mut self.pending_bridge_calls, tab_id, &res,
+                ) {
+                    self.finish_tool_invocation(pending, res, cx);
+                }
             }
             BridgeToHostMessage::UserInteractionRequested {
-                tool_name, message, ..
+                call_id, tool_name, message,
             } => {
+                if !self.pending_bridge_calls.get(&call_id).is_some_and(|p| p.matches(tab_id, &tool_name)) {
+                    return;
+                }
                 let prompt = message.unwrap_or_else(|| {
                     format!("Tool '{tool_name}' is waiting for your confirmation inside the page.")
                 });
                 if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.in_flight_call_id = Some(call_id);
                     tab.pending_hitl = Some(prompt.clone());
                 }
                 self.push_trace(tab_id, TraceKind::UserInteraction, prompt, None);
                 self.notify_agent_attention(true, true);
             }
-            BridgeToHostMessage::UserInteractionCompleted { tool_name, .. } => {
-                if let Some(tab) = self.tab_mut(tab_id) {
-                    tab.pending_hitl = None;
-                }
+            BridgeToHostMessage::UserInteractionCompleted { call_id, tool_name } => {
+                let Some(tab) = self.tab_mut(tab_id) else { return };
+                if tab.in_flight_call_id.as_ref() != Some(&call_id) { return; }
+                tab.pending_hitl = None;
                 self.push_trace(
                     tab_id,
                     TraceKind::UserInteraction,
@@ -6604,7 +7193,7 @@ impl BrowserApp {
         let active_is_pinned = self.active_tab().is_some_and(|t| t.pinned);
         let active_is_muted = self.active_tab().is_some_and(|t| t.is_muted);
 
-        let items = vec![
+        let mut items = vec![
             NativeMenuItem::Header("Active Tab".to_string()),
             NativeMenuItem::Action {
                 id: 1,
@@ -6653,6 +7242,23 @@ impl BrowserApp {
             },
         ];
 
+        // A mouse-only route to every tab, even beyond the visible strip. Resolve
+        // against the IDs captured on open, since the tab order can change.
+        let mut tab_ids = Vec::new();
+        if self.tabs.len() > 1 {
+            items.push(NativeMenuItem::Separator);
+            items.push(NativeMenuItem::Header("Open Tabs".to_string()));
+            for tab in &self.tabs {
+                items.push(NativeMenuItem::Action {
+                    id: 100 + tab_ids.len() as u32,
+                    label: truncate_str(&tab_label(tab), 62),
+                    checked: tab.id == active_tab_id,
+                    enabled: true,
+                });
+                tab_ids.push(tab.id);
+            }
+        }
+
         self.show_native_menu(click_pos, true, items, window, cx, move |this, cmd, window, cx| {
             match cmd {
                 1 => this.toggle_pin_tab(active_tab_id, cx),
@@ -6661,6 +7267,13 @@ impl BrowserApp {
                 4 => this.close_other_tabs(active_tab_id, window, cx),
                 5 => this.open_find_bar(window, cx),
                 6 => this.reopen_closed_tab(window, cx),
+                100.. => {
+                    if let Some(&id) = tab_ids.get((cmd - 100) as usize) {
+                        if this.tabs.iter().any(|tab| tab.id == id) {
+                            this.switch_tab(id, window, cx);
+                        }
+                    }
+                }
                 _ => {}
             }
         });
@@ -6714,11 +7327,7 @@ impl BrowserApp {
             match cmd {
                 1 => this.open_inprivate_tab("https://duckduckgo.com".to_string(), window, cx),
                 2 => this.switch_profile_preference("Work".to_string(), cx),
-                3 => {
-                    this.inspector_open = true;
-                    this.settings_sheet_open = true;
-                    cx.notify();
-                }
+                3 => this.open_settings_section(SettingsSection::EdgeImport, cx),
                 id if id >= 100 => {
                     if let Some(p_name) = profs.get((id - 100) as usize) {
                         this.switch_profile_preference(p_name.clone(), cx);
@@ -6829,7 +7438,7 @@ impl BrowserApp {
 
     // --- Redesigned Chrome & UI ---
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let is_dark = self.settings.dark_mode;
         let app_logo = self.app_logo.clone();
@@ -6843,13 +7452,25 @@ impl BrowserApp {
             .map(|r| r.tag_name.clone());
         let update_ready_to_install = self.downloaded_update.is_some();
 
-        TitleBar::new().child(
+        // Reveal selection after tab changes or resize, without undoing a user's
+        // horizontal scroll on unrelated redraws (e.g. while an agent streams).
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == self.active_tab_id) {
+            let layout = (index, self.tabs.len(), self.last_window_viewport_size.width);
+            if self.last_tab_layout != Some(layout) {
+                self.tab_strip_scroll.scroll_to_item(index);
+                self.last_tab_layout = Some(layout);
+            }
+        }
+
+        // TitleBar measures its content before laying out the Windows caption
+        // buttons. Keep the tab strip's intrinsic width out of that calculation.
+        let content =
             div()
+                .absolute()
+                .inset_0()
                 .flex()
                 .items_center()
                 .justify_between()
-                .w_full()
-                .h_full()
                 .pr_2()
                 .gap_2()
                 // Left: App logo + interactive browser tabs (occluded from window drag)
@@ -6862,12 +7483,19 @@ impl BrowserApp {
                         .child(
                             div()
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .pr_1()
                                 .child(img(app_logo).size(px(18.0)).rounded_sm()),
                         )
                         .child(
                             div()
+                                .id("browser-tabs")
+                                .role(Role::TabList)
+                                .aria_label("Browser tabs")
+                                .min_w_0()
+                                .overflow_x_scroll()
+                                .track_scroll(&self.tab_strip_scroll)
                                 .occlude()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
@@ -6884,12 +7512,21 @@ impl BrowserApp {
                                     let playing_audio = tab.is_playing_audio;
                                     let muted = tab.is_muted;
                                     let favicon = tab.favicon.clone();
-                                    let title = truncate_str(&tab.title, if pinned { 10 } else { 22 });
+                                    let label = tab_label(tab);
                                     let can_close = !pinned && self.tabs.len() > 1;
 
                                     div()
                                         .id(SharedString::from(format!("tab-{}", id.0)))
+                                        .role(Role::Tab)
+                                        .aria_label(label.clone())
+                                        .aria_selected(is_active)
+                                        .tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(truncate_str(&label, 96))
+                                                .build(window, cx)
+                                        })
                                         .flex()
+                                        .when(pinned, |d| d.flex_none())
+                                        .when(!pinned, |d| d.w(px(184.0)).min_w(px(116.0)))
                                         .items_center()
                                         .gap_1()
                                         .h(px(26.0))
@@ -6928,27 +7565,36 @@ impl BrowserApp {
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.switch_tab(id, window, cx);
                                         }))
-                                        .child(if let Some(fav) = favicon {
+                                        .when(inprivate, |d| {
+                                            d.child(
+                                                Icon::new(IconName::EyeOff)
+                                                    .size(px(12.0))
+                                                    .text_color(theme.primary),
+                                            )
+                                        })
+                                        .when_some(favicon.clone(), |d, fav| d.child(
                                             img(fav)
                                                 .size(px(13.0))
-                                                .rounded_sm()
-                                                .into_any_element()
-                                        } else if inprivate {
-                                            Icon::new(IconName::EyeOff)
-                                                .size(px(12.0))
-                                                .text_color(theme.primary)
-                                                .into_any_element()
-                                        } else {
+                                                .rounded_sm(),
+                                        ))
+                                        .when(favicon.is_none() && !inprivate, |d| d.child(
                                             Icon::new(IconName::Globe)
                                                 .size(px(12.0))
                                                 .text_color(if is_active {
                                                     theme.primary
                                                 } else {
                                                     theme.muted_foreground
-                                                })
-                                                .into_any_element()
+                                                }),
+                                        ))
+                                        .when(!pinned, |this| {
+                                            this.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(tab.title.clone()),
+                                            )
                                         })
-                                        .when(!pinned, |this| this.child(title))
                                         .when(playing_audio || muted, |this| {
                                             this.child(
                                                 div()
@@ -6998,6 +7644,9 @@ impl BrowserApp {
                                                         "close-tab-{}",
                                                         id.0
                                                     )))
+                                                    .role(Role::Button)
+                                                    .aria_label("Close tab")
+                                                    .flex_none()
                                                     .p(px(2.0))
                                                     .rounded_sm()
                                                     .hover(|s| s.bg(theme.danger.opacity(0.2)))
@@ -7010,7 +7659,15 @@ impl BrowserApp {
                                                     .child(Icon::new(IconName::X).size(px(11.0))),
                                             )
                                         })
-                                }))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(
                                     Button::new("new-tab")
                                         .xsmall()
@@ -7018,20 +7675,17 @@ impl BrowserApp {
                                         .icon(IconName::Plus)
                                         .tooltip("New Tab (Ctrl+T)")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_new_tab(
-                                                NEW_TAB_URL.to_string(),
-                                                window,
-                                                cx,
-                                            );
+                                            this.open_new_tab(NEW_TAB_URL.to_string(), window, cx);
                                         })),
                                 ),
                         ),
                 )
                 // Flexible draggable spacer in the center of the title bar
-                .child(div().flex_1().h_full())
+                .child(div().flex_1().min_w(px(26.0)).h_full())
                 // Right: Tab actions, Profile / InPrivate menu, and Light/Dark theme switch
                 .child(
                     div()
+                        .flex_none()
                         .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
@@ -7062,7 +7716,7 @@ impl BrowserApp {
                                 .xsmall()
                                 .ghost()
                                 .icon(IconName::Ellipsis)
-                                .tooltip("Tab & Window Actions")
+                                .tooltip("Tab actions and all open tabs")
                                 .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                                     this.open_tab_actions_menu(event.position(), window, cx);
                                 })),
@@ -7072,7 +7726,7 @@ impl BrowserApp {
                                 .xsmall()
                                 .ghost()
                                 .dropdown_caret(true)
-                                .label(profile_name.clone())
+                                .label(truncate_str(&profile_name, 18))
                                 .tooltip("Profiles & InPrivate")
                                 .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                                     this.open_profile_menu(event.position(), window, cx);
@@ -7092,8 +7746,8 @@ impl BrowserApp {
                                     this.toggle_theme(window, cx);
                                 })),
                         ),
-                ),
-        )
+                );
+        TitleBar::new().child(div().relative().flex_1().h_full().child(content))
     }
 
     fn render_new_tab_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7221,9 +7875,9 @@ impl BrowserApp {
                                                 m = m.item(
                                                     PopupMenuItem::new(eng.label())
                                                         .checked(engine == eng)
-                                                        .on_click(move |_, _, cx| {
+                                                        .on_click(move |_, window, cx| {
                                                             e.update(cx, |this, cx| {
-                                                                this.set_search_engine(eng, cx);
+                                                                this.set_search_engine(eng, window, cx);
                                                             });
                                                         }),
                                                 );
@@ -7476,14 +8130,16 @@ impl BrowserApp {
                                         .flex_wrap()
                                         .gap_2()
                                         .children(recent_closed.into_iter().enumerate().map(|(ix, closed)| {
-                                            let nav = closed.url.clone();
                                             Button::new(SharedString::from(format!("ntp-closed-{ix}")))
                                                 .xsmall()
                                                 .outline()
                                                 .icon(IconName::RotateCw)
                                                 .label(truncate_str(&closed.title, 26))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.navigate_active_to(&nav, window, cx);
+                                                    if let Some(index) = this.closed_tabs.iter().rposition(|t| t == &closed) {
+                                                        let item = this.closed_tabs.remove(index);
+                                                        this.restore_closed_tab(item, true, window, cx);
+                                                    }
                                                 }))
                                         })),
                                 ),
@@ -7691,12 +8347,11 @@ impl BrowserApp {
                         Button::new("nav-reload")
                             .small()
                             .ghost()
+                            .disabled(self.active_tab_is_new_tab())
                             .icon(IconName::RotateCw)
                             .tooltip("Reload")
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                if let Some(host) = &this.webview_host {
-                                    host.reload(active_id);
-                                }
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.handle_shortcut(BrowserShortcut::Reload, window, cx);
                             })),
                     ),
             )
@@ -7755,6 +8410,7 @@ impl BrowserApp {
                         Button::new("btn-bookmark-toggle")
                             .small()
                             .ghost()
+                            .disabled(!active.is_some_and(|tab| self.can_bookmark(tab)))
                             .icon(
                                 Icon::new(IconName::Star).text_color(if is_bookmarked {
                                     theme.warning
@@ -7867,6 +8523,7 @@ impl BrowserApp {
                         Button::new("btn-devtools")
                             .small()
                             .ghost()
+                            .disabled(!active.is_some_and(TabState::can_inspect))
                             .icon(IconName::Code)
                             .tooltip("Open Edge DevTools")
                             .on_click(cx.listener(move |this, _, _, _| {
@@ -7889,9 +8546,8 @@ impl BrowserApp {
                             } else {
                                 "Show Side Panel"
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.inspector_open = !this.inspector_open;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_side_dock(window, cx);
                             })),
                     ),
             )
@@ -7951,8 +8607,8 @@ impl BrowserApp {
                             .ghost()
                             .icon(IconName::X)
                             .tooltip("Close (Esc)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_find_bar(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_find_bar(window, cx);
                             })),
                     ),
             )
@@ -8111,17 +8767,21 @@ impl BrowserApp {
             .border_color(theme.border)
             .child(
                 div()
+                    .id("downloads-scroll")
                     .flex()
+                    .flex_1()
                     .items_center()
                     .flex_wrap()
                     .gap_2()
                     .min_w_0()
+                    .max_h(px(120.0))
+                    .overflow_y_scroll()
                     .child(
                         div()
                             .text_xs()
                             .font_semibold()
                             .text_color(theme.muted_foreground)
-                            .child("DOWNLOADS"),
+                            .child(format!("Downloads ({})", items.len())),
                     )
                     .when(items.is_empty(), |d| {
                         d.child(
@@ -8131,7 +8791,7 @@ impl BrowserApp {
                                 .child("No downloads in this session yet."),
                         )
                     })
-                    .children(items.into_iter().take(5).enumerate().map(|(ix, dl)| {
+                    .children(items.into_iter().map(|dl| {
                         let open_path = dl.path.clone();
                         let reveal_path = dl.path.clone();
                         let delete_id = dl.id.clone();
@@ -8140,7 +8800,8 @@ impl BrowserApp {
                             DownloadState::Interrupted => "Interrupted".to_string(),
                             DownloadState::InProgress => {
                                 if dl.total_bytes > 0 {
-                                    let pct = ((dl.received_bytes * 100) / dl.total_bytes).clamp(0, 100);
+                                    let pct = ((dl.received_bytes as i128 * 100) / dl.total_bytes as i128)
+                                        .clamp(0, 100);
                                     format!("{pct}%")
                                 } else {
                                     format!("{} KB", dl.received_bytes / 1024)
@@ -8175,16 +8836,17 @@ impl BrowserApp {
                             )
                             .when(dl.state == DownloadState::Completed, |d| {
                                 d.child(
-                                    Button::new(SharedString::from(format!("dl-open-{ix}")))
+                                    Button::new(SharedString::from(format!("dl-open-{}", dl.id)))
                                         .xsmall()
                                         .ghost()
                                         .label("Open")
+                                        .tooltip(dl.filename.clone())
                                         .on_click(move |_, _, _| {
                                             Self::open_download_file(&open_path);
                                         }),
                                 )
                                 .child(
-                                    Button::new(SharedString::from(format!("dl-folder-{ix}")))
+                                    Button::new(SharedString::from(format!("dl-folder-{}", dl.id)))
                                         .xsmall()
                                         .ghost()
                                         .icon(IconName::FolderOpen)
@@ -8196,7 +8858,7 @@ impl BrowserApp {
                             })
                             .when(dl.state != DownloadState::InProgress, |d| {
                                 d.child(
-                                    Button::new(SharedString::from(format!("dl-delete-{ix}")))
+                                    Button::new(SharedString::from(format!("dl-delete-{}", dl.id)))
                                         .xsmall()
                                         .ghost()
                                         .icon(IconName::Trash)
@@ -8213,6 +8875,7 @@ impl BrowserApp {
                     .xsmall()
                     .ghost()
                     .icon(IconName::X)
+                    .tooltip("Close downloads (Ctrl+J)")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.downloads_open = false;
                         cx.notify();
@@ -8224,19 +8887,15 @@ impl BrowserApp {
     /// page tools and trace at the bottom, and settings as a sheet over the chat.
     fn render_inspector_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let sheet_open = self.settings_sheet_open;
 
-        div()
+        // The settings sheet starts below the chips, even when they wrap.
+        let body = div()
             .relative()
             .flex()
             .flex_col()
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .min_w_0()
-            .overflow_hidden()
-            .bg(theme.sidebar)
-            .border_l_1()
-            .border_color(theme.border)
-            .child(self.render_agent_chips(cx))
             .when_some(self.site_access_banner(), |panel, message| {
                 panel.child(
                     div()
@@ -8261,24 +8920,34 @@ impl BrowserApp {
                     .child(self.render_agent_panel(cx)),
             )
             .child(self.render_dock_drawer(cx))
-            .when(sheet_open, |panel| {
+            .when(self.settings_sheet_open, |panel| {
                 panel
                     .child(
                         div()
                             .id("settings-sheet-scrim")
                             .absolute()
-                            .left_0()
-                            .right_0()
-                            .top(px(AGENT_CHIPS_HEIGHT))
-                            .bottom_0()
+                            .inset_0()
                             .bg(gpui_kit::black().opacity(0.45))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.root_focus.focus(window, cx);
                                 this.settings_sheet_open = false;
                                 cx.notify();
                             })),
                     )
                     .child(self.render_settings_sheet(cx))
-            })
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .bg(theme.sidebar)
+            .border_l_1()
+            .border_color(theme.border)
+            .child(self.render_agent_chips(cx))
+            .child(body)
     }
 
     /// A banner about site access or saved tools, shown above the agent chat.
@@ -8322,7 +8991,7 @@ impl BrowserApp {
             .flex_none()
             .items_center()
             .gap_1()
-            .h(px(AGENT_CHIPS_HEIGHT))
+            .py_2()
             .pl_2()
             .pr_1()
             .border_b_1()
@@ -8331,11 +9000,11 @@ impl BrowserApp {
                 div()
                     .id("agent-chips")
                     .flex()
+                    .flex_wrap()
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap_1p5()
-                    .overflow_x_scroll()
+                    .gap_1()
                     .children(agents.into_iter().map(|kind| {
                         let active = kind == selected;
                         let dot = if !active {
@@ -8356,12 +9025,15 @@ impl BrowserApp {
                         };
                         div()
                             .id(SharedString::from(format!("agent-chip-{}", kind.short_label())))
+                            .role(Role::Button)
+                            .aria_label(tooltip.clone())
+                            .aria_selected(active)
                             .flex()
                             .flex_none()
                             .items_center()
                             .gap_1p5()
                             .h(px(28.0))
-                            .px_2p5()
+                            .px_2()
                             .rounded_full()
                             .border_1()
                             .cursor_pointer()
@@ -8414,6 +9086,7 @@ impl BrowserApp {
         let open = self.drawer_open;
         let drawer_tab = self.drawer_tab;
         let tool_count = self.active_tab().map_or(0, |t| t.tools.len());
+        let rescan_hint = self.active_tab().and_then(TabState::rescan_unavailable);
         let trace_count = self.traces.len();
 
         let tab_button = |id: &'static str, label: String, tab: DrawerTab| {
@@ -8436,7 +9109,8 @@ impl BrowserApp {
                     d.text_color(theme.muted_foreground)
                         .hover(|s| s.text_color(theme.foreground))
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.release_runner_focus(window, cx);
                     if this.drawer_open && this.drawer_tab == tab {
                         this.drawer_open = false;
                     } else {
@@ -8481,7 +9155,8 @@ impl BrowserApp {
                             .xsmall()
                             .ghost()
                             .icon(IconName::RefreshCw)
-                            .tooltip("Rescan page WebMCP tools")
+                            .tooltip(rescan_hint.unwrap_or("Rescan page WebMCP tools"))
+                            .disabled(rescan_hint.is_some())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_active_tools(cx);
                             })),
@@ -8496,7 +9171,8 @@ impl BrowserApp {
                                 IconName::ChevronRight
                             })
                             .tooltip(if open { "Collapse drawer" } else { "Expand drawer" })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.release_runner_focus(window, cx);
                                 this.drawer_open = !this.drawer_open;
                                 cx.notify();
                             })),
@@ -8541,7 +9217,7 @@ impl BrowserApp {
             .absolute()
             .left_0()
             .right_0()
-            .top(px(AGENT_CHIPS_HEIGHT + 12.0))
+            .top(px(12.0))
             .bottom_0()
             .flex()
             .flex_col()
@@ -8574,7 +9250,8 @@ impl BrowserApp {
                             .ghost()
                             .icon(IconName::X)
                             .tooltip("Close settings (Esc)")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.root_focus.focus(window, cx);
                                 this.settings_sheet_open = false;
                                 cx.notify();
                             })),
@@ -8675,14 +9352,14 @@ impl BrowserApp {
             .filter_map(|tid| {
                 self.tabs
                     .iter()
-                    .find(|t| t.id == *tid)
+                    .find(|t| t.id == *tid && t.can_attach())
                     .map(|t| (t.id, truncate_str(&t.title, 20)))
             })
             .collect();
         let open_tabs_for_menu: Vec<(TabId, String, bool)> = self
             .tabs
             .iter()
-            .filter(|t| !t.is_new_tab())
+            .filter(|t| t.can_attach())
             .map(|t| {
                 (
                     t.id,
@@ -8788,9 +9465,7 @@ impl BrowserApp {
                                                     .danger()
                                                     .on_click(move |_, _, cx| {
                                                         e.update(cx, |this, cx| {
-                                                            this.chat_history.clear();
-                                                            this.save_chat_history();
-                                                            cx.notify();
+                                                            this.clear_archived_chats(cx);
                                                         });
                                                     }),
                                             )
@@ -8815,8 +9490,8 @@ impl BrowserApp {
                                     .ghost()
                                     .icon(IconName::X)
                                     .tooltip("Disconnect Agent")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.disconnect_agent(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.disconnect_agent(window, cx);
                                     }))
                             } else {
                                 Button::new("btn-agent-connect")
@@ -9021,7 +9696,7 @@ impl BrowserApp {
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .when_some(req.preview.clone(), |d, preview| {
+                                        .when_some(req.favorites_preview.clone(), |d, preview| {
                                             d.child(
                                                 div()
                                                     .text_sm()
@@ -9178,6 +9853,34 @@ impl BrowserApp {
             })
             // Auto-scrolling MessageScroller + Collapsible Tool Cards + MessageFooter
             .child(if self.chat_entries.is_empty() {
+                let active = self.active_tab();
+                let new_tab = active.is_some_and(TabState::is_new_tab);
+                let private = active.is_some_and(|tab| tab.is_inprivate);
+                let can_compare = self.tabs.iter().filter(|tab| tab.can_attach()).nth(1).is_some();
+                let prompts = active.map(|tab| tab.agent_starters(can_compare)).unwrap_or_default();
+                let compact = self.drawer_open && self.last_window_viewport_size.height <= px(720.0);
+                let hint = if private {
+                    "Agents cannot see InPrivate pages. Chat messages are saved to this profile."
+                } else if compact && new_tab && !is_connected {
+                    "Your first prompt connects the agent."
+                } else if compact && new_tab {
+                    "Open a page for summaries and links."
+                } else if new_tab && !is_connected {
+                    "Your first prompt connects the agent. Open a page for summaries and links."
+                } else if new_tab {
+                    "Ask a question below, or open a page for summaries and links."
+                } else if active.is_some_and(|tab| tab.creation_error.is_some()) {
+                    "Reload this tab to use page tools and suggestions."
+                } else if active.is_some_and(|tab| tab.loading) {
+                    "Page suggestions will appear when the page loads."
+                } else if is_ready {
+                    "Choose a prompt to send it, or type your own."
+                } else if is_connected {
+                    "Connecting to the selected agent…"
+                } else {
+                    "Sending a prompt connects the selected agent automatically."
+                };
+
                 div()
                     .id("agent-chat-empty")
                     .flex()
@@ -9186,118 +9889,66 @@ impl BrowserApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px_3()
-                    .py_3()
+                    .when(compact, |d| d.py_1())
+                    .when(!compact, |d| d.py_2())
                     .child(
                         div()
                             .flex()
                             .flex_col()
+                            .flex_none()
                             .items_center()
-                            .justify_center()
-                            .py_8()
-                            .px_3()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .size(px(36.0))
-                                    .rounded_full()
-                                    .bg(theme.primary.opacity(0.14))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Icon::new(IconName::Bot)
-                                            .size(px(18.0))
-                                            .text_color(theme.primary),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(theme.foreground)
-                                    .child("AI Browser Assistant"),
-                            )
-                            .child(
-                                div()
+                            .when(compact, |d| d.gap_1())
+                            .when(!compact, |d| d.gap_2())
+                            .px_2()
+                            .when(!self.drawer_open, |d| {
+                                d.pt_6().child(
+                                    div()
+                                        .size(px(36.0))
+                                        .rounded_full()
+                                        .bg(theme.primary.opacity(0.14))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(Icon::new(IconName::Bot).size(px(18.0)).text_color(theme.primary)),
+                                )
+                            })
+                            .when(!compact, |d| d.child(
+                                div().text_sm().font_semibold().child("AI Browser Assistant")
+                            ))
+                            .when(!compact || private || new_tab || prompts.is_empty(), |d| {
+                                d.child(div()
                                     .text_xs()
                                     .text_center()
                                     .text_color(theme.muted_foreground)
-                                    .child(if is_connected {
-                                        "Connected to your open tabs & WebMCP tools. Try one of these:"
-                                    } else {
-                                        "Pick an agent above and send a prompt — it connects automatically."
-                                    }),
-                            )
-                            .child({
-                                let has_webmcp = self
-                                    .active_tab()
-                                    .is_some_and(|t| !t.tools.is_empty());
-                                let (p1_lbl, p1_txt, p2_lbl, p2_txt, p3_lbl, p3_txt) = if has_webmcp
-                                {
-                                    (
-                                        "Discover & explain this page's WebMCP tools",
-                                        "Inspect the active webpage's WebMCP tools and explain what actions you can perform here.",
-                                        "Summarize this page & key data",
-                                        "Read the active webpage and summarize its key information in a clean table.",
-                                        "Run a read-only WebMCP query",
-                                        "Use a read-only WebMCP tool on this page to retrieve the current data and summarize it.",
-                                    )
-                                } else {
-                                    (
-                                        "Summarize this webpage",
-                                        "Use browser_read_page to read the active webpage and summarize the key takeaways concisely.",
-                                        "Extract important links & resources",
-                                        "Use browser_extract_links on the active page and group the most useful links.",
-                                        "Compare my open tabs",
-                                        "List my open tabs with browser_list_tabs and compare what is open across them.",
-                                    )
-                                };
-                                div()
-                                    .flex()
-                                    .flex_col()
+                                    .child(hint))
+                            })
+                            .when(new_tab && !private, |d| {
+                                d.child(
+                                    Button::new("agent-focus-address")
+                                        .w_full()
+                                        .when(compact, |b| b.xsmall())
+                                        .when(!compact, |b| b.small())
+                                        .outline()
+                                        .icon(IconName::Search)
+                                        .label("Go to address bar (Ctrl+L)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.focus_url_bar(window, cx);
+                                        })),
+                                )
+                            })
+                            .children(prompts.into_iter().enumerate().map(|(index, (label, text))| {
+                                Button::new(SharedString::from(format!("quick-prompt-{index}")))
                                     .w_full()
-                                    .gap_1()
-                                    .pt_1()
-                                    .child(
-                                        Button::new("quick-prompt-1")
-                                            .small()
-                                            .outline()
-                                            .label(p1_lbl)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.send_agent_prompt(
-                                                    Some(p1_txt.into()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("quick-prompt-2")
-                                            .small()
-                                            .outline()
-                                            .label(p2_lbl)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.send_agent_prompt(
-                                                    Some(p2_txt.into()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("quick-prompt-3")
-                                            .small()
-                                            .outline()
-                                            .label(p3_lbl)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.send_agent_prompt(
-                                                    Some(p3_txt.into()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                            }),
+                                    .when(compact, |b| b.xsmall())
+                                    .when(!compact, |b| b.small())
+                                    .outline()
+                                    .label(label)
+                                    .tooltip(format!("Send to {}", selected.display_name()))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.send_agent_prompt(Some(text.into()), window, cx);
+                                    }))
+                            })),
                     )
                     .into_any_element()
             } else {
@@ -9892,11 +10543,6 @@ impl BrowserApp {
                                                                                     cx,
                                                                                     |this, cx| {
                                                                                         this.refresh_active_tools(cx);
-                                                                                        this.set_status_toast(
-                                                                                            "Rescanned WebMCP tools",
-                                                                                            false,
-                                                                                            cx,
-                                                                                        );
                                                                                     },
                                                                                 );
                                                                             },
@@ -10314,8 +10960,8 @@ impl BrowserApp {
                                                     .rounded(ButtonRounded::Size(px(999.0)))
                                                     .icon(IconName::Square)
                                                     .tooltip("Stop (Esc)")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.stop_agent_turn(cx);
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.stop_agent_turn(window, cx);
                                                     }))
                                             } else {
                                                 Button::new("btn-send-prompt")
@@ -10340,6 +10986,7 @@ impl BrowserApp {
 
     fn render_tools_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let compact = self.last_window_viewport_size.height <= px(720.0);
         let tab = self.active_tab();
         let tools = tab.map(|t| t.tools.clone()).unwrap_or_default();
         let native_tools_count = tab.map_or(0, |t| t.native_tools.len());
@@ -10567,6 +11214,7 @@ impl BrowserApp {
                 this.child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
@@ -10639,23 +11287,30 @@ impl BrowserApp {
             .when(tools.is_empty(), |this| {
                 this.child(
                     div()
-                        .py_8()
-                        .px_4()
+                        .py_2()
+                        .px_2()
+                        .flex_none()
                         .flex()
                         .flex_col()
                         .items_center()
                         .gap_2()
-                        .child(
+                        .when(!compact, |d| d.child(
                             Icon::new(IconName::Wrench)
                                 .large()
                                 .text_color(theme.muted_foreground),
-                        )
+                        ))
                         .child(
                             div()
                                 .text_sm()
                                 .font_medium()
                                 .text_color(theme.foreground)
-                                .child(if tab.is_some_and(TabState::needs_site_access) {
+                                .child(if is_inprivate_tab {
+                                    "InPrivate tab"
+                                } else if is_new_tab {
+                                    "Open a page to find tools"
+                                } else if tab.is_some_and(|t| t.creation_error.is_some()) {
+                                    "Page unavailable"
+                                } else if tab.is_some_and(TabState::needs_site_access) {
                                     "Enable site tools on the page"
                                 } else if tab.is_some_and(|t| t.loading) {
                                     "Checking for site tools…"
@@ -10663,20 +11318,40 @@ impl BrowserApp {
                                     "No WebMCP tools registered"
                                 }),
                         )
-                        .child(
+                        .when(!compact || !is_new_tab || is_inprivate_tab, |d| d.child(
                             div()
                                 .text_xs()
                                 .text_center()
                                 .text_color(theme.muted_foreground)
-                                .child(if tab.is_some_and(TabState::needs_site_access) {
-                                    "Open Site tools in this tab and choose the access you need. Tools appear here automatically. Reloading may end access."
-                                } else if is_inprivate_tab {
+                                .child(if is_inprivate_tab {
                                     "InPrivate tabs are excluded from the MCP server."
+                                } else if is_new_tab {
+                                    "Sites with WebMCP support list their tools here. Try the built-in test page to see how they work."
+                                } else if tab.is_some_and(|t| t.creation_error.is_some()) {
+                                    "Reload the page to try again."
+                                } else if tab.is_some_and(|t| t.loading) {
+                                    "Tools appear here as the page registers them."
+                                } else if tab.is_some_and(TabState::needs_site_access) {
+                                    "Open Site tools in this tab and choose the access you need. Tools appear here automatically. Reloading may end access."
                                 } else {
                                     "Some pages require you to enable site tools first. Check the page before creating custom tools."
                                 }),
-                        )
-                        .when(!is_new_tab && !is_inprivate_tab && !tab.is_some_and(|t| t.loading || t.needs_site_access()), |d| {
+                        ))
+                        .when(is_new_tab && !is_inprivate_tab, |d| {
+                            d.child(
+                                Button::new("tools-open-test-page")
+                                    .small()
+                                    .outline()
+                                    .icon(IconName::Compass)
+                                    .label("Open WebMCP test page")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.navigate_active_to(&this.playground_url.clone(), window, cx);
+                                    })),
+                            )
+                        })
+                        .when(tab.is_some_and(|t| {
+                            t.can_attach() && t.creation_error.is_none() && !t.loading && !t.needs_site_access()
+                        }), |d| {
                             d.child(
                                 div().pt_2().child(
                                     Button::new("btn-generate-custom-tools")
@@ -11576,7 +12251,12 @@ impl BrowserApp {
 
     fn render_trace_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let report_notice = self.report_notice.clone();
+        let private = tab_is_inprivate(&self.tabs, self.active_tab_id) != Some(false);
+        let report_notice = if private {
+            Some("InPrivate tabs are excluded from traces and reports.".to_string())
+        } else {
+            self.report_notice.clone()
+        };
 
         div()
             .flex()
@@ -11603,6 +12283,7 @@ impl BrowserApp {
                             .gap_1()
                             .child(
                                 Button::new("btn-export-md")
+                                    .disabled(private)
                                     .xsmall()
                                     .outline()
                                     .icon(IconName::Download)
@@ -11613,6 +12294,7 @@ impl BrowserApp {
                             )
                             .child(
                                 Button::new("btn-export-json")
+                                    .disabled(private)
                                     .xsmall()
                                     .outline()
                                     .label("JSON")
@@ -11622,11 +12304,15 @@ impl BrowserApp {
                             )
                             .child(
                                 Button::new("btn-copy-report")
+                                    .disabled(private)
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::Copy)
                                     .tooltip("Copy Markdown Report")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        if tab_is_inprivate(&this.tabs, this.active_tab_id) != Some(false) {
+                                            return;
+                                        }
                                         let md = this.build_current_report().to_markdown();
                                         cx.write_to_clipboard(ClipboardItem::new_string(md));
                                         this.report_notice =
@@ -11651,7 +12337,11 @@ impl BrowserApp {
                     ),
             )
             .when_some(report_notice, |d, note| {
-                d.child(div().text_xs().text_color(theme.success).child(note))
+                d.child(div().text_xs().text_color(if private {
+                    theme.muted_foreground
+                } else {
+                    theme.success
+                }).child(note))
             })
             .child(
                 div()
@@ -11713,6 +12403,28 @@ impl BrowserApp {
             )
     }
 
+    // Keep every option in reach even with the inspector at its 320px minimum.
+    // Match the actual stored value, including custom values outside the presets.
+    fn settings_choices<T: Copy + PartialEq + 'static>(
+        id: &'static str,
+        choices: impl IntoIterator<Item = (T, &'static str)>,
+        current: T,
+        set: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + Copy + 'static,
+        cx: &Context<Self>,
+    ) -> Div {
+        div().flex().flex_wrap().gap_1().children(
+            choices.into_iter().enumerate().map(|(index, (value, label))| {
+                Button::new(SharedString::from(format!("{id}-{index}")))
+                    .xsmall()
+                    .label(label)
+                    .aria_selected(value == current)
+                    .when(value == current, |b| b.primary())
+                    .when(value != current, |b| b.outline())
+                    .on_click(cx.listener(move |this, _, window, cx| set(this, value, window, cx)))
+            }),
+        )
+    }
+
     fn render_settings_section(
         &self,
         id: &'static str,
@@ -11739,12 +12451,17 @@ impl BrowserApp {
             .child(
                 div()
                     .id(id)
+                    .role(Role::Button)
+                    .aria_label(title)
+                    .aria_expanded(is_open)
                     .w_full()
                     .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .gap_y_1()
                     .px_3()
                     .py_2()
                     .cursor_pointer()
@@ -11779,8 +12496,7 @@ impl BrowserApp {
                     .when(!summary.is_empty(), |row| {
                         row.child(
                             div()
-                                .flex_none()
-                                .max_w(px(170.0))
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .truncate()
@@ -11890,6 +12606,7 @@ impl BrowserApp {
 
         div()
             .id("settings-panel-scroll")
+            .track_scroll(&self.settings_scroll)
             .w_full()
             .min_w_0()
             .flex()
@@ -12019,11 +12736,13 @@ impl BrowserApp {
                 "General & Omnibox",
                 general_summary,
                 || {
-                    let cur_engine = self.settings.search_engine;
-                    let engine_idx = SearchEngine::ALL
-                        .iter()
-                        .position(|e| *e == cur_engine)
-                        .unwrap_or(0);
+                    let folder_label = match self.effective_download_folder() {
+                        Some(folder) if self.settings.download_folder.is_none() => {
+                            format!("{} (system default)", folder.display())
+                        }
+                        Some(folder) => folder.display().to_string(),
+                        None => "System Downloads folder".to_string(),
+                    };
                     div()
                         .w_full()
                         .min_w_0()
@@ -12041,21 +12760,13 @@ impl BrowserApp {
                                         .text_color(theme.muted_foreground)
                                         .child("Default Search Engine"),
                                 )
-                                .child(
-                                    TabBar::new("set-search-engine-tabs")
-                                        .segmented()
-                                        .selected_index(engine_idx)
-                                        .on_click(cx.listener(|this, idx: &usize, _, cx| {
-                                            if let Some(&eng) = SearchEngine::ALL.get(*idx) {
-                                                this.set_search_engine(eng, cx);
-                                            }
-                                        }))
-                                        .children(
-                                            SearchEngine::ALL
-                                                .into_iter()
-                                                .map(|eng| Tab::new().label(eng.label())),
-                                        ),
-                                ),
+                                .child(Self::settings_choices(
+                                    "set-search-engine",
+                                    SearchEngine::ALL.map(|engine| (engine, engine.label())),
+                                    self.settings.search_engine,
+                                    Self::set_search_engine,
+                                    cx,
+                                )),
                         )
                         .child(
                             div()
@@ -12080,20 +12791,15 @@ impl BrowserApp {
                                         .gap_2()
                                         .child(
                                             div()
+                                                .id("download-folder-path")
                                                 .min_w_0()
                                                 .text_xs()
                                                 .text_color(theme.foreground)
                                                 .truncate()
-                                                .child(match self.effective_download_folder() {
-                                                    Some(folder) => {
-                                                        let shown = folder.display().to_string();
-                                                        if self.settings.download_folder.is_none() {
-                                                            format!("{shown} (system default)")
-                                                        } else {
-                                                            shown
-                                                        }
-                                                    }
-                                                    None => "System Downloads folder".to_string(),
+                                                .child(folder_label.clone())
+                                                .tooltip(move |window, cx| {
+                                                    gpui_kit::component::tooltip::Tooltip::new(folder_label.clone())
+                                                        .build(window, cx)
                                                 }),
                                         )
                                         .child(
@@ -12167,6 +12873,7 @@ impl BrowserApp {
                                 .w_full()
                                 .min_w_0()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
@@ -12175,7 +12882,7 @@ impl BrowserApp {
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .child(format!(
-                                            "Browsing history: {} {} (max 5,000)",
+                                            "History: {} {} (max 5,000)",
                                             self.history.entries.len(),
                                             if self.history.entries.len() == 1 { "page" } else { "pages" }
                                         )),
@@ -12565,17 +13272,6 @@ impl BrowserApp {
                 "WebMCP Engine & Permissions",
                 webmcp_summary,
                 || {
-                    let approval_timeout_idx = APPROVAL_TIMEOUT_CHOICES
-                        .iter()
-                        .position(|(secs, _)| *secs == self.settings.approval_timeout_secs)
-                        .unwrap_or(1);
-                    let policy_idx = if self.settings.tab_exposure_policy
-                        == TabExposurePolicy::ActiveTabOnly
-                    {
-                        0
-                    } else {
-                        1
-                    };
                     div()
                         .w_full()
                         .min_w_0()
@@ -12680,21 +13376,14 @@ impl BrowserApp {
                                         .text_color(theme.foreground)
                                         .child("Multi-Tab Context Policy"),
                                 )
-                                .child(
-                                    TabBar::new("set-tab-policy-tabs")
-                                        .segmented()
-                                        .selected_index(policy_idx)
-                                        .on_click(cx.listener(|this, idx: &usize, _, cx| {
-                                            let next = if *idx == 0 {
-                                                TabExposurePolicy::ActiveTabOnly
-                                            } else {
-                                                TabExposurePolicy::AllTabsNamespaced
-                                            };
-                                            this.set_exposure_policy(next, cx);
-                                        }))
-                                        .child(Tab::new().label("Active Tab Only"))
-                                        .child(Tab::new().label("All Tabs (Namespaced)")),
-                                ),
+                                .child(Self::settings_choices(
+                                    "set-tab-policy",
+                                    [TabExposurePolicy::ActiveTabOnly, TabExposurePolicy::AllTabsNamespaced]
+                                        .map(|policy| (policy, policy.label())),
+                                    self.settings.tab_exposure_policy,
+                                    |this, policy, _, cx| this.set_exposure_policy(policy, cx),
+                                    cx,
+                                )),
                         )
                         // Approval Wait Time
                         .child(
@@ -12712,23 +13401,18 @@ impl BrowserApp {
                                         .text_xs()
                                         .font_medium()
                                         .text_color(theme.foreground)
-                                        .child("Approval Wait Time"),
-                                )
-                                .child(
-                                    TabBar::new("set-approval-timeout-tabs")
-                                        .segmented()
-                                        .selected_index(approval_timeout_idx)
-                                        .on_click(cx.listener(|this, idx: &usize, _, cx| {
-                                            if let Some((secs, _)) =
-                                                APPROVAL_TIMEOUT_CHOICES.get(*idx)
-                                            {
-                                                this.set_approval_timeout_secs(*secs, cx);
-                                            }
-                                        }))
-                                        .children(APPROVAL_TIMEOUT_CHOICES.iter().map(
-                                            |(_, label)| Tab::new().label(*label),
+                                        .child(format!(
+                                            "Approval Wait Time · {}",
+                                            self.settings.approval_timeout_label()
                                         )),
                                 )
+                                .child(Self::settings_choices(
+                                    "set-approval-timeout",
+                                    APPROVAL_TIMEOUT_CHOICES,
+                                    self.settings.approval_timeout_secs,
+                                    |this, secs, _, cx| this.set_approval_timeout_secs(secs, cx),
+                                    cx,
+                                ))
                                 .child(
                                     div()
                                         .w_full()
@@ -13319,6 +14003,8 @@ impl BrowserApp {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
+                                .gap_1()
                                 .items_center()
                                 .justify_between()
                                 .child(
@@ -13326,7 +14012,7 @@ impl BrowserApp {
                                         .text_xs()
                                         .font_medium()
                                         .text_color(theme.foreground)
-                                        .child("Direct API (Claude or OpenAI-Compatible) & Custom ACP"),
+                                        .child("Direct API & Custom ACP"),
                                 )
                                 .child(
                                     div()
@@ -13353,7 +14039,7 @@ impl BrowserApp {
                                         ),
                                 ),
                         )
-                        .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API Base URL"))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child("Base URL (Claude or OpenAI-compatible)"))
                         .child(Input::new(&self.direct_url_input).small())
                         .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API Model"))
                         .child(Input::new(&self.direct_model_input).small())
@@ -13532,6 +14218,7 @@ impl BrowserApp {
                             col.child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
@@ -13766,13 +14453,14 @@ impl BrowserApp {
         let tab = self.active_tab();
         let origin_label = tab
             .map(|t| {
-                if t.is_new_tab() {
+                let label = if t.is_new_tab() {
                     "New Tab".to_string()
                 } else if !t.origin.is_empty() {
                     t.origin.clone()
                 } else {
                     t.url.clone()
-                }
+                };
+                if t.is_inprivate { format!("InPrivate · {label}") } else { label }
             })
             .unwrap_or_else(|| "New Tab".to_string());
         let is_https = tab.is_some_and(|t| t.url.starts_with("https://"));
@@ -13791,12 +14479,19 @@ impl BrowserApp {
             TabExposurePolicy::ActiveTabOnly => "Active Tab",
             TabExposurePolicy::AllTabsNamespaced => "All Tabs",
         };
-        let center_text = if let Some((msg, is_err)) = &self.status_toast {
+        let center_text = if self.settings.load_failed {
+            Some(("Can't read settings.json. Original kept. Repair the file and restart.".to_string(), true))
+        } else if self.settings_save_failed {
+            Some(("Settings not saved. Check profile permissions and free space.".to_string(), true))
+        } else if let Some((_, msg, is_err)) = self.status_toast.as_ref()
+            .filter(|(id, _, _)| *id == self.active_tab_id)
+        {
             Some((msg.clone(), *is_err))
         } else {
-            self.last_action_summary
-                .as_ref()
-                .map(|s| (s.clone(), false))
+            tab.and_then(|t| t.last_result.as_ref()).map(|result| {
+                let state = if result.ok { "succeeded" } else { "failed" };
+                (format!("{} {state} · {} ms", result.tool_name, result.duration_ms), !result.ok)
+            })
         };
 
         StatusBar::new()
@@ -13840,8 +14535,13 @@ impl BrowserApp {
                     ),
             )
             .when_some(center_text, |bar, (text, is_err)| {
+                let message = text.clone();
                 bar.child(
                     div()
+                        .id("status-message")
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(message.clone()).build(window, cx)
+                        })
                         .text_color(if is_err {
                             theme.danger
                         } else {
@@ -14244,6 +14944,13 @@ impl BrowserApp {
             ];
             let mut actions = Vec::new();
             for (label, icon, kws, act) in entries {
+                match &act {
+                    PaletteAction::ToggleBookmark if !self.active_tab().is_some_and(|tab| self.can_bookmark(tab)) => continue,
+                    PaletteAction::OpenDevTools | PaletteAction::RunCdpProbe | PaletteAction::FindInPage
+                        if !self.active_tab().is_some_and(TabState::can_inspect) => continue,
+                    PaletteAction::RescanTools if self.active_tab_is_new_tab() => continue,
+                    _ => {}
+                }
                 group = group.item(CommandItem::new().label(label).icon(icon).keywords(kws));
                 actions.push(act);
             }
@@ -14343,7 +15050,9 @@ impl Render for BrowserApp {
         }
         let theme = cx.theme().clone();
         let webview_host = self.webview_host.clone();
-        let host_error = self.host_error.clone();
+        let host_error = self.host_error.clone().or_else(|| {
+            self.active_tab().and_then(|tab| tab.creation_error.clone())
+        });
         let env_ready = self.env_ready;
 
         let is_new_tab = self.active_tab_is_new_tab();
@@ -14549,6 +15258,20 @@ impl Render for BrowserApp {
 
 fn origin_from_url(url: &str) -> String {
     storage::origin_from_url(url)
+}
+
+fn tab_label(tab: &TabState) -> String {
+    let title = if tab.title.trim().is_empty() {
+        &tab.url
+    } else {
+        &tab.title
+    };
+    match (tab.is_inprivate, tab.pinned) {
+        (true, true) => format!("InPrivate · Pinned · {title}"),
+        (true, false) => format!("InPrivate · {title}"),
+        (false, true) => format!("Pinned · {title}"),
+        (false, false) => title.clone(),
+    }
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -14906,6 +15629,110 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn reopened_pinned_tab_goes_back_in_the_pinned_group() {
+        let mut tabs = vec![
+            TabState::new(TabId(1), "https://first.test".into()),
+            TabState::new(TabId(2), NEW_TAB_URL.into()),
+            TabState::new(TabId(3), "https://reopened.test".into()),
+        ];
+        tabs[0].pinned = true;
+        let closed = ClosedTab {
+            url: tabs[2].url.clone(),
+            title: "Reopened".into(),
+            pinned: true,
+        };
+        restore_tab_details(&mut tabs, TabId(3), closed);
+        assert_eq!(tabs.iter().map(|t| t.id.0).collect::<Vec<_>>(), [1, 3, 2]);
+        assert_eq!(tabs[1].title, "Reopened");
+        assert!(tabs[1].pinned);
+    }
+
+    #[::core::prelude::v1::test]
+    fn downloads_keep_active_transfers_even_after_many_newer_files() {
+        let mut items: Vec<_> = (0..30).map(|id| DownloadItem {
+            id: id.to_string(),
+            filename: "file".into(),
+            path: String::new(),
+            received_bytes: 0,
+            total_bytes: 0,
+            state: DownloadState::Completed,
+        }).collect();
+        items[29].state = DownloadState::InProgress;
+        trim_downloads(&mut items);
+        assert_eq!(items.len(), 26);
+        assert_eq!(items[24].id, "24");
+        assert_eq!(items[25].id, "29");
+        items[25].state = DownloadState::Interrupted;
+        trim_downloads(&mut items);
+        assert_eq!(items.len(), 25);
+    }
+
+    #[::core::prelude::v1::test]
+    fn omnibox_preserves_active_edits_and_never_submits_a_stale_row() {
+        let mut dropdown = OmniboxDropdown {
+            open: true,
+            editing: true,
+            typed: "intra".into(),
+            inline: Some(InlineCompletion {
+                text: "intranet".into(),
+                url: "http://intranet".into(),
+            }),
+            suggestions: vec![UrlSuggestion {
+                title: "Previous tab".into(),
+                url: "https://previous.test/".into(),
+            }],
+            selected: Some(0),
+            ..Default::default()
+        };
+        assert!(dropdown.defer_url_change());
+        assert!(dropdown.deferred_url_change);
+        assert_eq!(dropdown.submit_target("https://new.test/"), "https://new.test/");
+        assert_eq!(dropdown.submit_target("intranet"), "http://intranet");
+        dropdown.editing = false;
+        assert!(!dropdown.defer_url_change());
+    }
+
+    #[::core::prelude::v1::test]
+    fn child_tabs_inherit_source_privacy_and_late_events_never_become_regular() {
+        let regular = TabState::new(TabId(1), "https://regular.test".into());
+        let mut private = TabState::new(TabId(2), "https://private.test".into());
+        private.is_inprivate = true;
+        let mut tabs = vec![regular, private];
+        let mut traces = Vec::new();
+        let mut trace = |tabs: &[TabState], id, url: &str| {
+            record_tab_trace(
+                tabs,
+                &mut traces,
+                TraceEvent::new(id, TraceKind::Navigation, url, Some(serde_json::json!({ "url": url }))),
+            );
+        };
+        assert_eq!(tab_is_inprivate(&tabs, TabId(1)), Some(false));
+        assert_eq!(tab_is_inprivate(&tabs, TabId(2)), Some(true));
+        trace(&tabs, TabId(1), &tabs[0].url);
+        trace(&tabs, TabId(2), &tabs[1].url);
+        tabs.pop();
+        assert_eq!(tab_is_inprivate(&tabs, TabId(2)), None);
+        trace(&tabs, TabId(2), "https://private.test/late");
+        let exported = serde_json::to_string(&traces).unwrap();
+        assert!(exported.contains("regular.test"));
+        assert!(!exported.contains("private.test"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn tab_menu_marks_pinned_and_private_tabs_even_with_a_missing_title() {
+        let mut tab = TabState::new(TabId(1), "https://example.test/".to_string());
+        tab.title.clear();
+        tab.pinned = true;
+        tab.is_inprivate = true;
+        assert_eq!(tab_label(&tab), "InPrivate · Pinned · https://example.test/");
+        tab.title = "🗂 Local example".into();
+        tab.is_inprivate = false;
+        assert_eq!(tab_label(&tab), "Pinned · 🗂 Local example");
+        tab.pinned = false;
+        assert_eq!(tab_label(&tab), "🗂 Local example");
+    }
+
+    #[::core::prelude::v1::test]
     fn startup_selects_search_with_canvas_second_when_no_page_is_open() {
         for saved in [
             SavedSession::default(),
@@ -14918,7 +15745,7 @@ mod tests {
                 active_index: 0,
             },
         ] {
-            let (tabs, active) = startup_tabs(saved, "");
+            let (tabs, active) = startup_tabs(saved, "", "");
             assert_eq!(tabs.len(), 2);
             assert_eq!(active, 0);
             assert_eq!(tabs[0].id, TabId(1));
@@ -14940,7 +15767,7 @@ mod tests {
             tabs: vec![favorites, saved_tab(""), saved_tab("https://example.org/")],
             active_index: 2,
         };
-        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:5123/");
+        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:5123/", "");
         assert_eq!(tabs.len(), 2);
         assert_eq!(active, 1);
         assert_eq!(tabs[0].url, "http://127.0.0.1:5123/favorites");
@@ -14957,11 +15784,28 @@ mod tests {
                 tabs: urls.iter().map(|url| saved_tab(url)).collect(),
                 active_index: urls.len() - 1,
             };
-            let (tabs, active) = startup_tabs(saved, "");
+            let (tabs, active) = startup_tabs(saved, "", "");
             assert_eq!(tabs.len(), urls.len());
             assert_eq!(active, urls.len() - 1);
             assert_eq!(tabs[active].url, CANVAS_URL);
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn playground_reopens_on_the_new_port_without_remapping_other_local_servers() {
+        let old = "http://127.0.0.1:1234/";
+        let new = "http://127.0.0.1:2345/";
+        let other = "http://127.0.0.1:12345/";
+        let alias = playground_server::persistent_url(old, old);
+        assert_eq!(alias, playground_server::PLAYGROUND_ALIAS);
+        assert_eq!(playground_server::persistent_url(other, old), other);
+        let saved = SavedSession {
+            tabs: vec![saved_tab(other), saved_tab(alias)],
+            active_index: 1,
+        };
+        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:3456/", new);
+        assert_eq!(tabs[0].url, other);
+        assert_eq!(tabs[active].url, new);
     }
 
     #[::core::prelude::v1::test]
@@ -15020,6 +15864,102 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn runner_drafts_preserve_unfinished_json_only_for_the_original_registration() {
+        let mut tool: ToolDescriptor = serde_json::from_value(serde_json::json!({
+            "name": "lookup", "description": "test", "source": "imperativeDocument",
+            "inputSchema": {"type":"object", "properties":{"k":{"type":"string"}}}
+        })).unwrap();
+        let draft = |tool: &ToolDescriptor| RunnerDraft {
+            tool: tool.clone(),
+            mode: RunnerMode::Json,
+            json: "{\"k\":".into(),
+            fields: Vec::new(),
+            error: Some("unfinished".into()),
+        };
+        let mut drafts = HashMap::from([(TabId(1), draft(&tool)), (TabId(2), draft(&tool))]);
+        assert!(RunnerDraft::take_for(&mut drafts, TabId(3), &tool).is_none());
+        let saved = RunnerDraft::take_for(&mut drafts, TabId(1), &tool).unwrap();
+        assert_eq!(saved.json, "{\"k\":");
+        assert_eq!(saved.error.as_deref(), Some("unfinished"));
+        assert_eq!(saved.mode, RunnerMode::Json);
+        tool.input_schema["properties"]["k"]["type"] = "integer".into();
+        assert!(RunnerDraft::take_for(&mut drafts, TabId(2), &tool).is_none());
+        assert!(drafts.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn navigating_a_tab_retires_all_its_calls_without_consuming_other_replies() {
+        let mut pending = HashMap::new();
+        let mut waiting = Vec::new();
+        for (id, tab) in [("one", 1), ("two", 1), ("other", 2)] {
+            let (sender, receiver) = oneshot::channel();
+            pending.insert(id.to_string(), PendingToolCall {
+                call_id: id.into(),
+                tab_id: TabId(tab),
+                tool: serde_json::from_value(serde_json::json!({
+                    "name":"lookup", "description":"test", "source":"imperativeDocument",
+                    "inputSchema":{"type":"object"}
+                })).unwrap(),
+                started_at: std::time::Instant::now(),
+                response_tx: Some(sender),
+            });
+            waiting.push(receiver);
+        }
+        for id in PendingToolCall::bridge_ids_for_tab(&pending, TabId(1)) {
+            let p = pending.remove(&id).unwrap();
+            let res = p.failure("navigated");
+            p.response_tx.unwrap().send(Ok(res)).unwrap();
+        }
+        for rx in &mut waiting[..2] {
+            let result = rx.try_recv().unwrap().unwrap();
+            assert!(!result.ok);
+            assert_eq!(result.error.as_deref(), Some("navigated"));
+            assert!(PendingToolCall::take_bridge_result(&mut pending, TabId(1), &result).is_none());
+        }
+        let result = pending["other"].failure("fixture");
+        assert!(PendingToolCall::take_bridge_result(&mut pending, TabId(1), &result).is_none());
+        assert!(!pending["other"].abandoned());
+        drop(waiting);
+        let call = PendingToolCall::take_bridge_result(&mut pending, TabId(2), &result).unwrap();
+        assert!(call.abandoned());
+        assert!(PendingToolCall::take_bridge_result(&mut pending, TabId(2), &result).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn internal_error_and_previous_origin_cannot_replace_the_retry_address() {
+        let tab = TabState::new(TabId(10), "https://example.test/first".into());
+        assert!(!tab.accepts_bridge_document("chrome-error://chromewebdata/"));
+        assert!(!tab.accepts_bridge_document("https://other.example.test/first"));
+        assert!(tab.accepts_bridge_document("https://example.test/second#updated"));
+        assert!(!TabState::new(TabId(10), NEW_TAB_URL.into()).accepts_bridge_document("about:blank"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn aborted_download_restores_document_origin_and_preserves_network_errors() {
+        let mut tab = TabState::new(TabId(10), "https://files.example.test/report".into());
+        tab.webview_created = true;
+        assert!(!tab.restore_retained_source(None));
+        assert!(!tab.restore_retained_source(Some(tab.url.clone())));
+        assert!(tab.restore_retained_source(Some("https://reports.example.test/list".into())));
+        assert_eq!(tab.origin, "https://reports.example.test");
+        assert_eq!(tab.url, "https://reports.example.test/list");
+    }
+
+    #[::core::prelude::v1::test]
+    fn first_navigation_download_keeps_the_controller_but_never_restores_the_attachment() {
+        for source in ["about:blank", ""] {
+            let mut tab = TabState::new(TabId(4), "https://files.example.test/report".into());
+            tab.webview_created = true;
+            tab.origin = "https://files.example.test".to_string();
+            tab.pinned = true;
+            assert!(tab.restore_retained_source(Some(source.into())));
+            assert!(tab.is_new_tab() && tab.webview_created && tab.pinned);
+            assert!(!tab.can_attach());
+            assert!(tab.origin.is_empty());
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn navigation_resets_site_access_and_old_tool_results() {
         let mut tab = TabState::new(TabId(1), "https://example.test/".into());
         tab.loading = false;
@@ -15050,6 +15990,160 @@ mod tests {
         );
         assert_eq!(origin_from_url("mcpbrowser://newtab"), "mcpbrowser://newtab");
         assert_eq!(origin_from_url("about:blank"), "");
+    }
+
+    #[::core::prelude::v1::test]
+    fn rescanning_requires_a_loaded_page_but_allows_local_inprivate_tools() {
+        let mut tab = TabState::new(TabId(10), NEW_TAB_URL.into());
+        assert!(tab.rescan_unavailable().is_some());
+        tab = TabState::new(TabId(11), "https://example.test/".into());
+        tab.ready = true;
+        assert!(tab.rescan_unavailable().is_some());
+        tab.loading = false;
+        assert!(tab.rescan_unavailable().is_none());
+        tab.is_inprivate = true;
+        assert!(tab.rescan_unavailable().is_none());
+        tab.ready = false;
+        assert!(tab.rescan_unavailable().is_some());
+        tab.creation_error = Some("failed".into());
+        assert!(tab.rescan_unavailable().unwrap().contains("Reload"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn quick_prompts_match_the_active_page_and_available_tools() {
+        let mut tab = TabState::new(TabId(10), NEW_TAB_URL.into());
+        assert!(tab.agent_starters(false).is_empty());
+        assert_eq!(tab.agent_starters(true).len(), 1);
+        tab.url = "https://example.test/".into();
+        tab.loading = true;
+        assert!(tab.agent_starters(false).is_empty());
+        tab.loading = false;
+        tab.creation_error = Some("failed".into());
+        assert!(tab.agent_starters(false).is_empty());
+        tab.creation_error = None;
+        assert_eq!(tab.agent_starters(false).len(), 2);
+        tab.tools.push(serde_json::from_value(serde_json::json!({
+            "name": "example", "description": "test", "source": "imperativeDocument",
+            "inputSchema": {"type":"object"}
+        })).unwrap());
+        let has_read_only_prompt = |tab: &TabState| {
+            tab.agent_starters(false).iter().any(|(label, _)| label.contains("read-only"))
+        };
+        assert!(!has_read_only_prompt(&tab));
+        tab.tools[0].annotations.read_only_hint = Some(true);
+        assert!(has_read_only_prompt(&tab));
+        tab.is_inprivate = true;
+        assert!(tab.agent_starters(true).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn changing_favorites_withdraws_previews_but_keeps_other_requests() {
+        let make = |preview| {
+            let (response_tx, rx) = oneshot::channel();
+            let registration = serde_json::from_value(serde_json::json!({
+                "name":"delete_favorite_folder", "description":"test", "source":"imperativeDocument",
+                "inputSchema":{"type":"object"}
+            })).unwrap();
+            (PendingApproval {
+                call_id: Uuid::new_v4().to_string(), tab_id: TabId(1),
+                tool_name: "delete_favorite_folder".into(), origin: "https://example.test".into(),
+                arguments: serde_json::json!({}), favorites_preview: preview,
+                action: PendingApprovalAction::WebMcp { registration, response_tx },
+            }, rx)
+        };
+        let (first, mut result) = make(Some("Delete 2 favorites".into()));
+        let (other, mut rx) = make(None);
+        let mut queue = vec![first, other];
+        assert!(cancel_stale_favorites_previews(&mut queue));
+        assert!(result.try_recv().unwrap().unwrap_err().contains("Favorites changed"));
+        assert_eq!(queue.len(), 1);
+        assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(!cancel_stale_favorites_previews(&mut queue));
+    }
+
+    #[::core::prelude::v1::test]
+    fn private_tabs_never_enter_agent_context_or_queued_targets() {
+        let mut hidden = TabState::new(TabId(10), "https://private.test/secret-marker".into());
+        hidden.title = "secret-marker".into();
+        hidden.is_inprivate = true;
+        hidden.tools.push(serde_json::from_value(serde_json::json!({
+            "name": "secret-marker", "description": "test", "source": "imperativeDocument",
+            "inputSchema": {"type":"object"}
+        })).unwrap());
+        let public = TabState::new(TabId(11), "https://example.test/".into());
+        let tabs = vec![hidden, public];
+        let ids = [TabId(10), TabId(11), TabId(99)];
+        assert!(!tabs[0].can_attach());
+        let active_only = TabExposurePolicy::ActiveTabOnly;
+        let context = BrowserApp::agent_page_context(Some(&tabs[0]), &tabs, &ids, active_only);
+        assert!(!context.contains("secret-marker"));
+        assert!(context.contains("example.test"));
+        assert!(context.contains("browser_switch_tab"));
+        let all = BrowserApp::agent_page_context(
+            Some(&tabs[0]), &tabs, &ids, TabExposurePolicy::AllTabsNamespaced,
+        );
+        assert!(all.contains("browser_read_page(tabId=") && !all.contains("browser_switch_tab"));
+        assert!(!all.contains("secret-marker"));
+        assert!(BrowserApp::agent_page_context(Some(&tabs[0]), &tabs, &[], active_only).is_empty());
+        let targets = PromptTargets::capture(Some(&tabs[0]), &tabs, &ids);
+        assert_eq!(targets.active, None);
+        assert_eq!(targets.attached, vec![(TabId(11), tabs[1].url.clone())]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn queued_agent_turn_detects_tab_switch_navigation_and_closed_attachment() {
+        let mut tabs = vec![
+            TabState::new(TabId(1), "https://example.test/".into()),
+            TabState::new(TabId(2), "https://fixture.test/".into()),
+        ];
+        let capture = |tabs: &[TabState], index: usize| {
+            PromptTargets::capture(Some(&tabs[index]), tabs, &[TabId(2)])
+        };
+        let submitted = capture(&tabs, 0);
+        tabs[0].title = "Title finished loading".into();
+        assert_eq!(submitted, capture(&tabs, 0));
+        assert_ne!(submitted, capture(&tabs, 1));
+        assert_ne!(submitted, capture(&tabs[..1], 0));
+        tabs[0].url.push_str("different");
+        assert_ne!(submitted, capture(&tabs, 0));
+    }
+
+    #[::core::prelude::v1::test]
+    fn clearing_saved_chats_requires_a_successful_write_and_keeps_the_active_chat() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let path = root.join("chats.json");
+        let active = vec![ChatEntry::User { id: 2, text: "Current".into() }];
+        let mut history = vec![SavedChatSession {
+            id: 1, title: "Previous".into(), agent: AgentKind::OpenAiCodex, entries: Vec::new(),
+        }];
+        PersistedChats { active_entries: active.clone(), history: history.clone() }.save(&path).unwrap();
+        assert!(PersistedChats::clear_archive(&root, &active, &mut history).is_err());
+        assert_eq!(history.len(), 1);
+        assert_eq!(PersistedChats::load(&path).history.len(), 1);
+        PersistedChats::clear_archive(&path, &active, &mut history).unwrap();
+        let reopened = PersistedChats::load(&path);
+        assert!(history.is_empty() && reopened.history.is_empty());
+        assert_eq!(reopened.active_entries.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn restored_chats_retire_unfinished_cards_and_drop_live_bridge_ids() {
+        let card = |status: &str| ChatEntry::ToolCall {
+            id: 1, tool_call_id: "agent".into(), bridge_call_id: Some("live-call".into()),
+            title: "Test".into(), raw_tool_name: "test".into(), status: status.into(),
+            arguments: None, result: None, duration_ms: None, ok: None,
+        };
+        let mut entries = vec![card("Running"), card("InProgress"), card("Pending"), card("Completed")];
+        assert!(!serde_json::to_string(&entries).unwrap().contains("live-call"));
+        assert!(interrupt_pending_cards(&mut entries));
+        for entry in &entries[..3] {
+            assert!(matches!(entry, ChatEntry::ToolCall {
+                status, bridge_call_id: None, ok: Some(false), ..
+            } if status == "Interrupted"));
+        }
+        assert!(matches!(&entries[3], ChatEntry::ToolCall { status, .. } if status == "Completed"));
+        assert!(!interrupt_pending_cards(&mut entries));
     }
 
     #[::core::prelude::v1::test]

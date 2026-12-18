@@ -6,6 +6,28 @@ use webmcp_protocol::CustomToolSpec;
 
 pub const NEW_TAB_URL: &str = "mcpbrowser://newtab";
 
+/// Write alongside the destination so a short write or a blocked replacement
+/// cannot truncate the last good profile data. Never delete the old file first.
+pub fn write_profile_file(path: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::{fs, io::Write};
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::File::create_new(&temp)?;
+    let written = file.write_all(data.as_ref());
+    drop(file);
+    if let Err(error) = written.and_then(|_| fs::rename(&temp, path)) {
+        let _ = fs::remove_file(temp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub fn save_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    write_profile_file(path, serde_json::to_vec_pretty(value)?)
+}
+
 /// Returns the root application data directory (`%LOCALAPPDATA%\mcpbrowser` on Windows).
 pub fn app_data_root() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -361,11 +383,8 @@ impl HistoryStore {
     }
 
     pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+        if let Err(error) = save_json(path, self) {
+            tracing::warn!(%error, file = ?path.file_name(), "Unable to save profile data");
         }
     }
 
@@ -452,6 +471,18 @@ impl HistoryStore {
         matches.into_iter().take(limit).collect()
     }
 
+    /// Only remove entries from the UI after the profile file has been replaced.
+    pub fn delete_and_save(&mut self, path: &Path, url: Option<&str>) -> std::io::Result<usize> {
+        let mut next = self.clone();
+        let count = match url {
+            Some(url) => usize::from(next.remove(url)),
+            None => next.clear(),
+        };
+        save_json(path, &next)?;
+        *self = next;
+        Ok(count)
+    }
+
     /// Remove one URL from history. Returns true when it was there.
     pub fn remove(&mut self, url: &str) -> bool {
         let before = self.entries.len();
@@ -502,11 +533,8 @@ impl SavedSession {
     }
 
     pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+        if let Err(error) = save_json(path, self) {
+            tracing::warn!(%error, file = ?path.file_name(), "Unable to save profile data");
         }
     }
 }
@@ -613,11 +641,8 @@ impl CustomToolStore {
     }
 
     pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+        if let Err(error) = save_json(path, self) {
+            tracing::warn!(%error, file = ?path.file_name(), "Unable to save profile data");
         }
     }
 
@@ -931,10 +956,9 @@ impl CustomToolSkillStore {
     }
 
     pub fn save(path: &Path, content: &str) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Err(error) = write_profile_file(path, content) {
+            tracing::warn!(%error, "Unable to save skill");
         }
-        let _ = std::fs::write(path, content);
     }
 
     pub fn reset_to_default(path: &Path) -> String {
@@ -990,10 +1014,9 @@ impl SiteSkillStore {
     }
 
     pub fn save(path: &Path, content: &str) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Err(error) = write_profile_file(path, content) {
+            tracing::warn!(%error, "Unable to save skill");
         }
-        let _ = std::fs::write(path, content);
     }
 
     pub fn delete(path: &Path) -> bool {
@@ -1072,6 +1095,21 @@ impl SiteSkillStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_writes_replace_whole_files_and_clean_up_failed_replacements() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let file = root.join("profile.json");
+        write_profile_file(&file, "long original value").unwrap();
+        write_profile_file(&file, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        let blocked = root.join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(write_profile_file(&blocked, "cannot replace a directory").is_err());
+        assert!(blocked.is_dir());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn legacy_saved_packs_yield_to_native_tools_unless_explicitly_selected() {
@@ -1185,6 +1223,27 @@ mod tests {
         assert!(SiteSkillStore::exists_non_empty(&tmp));
         assert!(SiteSkillStore::delete(&tmp));
         assert!(!SiteSkillStore::exists_non_empty(&tmp));
+    }
+
+    #[test]
+    fn history_deletion_retains_entries_until_the_file_is_replaced() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let file = root.join("history.json");
+        let blocked = root.join("blocked");
+        let mut store = HistoryStore::default();
+        let url = "https://example.test/one";
+        store.record_visit(url, "One");
+        store.record_visit("https://example.test/two", "Two");
+        save_json(&file, &store).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        for target in [Some(url), None] {
+            assert!(store.delete_and_save(&blocked, target).is_err());
+            assert_eq!(store.entries, HistoryStore::load(&file).entries);
+            assert_eq!(store.delete_and_save(&file, target).unwrap(), 1);
+            assert_eq!(store.entries, HistoryStore::load(&file).entries);
+        }
+        assert!(store.entries.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

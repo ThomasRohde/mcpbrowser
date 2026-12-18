@@ -157,13 +157,23 @@ pub enum HostEvent {
     TabReady {
         tab_id: TabId,
     },
+    TabCreationFailed {
+        tab_id: TabId,
+        message: String,
+    },
     NavigationStarting {
         tab_id: TabId,
         url: String,
     },
+    /// The renderer has committed a new document. Downloads never reach this point.
+    ContentLoading {
+        tab_id: TabId,
+    },
     NavigationCompleted {
         tab_id: TabId,
         success: bool,
+        /// A download can cancel navigation while leaving the old document live.
+        retained_source: Option<String>,
     },
     SourceChanged {
         tab_id: TabId,
@@ -254,7 +264,9 @@ mod win {
         COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
-        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, CreateCoreWebView2EnvironmentWithOptions,
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_WEB_ERROR_STATUS,
+        COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+        CreateCoreWebView2EnvironmentWithOptions,
         ICoreWebView2, ICoreWebView2_2, ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_11,
         ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2Controller, ICoreWebView2Environment,
         ICoreWebView2Environment9, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
@@ -263,7 +275,7 @@ mod win {
     use webview2_com::{
         AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
         BytesReceivedChangedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
-        ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
+        ContentLoadingEventHandler, ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
         CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, CustomItemSelectedEventHandler,
         DocumentTitleChangedEventHandler, DownloadStartingEventHandler,
@@ -308,16 +320,113 @@ mod win {
     };
     use windows_core::{HSTRING, Interface, PCSTR, PCWSTR, PWSTR};
 
+    /// Keep a request alive until both its controller and bridge are ready.
+    /// Identity matters: returning to a New Tab and navigating again can reuse a TabId.
+    #[derive(Clone)]
     struct PendingTab {
         tab_id: TabId,
-        initial_url: String,
+        initial_url: Rc<RefCell<String>>,
         in_private: bool,
+    }
+
+    impl PendingTab {
+        fn new(tab_id: TabId, initial_url: String, in_private: bool) -> Self {
+            Self {
+                tab_id,
+                initial_url: Rc::new(RefCell::new(initial_url)),
+                in_private,
+            }
+        }
+
+        fn matches(&self, other: &Self) -> bool {
+            Rc::ptr_eq(&self.initial_url, &other.initial_url)
+        }
+
+        fn finish(&self, pending: &mut Vec<PendingTab>) -> Option<String> {
+            let index = pending.iter().position(|tab| self.matches(tab))?;
+            pending.remove(index);
+            Some(self.initial_url.take())
+        }
+    }
+
+    #[cfg(test)]
+    mod pending_tests {
+        use super::*;
+
+        #[test]
+        fn pending_controller_uses_latest_url_once_after_bridge_is_ready() {
+            let request = PendingTab::new(TabId(1), "https://first.test".into(), false);
+            let mut queue = vec![request.clone()];
+            queue[0].initial_url.replace("https://latest.test".into());
+            assert_eq!(request.finish(&mut queue).as_deref(), Some("https://latest.test"));
+            assert!(queue.is_empty());
+            assert_eq!(request.finish(&mut queue), None);
+        }
+
+        #[test]
+        fn late_controller_or_bridge_callback_cannot_steal_a_reused_tab() {
+            let id = TabId(1);
+            let old = PendingTab::new(id, "https://closed.test".into(), true);
+            let mut queue = vec![old.clone()];
+            queue.retain(|t| t.tab_id != id);
+            let new = PendingTab::new(id, "https://new.test".into(), true);
+            queue.push(new.clone());
+            assert!(!queue.iter().any(|t| old.matches(t)));
+            assert_eq!(old.finish(&mut queue), None);
+            assert_eq!(new.finish(&mut queue).as_deref(), Some("https://new.test"));
+        }
     }
 
     struct LiveTab {
         controller: ICoreWebView2Controller,
         webview: ICoreWebView2,
         in_private: bool,
+        bridge_script: Rc<RefCell<BridgeScript>>,
+    }
+
+    /// Settings changes can arrive faster than WebView2 installs startup scripts.
+    /// Keep the last working script until the newer installation succeeds.
+    #[derive(Default)]
+    struct BridgeScript {
+        requested: u64,
+        installed: Option<(u64, String)>,
+    }
+
+    impl BridgeScript {
+        fn request(&mut self) -> u64 {
+            self.requested += 1;
+            self.requested
+        }
+
+        fn obsolete_id(&mut self, version: u64, id: String) -> Option<String> {
+            if self.installed.as_ref().is_some_and(|(current, _)| *current > version) {
+                return Some(id);
+            }
+            self.installed.replace((version, id)).map(|(_, old)| old)
+        }
+
+        fn installed(&mut self, view: &ICoreWebView2, version: u64, id: String) {
+            if let Some(old) = self.obsolete_id(version, id) {
+                let old = HSTRING::from(old.as_str());
+                if let Err(err) = unsafe {
+                    view.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(old.as_ptr()))
+                } {
+                    tracing::warn!("Could not retire the previous WebMCP startup script: {err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_order_bridge_installations_keep_the_latest_configuration() {
+        let mut scripts = BridgeScript::default();
+        let older = scripts.request();
+        let newer = scripts.request();
+        assert_eq!(scripts.obsolete_id(newer, "latest".into()), None);
+        assert_eq!(scripts.obsolete_id(0, "initial".into()).as_deref(), Some("initial"));
+        assert_eq!(scripts.obsolete_id(older, "old".into()).as_deref(), Some("old"));
+        let next = scripts.request();
+        assert_eq!(scripts.obsolete_id(next, "next".into()).as_deref(), Some("latest"));
     }
 
     struct HostInner {
@@ -413,17 +522,11 @@ mod win {
                         let mut guard = inner_for_env.borrow_mut();
                         guard.environment = Some(env.clone());
                         let _ = guard.event_tx.send(HostEvent::EnvironmentReady);
-                        std::mem::take(&mut guard.pending_tabs)
+                        guard.pending_tabs.clone()
                     };
 
                     for req in pending {
-                        spawn_tab_controller(
-                            inner_for_env.clone(),
-                            &env,
-                            req.tab_id,
-                            req.initial_url,
-                            req.in_private,
-                        );
+                        spawn_tab_controller(inner_for_env.clone(), &env, req);
                     }
 
                     Ok(())
@@ -450,25 +553,18 @@ mod win {
 
         /// Create a new WebView2 controller (optionally in ephemeral InPrivate mode).
         pub fn create_tab_with_options(&self, tab_id: TabId, initial_url: String, in_private: bool) {
+            let request = PendingTab::new(tab_id, initial_url, in_private);
             let env_opt = {
                 let mut guard = self.inner.borrow_mut();
                 if guard.active_tab.is_none() {
                     guard.active_tab = Some(tab_id);
                 }
-                if let Some(env) = guard.environment.clone() {
-                    Some(env)
-                } else {
-                    guard.pending_tabs.push(PendingTab {
-                        tab_id,
-                        initial_url: initial_url.clone(),
-                        in_private,
-                    });
-                    None
-                }
+                guard.pending_tabs.push(request.clone());
+                guard.environment.clone()
             };
 
             if let Some(env) = env_opt {
-                spawn_tab_controller(self.inner.clone(), &env, tab_id, initial_url, in_private);
+                spawn_tab_controller(self.inner.clone(), &env, request);
             }
         }
 
@@ -494,13 +590,16 @@ mod win {
         pub fn close_tab(&self, tab_id: TabId) {
             let mut guard = self.inner.borrow_mut();
             guard.pending_tabs.retain(|t| t.tab_id != tab_id);
-            if let Some(tab) = guard.tabs.remove(&tab_id) {
+            let tab = guard.tabs.remove(&tab_id);
+            if guard.active_tab == Some(tab_id) {
+                guard.active_tab = None;
+            }
+            // Close can itself trigger callbacks.
+            drop(guard);
+            if let Some(tab) = tab {
                 unsafe {
                     let _ = tab.controller.Close();
                 }
-            }
-            if guard.active_tab == Some(tab_id) {
-                guard.active_tab = None;
             }
         }
 
@@ -580,6 +679,10 @@ mod win {
 
         pub fn navigate(&self, tab_id: TabId, url: &str) {
             let guard = self.inner.borrow();
+            if let Some(request) = guard.pending_tabs.iter().find(|t| t.tab_id == tab_id) {
+                request.initial_url.replace(url.to_string());
+                return;
+            }
             if let Some(tab) = guard.tabs.get(&tab_id) {
                 let h = HSTRING::from(url);
                 unsafe {
@@ -1006,13 +1109,34 @@ mod win {
                 enable_legacy_navigator_compat: config.enable_legacy_navigator_compat,
                 enable_declarative_forms: config.enable_declarative_forms,
             };
-            let tab_ids: Vec<TabId> = {
+            let script = HSTRING::from(webmcp_bridge_js::build_init_script(&config).as_str());
+            let tabs: Vec<_> = {
                 let mut guard = self.inner.borrow_mut();
                 guard.config = config;
-                guard.tabs.keys().copied().collect()
+                guard.tabs.iter().map(|(&id, tab)| {
+                    (id, tab.webview.clone(), tab.bridge_script.clone())
+                }).collect()
             };
-            for tab_id in tab_ids {
+            for (tab_id, webview, state) in tabs {
                 let _ = self.send_bridge_message(tab_id, &msg);
+                // PostWebMessage updates only the current document. Replace the
+                // bootstrap too so navigation and reload use the new settings.
+                let version = state.borrow_mut().request();
+                let installed_view = webview.clone();
+                let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                    move |result, id| {
+                        match result {
+                            Ok(()) => state.borrow_mut().installed(&installed_view, version, id),
+                            Err(err) => tracing::warn!("Could not update WebMCP on {tab_id}: {err}"),
+                        }
+                        Ok(())
+                    },
+                ));
+                if let Err(err) = unsafe {
+                    webview.AddScriptToExecuteOnDocumentCreated(PCWSTR(script.as_ptr()), &handler)
+                } {
+                    tracing::warn!("Could not schedule WebMCP update on {tab_id}: {err}");
+                }
             }
         }
     }
@@ -1026,42 +1150,51 @@ mod win {
         }
     }
 
+    fn fail_tab_creation(inner: &RefCell<HostInner>, request: &PendingTab, message: String) {
+        let mut guard = inner.borrow_mut();
+        if request.finish(&mut guard.pending_tabs).is_some() {
+            let _ = guard.event_tx.send(HostEvent::TabCreationFailed {
+                tab_id: request.tab_id,
+                message,
+            });
+        }
+    }
+
     fn spawn_tab_controller(
         inner: Rc<RefCell<HostInner>>,
         env: &ICoreWebView2Environment,
-        tab_id: TabId,
-        initial_url: String,
-        in_private: bool,
+        request: PendingTab,
     ) {
+        let tab_id = request.tab_id;
+        let in_private = request.in_private;
+        let pending = request.clone();
         let parent_hwnd = inner.borrow().parent_hwnd;
         let inner_cb = inner.clone();
         let env_for_menu = env.clone();
 
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
             move |result, controller| {
+                if !inner_cb.borrow().pending_tabs.iter().any(|t| pending.matches(t)) {
+                    if let Some(controller) = controller {
+                        let _ = unsafe { controller.Close() };
+                    }
+                    return Ok(());
+                }
                 if let Err(err) = result {
-                    let _ = inner_cb.borrow().event_tx.send(HostEvent::TabError {
-                        tab_id,
-                        message: format!("CreateCoreWebView2Controller failed: {err}"),
-                    });
+                    fail_tab_creation(&inner_cb, &pending, format!("Could not create tab: {err}"));
                     return Ok(());
                 }
 
                 let Some(controller) = controller else {
-                    let _ = inner_cb.borrow().event_tx.send(HostEvent::TabError {
-                        tab_id,
-                        message: "WebView2 controller returned None".to_string(),
-                    });
+                    fail_tab_creation(&inner_cb, &pending, "Missing WebView2 controller".into());
                     return Ok(());
                 };
 
                 let webview = match unsafe { controller.CoreWebView2() } {
                     Ok(wv) => wv,
                     Err(err) => {
-                        let _ = inner_cb.borrow().event_tx.send(HostEvent::TabError {
-                            tab_id,
-                            message: format!("CoreWebView2() failed: {err}"),
-                        });
+                        let _ = unsafe { controller.Close() };
+                        fail_tab_creation(&inner_cb, &pending, format!("Could not open page: {err}"));
                         return Ok(());
                     }
                 };
@@ -1074,6 +1207,7 @@ mod win {
                 attach_controller_events(inner_cb.clone(), tab_id, &controller);
                 attach_webview_events(inner_cb.clone(), tab_id, &webview, &env_for_menu);
 
+                let bridge_script = Rc::new(RefCell::new(BridgeScript::default()));
                 let (is_active, bounds, config, event_tx, pending_cookies) = {
                     let mut guard = inner_cb.borrow_mut();
                     let is_active = guard.viewport_visible && guard.active_tab == Some(tab_id);
@@ -1091,6 +1225,7 @@ mod win {
                             controller: controller.clone(),
                             webview: webview.clone(),
                             in_private,
+                            bridge_script: bridge_script.clone(),
                         },
                     );
                     (is_active, bounds, config, tx, pending_cookies)
@@ -1112,12 +1247,18 @@ mod win {
                 let init_script = webmcp_bridge_js::build_init_script(&config);
                 let init_script_h = HSTRING::from(init_script.as_str());
                 let webview_for_nav = webview.clone();
-                let url_for_nav = initial_url.clone();
+                let inner_for_nav = inner_cb.clone();
+                let request_for_nav = pending.clone();
                 let tx_for_script = event_tx.clone();
 
                 let script_handler =
                     AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
-                        move |res, _script_id| {
+                        move |res, script_id| {
+                            let Some(url_for_nav) = request_for_nav
+                                .finish(&mut inner_for_nav.borrow_mut().pending_tabs)
+                            else {
+                                return Ok(());
+                            };
                             if let Err(err) = res {
                                 let _ = tx_for_script.send(HostEvent::TabError {
                                     tab_id,
@@ -1125,12 +1266,17 @@ mod win {
                                         "AddScriptToExecuteOnDocumentCreated failed: {err}"
                                     ),
                                 });
+                            } else {
+                                bridge_script.borrow_mut().installed(&webview_for_nav, 0, script_id);
                             }
                             let _ = tx_for_script.send(HostEvent::TabReady { tab_id });
                             if !url_for_nav.is_empty() {
                                 let h = HSTRING::from(url_for_nav.as_str());
-                                unsafe {
-                                    let _ = webview_for_nav.Navigate(PCWSTR(h.as_ptr()));
+                                if let Err(err) = unsafe { webview_for_nav.Navigate(PCWSTR(h.as_ptr())) } {
+                                    let _ = tx_for_script.send(HostEvent::TabError {
+                                        tab_id,
+                                        message: format!("Navigate failed: {err}"),
+                                    });
                                 }
                             }
                             Ok(())
@@ -1138,10 +1284,16 @@ mod win {
                     ));
 
                 unsafe {
-                    let _ = webview.AddScriptToExecuteOnDocumentCreated(
+                    if let Err(err) = webview.AddScriptToExecuteOnDocumentCreated(
                         PCWSTR(init_script_h.as_ptr()),
                         &script_handler,
-                    );
+                    ) {
+                        let tab = inner_cb.borrow_mut().tabs.remove(&tab_id);
+                        if let Some(tab) = tab {
+                            let _ = tab.controller.Close();
+                        }
+                        fail_tab_creation(&inner_cb, &pending, format!("Could not start page bridge: {err}"));
+                    }
                 }
 
                 Ok(())
@@ -1153,32 +1305,19 @@ mod win {
                 let env10 = match env.cast::<ICoreWebView2Environment10>() {
                     Ok(e) => e,
                     Err(err) => {
-                        let _ = inner.borrow().event_tx.send(HostEvent::TabError {
-                            tab_id,
-                            message: format!(
-                                "InPrivate mode unavailable on this WebView2 Runtime (Environment10 unsupported): {err}"
-                            ),
-                        });
+                        fail_tab_creation(&inner, &request, format!("InPrivate mode unavailable: {err}"));
                         return;
                     }
                 };
                 let opts = match env10.CreateCoreWebView2ControllerOptions() {
                     Ok(o) => o,
                     Err(err) => {
-                        let _ = inner.borrow().event_tx.send(HostEvent::TabError {
-                            tab_id,
-                            message: format!(
-                                "Failed to create InPrivate controller options: {err}"
-                            ),
-                        });
+                        fail_tab_creation(&inner, &request, format!("Could not configure InPrivate: {err}"));
                         return;
                     }
                 };
                 if let Err(err) = opts.SetIsInPrivateModeEnabled(true) {
-                    let _ = inner.borrow().event_tx.send(HostEvent::TabError {
-                        tab_id,
-                        message: format!("Failed to enable InPrivate mode: {err}"),
-                    });
+                    fail_tab_creation(&inner, &request, format!("Failed to enable InPrivate mode: {err}"));
                     return;
                 }
                 env10.CreateCoreWebView2ControllerWithOptions(parent_hwnd, &opts, &handler)
@@ -1186,10 +1325,7 @@ mod win {
                 env.CreateCoreWebView2Controller(parent_hwnd, &handler)
             };
             if let Err(err) = create_res {
-                let _ = inner.borrow().event_tx.send(HostEvent::TabError {
-                    tab_id,
-                    message: format!("CreateCoreWebView2Controller call failed: {err}"),
-                });
+                fail_tab_creation(&inner, &request, format!("Could not create tab: {err}"));
             }
         }
     }
@@ -1504,7 +1640,7 @@ mod win {
                 (k, false) if k == b'R' as u32 => return Some(BrowserShortcut::Reload),
                 (k, false) if k == b'F' as u32 => return Some(BrowserShortcut::FindInPage),
                 (k, false) if k == b'J' as u32 => return Some(BrowserShortcut::Downloads),
-                (k, false) if k == 0xBB || k == 0x6B => return Some(BrowserShortcut::ZoomIn),
+                (k, _) if k == 0xBB || k == 0x6B => return Some(BrowserShortcut::ZoomIn),
                 (k, false) if k == 0xBD || k == 0x6D => return Some(BrowserShortcut::ZoomOut),
                 (k, false) if k == b'0' as u32 || k == 0x60 => {
                     return Some(BrowserShortcut::ZoomReset);
@@ -1589,10 +1725,14 @@ mod win {
         }
 
         // 2. NavigationStarting
+        let latest_navigation = Rc::new(std::cell::Cell::new(None));
         {
             let tx = tx.clone();
+            let latest = latest_navigation.clone();
             let handler = NavigationStartingEventHandler::create(Box::new(move |_wv, args| {
                 if let Some(args) = args {
+                    let mut id = 0;
+                    latest.set(unsafe { args.NavigationId(&mut id) }.ok().map(|_| id));
                     let mut raw = PWSTR::null();
                     if unsafe { args.Uri(&mut raw) }.is_ok() {
                         let url = take_pwstr(raw);
@@ -1607,18 +1747,55 @@ mod win {
             }
         }
 
+        {
+            let tx = tx.clone();
+            let handler = ContentLoadingEventHandler::create(Box::new(move |_, _| {
+                let _ = tx.send(HostEvent::ContentLoading { tab_id });
+                Ok(())
+            }));
+            let mut token = 0i64;
+            unsafe {
+                let _ = webview.add_ContentLoading(&handler, &mut token);
+            }
+        }
+
         // 3. NavigationCompleted
         {
             let tx = tx.clone();
-            let handler = NavigationCompletedEventHandler::create(Box::new(move |_wv, args| {
+            let handler = NavigationCompletedEventHandler::create(Box::new(move |wv, args| {
                 let mut success = false;
+                let mut canceled = false;
                 if let Some(args) = args {
+                    // A superseded request can complete after the next one has started.
+                    let mut id = 0;
+                    if unsafe { args.NavigationId(&mut id) }.is_ok()
+                        && latest_navigation.get().is_some_and(|latest| latest != id)
+                    {
+                        return Ok(());
+                    }
                     let mut ok = windows_core::BOOL::from(false);
                     if unsafe { args.IsSuccess(&mut ok) }.is_ok() {
                         success = ok.as_bool();
                     }
+                    if !success {
+                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                        // WebView2 reports an attachment as CONNECTION_ABORTED before
+                        // it delivers DownloadStarting, even in a fresh controller.
+                        canceled = unsafe { args.WebErrorStatus(&mut status) }.is_ok()
+                            && matches!(status, COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+                                | COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED);
+                    }
                 }
-                let _ = tx.send(HostEvent::NavigationCompleted { tab_id, success });
+                // Preserve genuine network failures for retry, including on the first load.
+                let retained_source = if !canceled {
+                    None
+                } else {
+                    wv.and_then(|wv| {
+                        let mut raw = PWSTR::null();
+                        unsafe { wv.Source(&mut raw) }.ok().map(|_| take_pwstr(raw))
+                    })
+                };
+                let _ = tx.send(HostEvent::NavigationCompleted { tab_id, success, retained_source });
                 Ok(())
             }));
             let mut token = 0i64;
@@ -1932,7 +2109,14 @@ mod win {
             env.cast::<ICoreWebView2Environment9>(),
         ) {
             let tx = tx.clone();
+            let host = Rc::downgrade(&inner);
             let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_wv, args| {
+                // Private selections must never enter a persisted agent conversation.
+                if !host.upgrade().is_some_and(|inner| {
+                    inner.borrow().tabs.get(&tab_id).is_some_and(|tab| !tab.in_private)
+                }) {
+                    return Ok(());
+                }
                 let Some(args) = args else {
                     return Ok(());
                 };
@@ -2292,6 +2476,13 @@ mod tests {
 
     #[test]
     fn shortcut_mapper_handles_browser_and_agent_keys() {
+        // On US keyboards a literal '+' requires Shift on the equals key.
+        for shifted in [true, false] {
+            assert_eq!(
+                win::map_virtual_key_to_shortcut(0xBB, true, shifted, false),
+                Some(BrowserShortcut::ZoomIn)
+            );
+        }
         assert_eq!(
             win::map_virtual_key_to_shortcut(b'K' as u32, true, false, false),
             Some(BrowserShortcut::CommandPalette)

@@ -134,20 +134,37 @@ impl DirectApiConfig {
         anthropic::is_anthropic_base_url(&self.base_url)
     }
 
-    /// Resolve API key from config, falling back to `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`
-    /// or `OPENAI_API_KEY` depending on the base URL.
+    /// Editing the path on the same origin keeps a key. Changing providers does not.
+    pub fn same_origin(first: &str, second: &str) -> bool {
+        let (Ok(a), Ok(b)) = (reqwest::Url::parse(first.trim()), reqwest::Url::parse(second.trim())) else {
+            return false;
+        };
+        matches!(a.scheme(), "http" | "https") && a.origin() == b.origin()
+    }
+
+    fn key_variable(base_url: &str) -> Option<&'static str> {
+        let url = reqwest::Url::parse(base_url.trim()).ok()?;
+        if url.scheme() != "https" || url.port().is_some()
+            || !url.username().is_empty() || url.password().is_some()
+        {
+            return None;
+        }
+        match url.host_str()? {
+            "api.anthropic.com" => Some("ANTHROPIC_API_KEY"),
+            "generativelanguage.googleapis.com" => Some("GEMINI_API_KEY"),
+            "api.openai.com" => Some("OPENAI_API_KEY"),
+            _ => None,
+        }
+    }
+
+    /// Unknown providers and local servers only get explicitly configured keys.
     pub fn effective_api_key(&self) -> Option<String> {
         let trimmed = self.api_key.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
-        if self.is_claude() {
-            std::env::var("ANTHROPIC_API_KEY").ok().filter(|s| !s.trim().is_empty())
-        } else if self.base_url.contains("generativelanguage.googleapis.com") {
-            std::env::var("GEMINI_API_KEY").ok().filter(|s| !s.trim().is_empty())
-        } else {
-            std::env::var("OPENAI_API_KEY").ok().filter(|s| !s.trim().is_empty())
-        }
+        std::env::var(Self::key_variable(&self.base_url)?).ok()
+            .map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
     }
 }
 
@@ -421,6 +438,10 @@ pub fn spawn_agent_session_with_preferences(
 ) -> Result<(AgentSessionHandle, mpsc::UnboundedReceiver<AgentEvent>)> {
     if kind == AgentKind::DirectApi {
         let config = direct_api.unwrap_or_default();
+        let url = reqwest::Url::parse(config.base_url.trim()).context("Check the Direct API base URL")?;
+        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+            anyhow::bail!("Use an HTTP or HTTPS base URL without embedded credentials.");
+        }
         if config.is_claude() {
             return anthropic::spawn_claude_api_session(config, mcp_hub);
         }
@@ -1385,6 +1406,80 @@ fn wrap_windows_acp_command(resolved: &PathBuf, mut args: Vec<String>) -> AcpAge
 
 // --- Lightweight Direct OpenAI-Compatible Tool-Calling Runner ---
 
+/// Chat errors are saved. Never put response dumps, request URLs or an echoed
+/// provider credential in a notice. Redact before truncating a message.
+fn provider_diagnostic(text: &str, key: Option<&str>) -> String {
+    let safe = match key.filter(|s| !s.is_empty()) {
+        Some(secret) => text.replace(secret, "[redacted]"),
+        None => text.to_owned(),
+    };
+    safe.trim().chars().take(512).collect()
+}
+
+fn provider_http_error(provider: &str, status: reqwest::StatusCode, body: &[u8], key: Option<&str>) -> String {
+    let title = format!("{provider} HTTP {status}");
+    if matches!(status.as_u16(), 401 | 403) {
+        return format!("{title}. Check your API key and model access in Settings.");
+    }
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        if let Some(message) = value["error"]["message"].as_str().filter(|s| !s.trim().is_empty()) {
+            return format!("{title}: {}", provider_diagnostic(message, key));
+        }
+    }
+    let hint = match status.as_u16() {
+        300..=399 => "Use the final API URL in Settings. Redirects are disabled.",
+        400 | 404 | 422 => "Check the base URL and model in Settings.",
+        429 => "Rate limit reached. Try again later.",
+        500..=599 => "The service is temporarily unavailable. Try again later.",
+        _ => "Check the provider configuration and try again.",
+    };
+    format!("{title}. {hint}")
+}
+
+/// Keep Stop responsive both while connecting and while a provider streams a body.
+async fn direct_response(request: reqwest::RequestBuilder, key: Option<&str>) -> Result<Value, String> {
+    let mut resp = request.send().await
+        .map_err(|e| format!("Direct API request failed: {}", e.without_url()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let mut bytes = Vec::new();
+        if !matches!(status.as_u16(), 401 | 403) {
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                if bytes.len() + chunk.len() > 16 * 1024 { break; }
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        return Err(provider_http_error("Direct API", status, &bytes, key));
+    }
+    let raw = resp.text().await
+        .map_err(|e| format!("Direct API response failed: {}", e.without_url()))?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid JSON from Direct API: {e}"))?;
+    let message = &parsed["choices"][0]["message"];
+    if !message.is_object() {
+        return Err("Direct API response missing choices[0].message".into());
+    }
+    let calls = message["tool_calls"].as_array();
+    if calls.is_none_or(Vec::is_empty)
+        && message["content"].as_str().is_none_or(|s| s.trim().is_empty())
+    {
+        return Err("Direct API returned an empty answer. Check the model and try again.".into());
+    }
+    Ok(message.clone())
+}
+
+fn direct_arguments(function: &Value) -> Result<Value, String> {
+    let args = match function.get("arguments") {
+        None => serde_json::json!({}),
+        Some(Value::String(raw)) => serde_json::from_str(raw).map_err(|e| e.to_string())?,
+        Some(value) => value.clone(),
+    };
+    if !args.is_object() {
+        return Err("expected a JSON object".into());
+    }
+    Ok(args)
+}
+
 fn spawn_direct_api_session(
     config: DirectApiConfig,
     mcp_hub: mcp_hub::McpHubHandle,
@@ -1408,6 +1503,7 @@ fn spawn_direct_api_session(
 
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(90))
             .build()
         {
@@ -1442,6 +1538,7 @@ fn spawn_direct_api_session(
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 SessionCommand::Prompt { text } => {
+                    let turn_start = messages.len();
                     messages.push(serde_json::json!({
                         "role": "user",
                         "content": text
@@ -1474,53 +1571,37 @@ fn spawn_direct_api_session(
                         }
 
                         let mut req = client.post(&endpoint).json(&body);
-                        if let Some(key) = config.effective_api_key() {
+                        let api_key = config.effective_api_key();
+                        if let Some(key) = &api_key {
                             req = req.bearer_auth(key);
                         }
 
-                        let resp = match req.send().await {
-                            Ok(r) => r,
-                            Err(err) => {
-                                let _ = ev_tx.send(AgentEvent::Error(format!(
-                                    "Direct API request failed: {err}"
-                                )));
-                                completed = true;
-                                break;
+                        let response = direct_response(req, api_key.as_deref());
+                        tokio::pin!(response);
+                        let msg = loop {
+                            tokio::select! {
+                                biased;
+                                cmd = cmd_rx.recv() => match cmd {
+                                    Some(SessionCommand::Cancel) => {
+                                        cancelled = true;
+                                        break 'steps;
+                                    }
+                                    Some(SessionCommand::Shutdown) | None => {
+                                        let _ = ev_tx.send(AgentEvent::Disconnected);
+                                        return;
+                                    }
+                                    Some(_) => {}
+                                },
+                                result = &mut response => match result {
+                                    Ok(message) => break message,
+                                    Err(error) => {
+                                        messages.truncate(turn_start);
+                                        let _ = ev_tx.send(AgentEvent::Error(error));
+                                        completed = true;
+                                        break 'steps;
+                                    }
+                                },
                             }
-                        };
-
-                        let status = resp.status();
-                        let raw_text = resp.text().await.unwrap_or_default();
-                        if !status.is_success() {
-                            let _ = ev_tx.send(AgentEvent::Error(format!(
-                                "Direct API HTTP {status}: {raw_text}"
-                            )));
-                            completed = true;
-                            break;
-                        }
-
-                        let parsed: Value = match serde_json::from_str(&raw_text) {
-                            Ok(v) => v,
-                            Err(err) => {
-                                let _ = ev_tx.send(AgentEvent::Error(format!(
-                                    "Invalid JSON from Direct API: {err}"
-                                )));
-                                completed = true;
-                                break;
-                            }
-                        };
-
-                        let Some(msg) = parsed
-                            .get("choices")
-                            .and_then(|c| c.get(0))
-                            .and_then(|c| c.get("message"))
-                            .cloned()
-                        else {
-                            let _ = ev_tx.send(AgentEvent::Error(
-                                "Direct API response missing choices[0].message".to_string(),
-                            ));
-                            completed = true;
-                            break;
                         };
 
                         if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
@@ -1557,14 +1638,6 @@ fn spawn_direct_api_session(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
-                            let raw_args = tc
-                                .get("function")
-                                .and_then(|f| f.get("arguments"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("{}");
-                            let args_val: Value = serde_json::from_str(raw_args)
-                                .unwrap_or_else(|_| serde_json::json!({}));
-
                             // Skip remaining tool calls once the user pressed Stop, but still
                             // answer each call id so the next request stays valid.
                             if cancelled {
@@ -1575,6 +1648,19 @@ fn spawn_direct_api_session(
                                 }));
                                 continue;
                             }
+
+                            // Invalid arguments must never run the tool with an empty object.
+                            let args_val = match direct_arguments(&tc["function"]) {
+                                Ok(args) => args,
+                                Err(reason) => {
+                                    messages.push(serde_json::json!({
+                                        "role": "tool",
+                                        "tool_call_id": call_id,
+                                        "content": format!("Error: invalid tool arguments: {reason}")
+                                    }));
+                                    continue;
+                                }
+                            };
 
                             let _ = ev_tx.send(AgentEvent::ToolCallStarted {
                                 tool_call_id: call_id.clone(),
@@ -1634,6 +1720,7 @@ fn spawn_direct_api_session(
                     }
 
                     if cancelled {
+                        messages.truncate(turn_start);
                         let _ = ev_tx.send(AgentEvent::TurnCompleted {
                             stop_reason: "Cancelled".to_string(),
                         });
@@ -1834,6 +1921,172 @@ pub fn resolve_cli_command(bin: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_direct_tool_arguments_cannot_run_as_empty_input() {
+        use serde_json::json;
+        for value in [json!("{"), json!("42"), json!("[]"), json!(null)] {
+            assert!(direct_arguments(&json!({"arguments":value})).is_err());
+        }
+        assert_eq!(direct_arguments(&json!({"arguments":"{\"n\":1}"})).unwrap(), json!({"n":1}));
+        assert_eq!(direct_arguments(&json!({"arguments":{"n":2}})).unwrap(), json!({"n":2}));
+    }
+
+    #[test]
+    fn provider_errors_omit_raw_bodies_and_redact_before_truncating() {
+        let key = "test-provider-key";
+        let error = provider_http_error("Claude API", reqwest::StatusCode::BAD_REQUEST,
+            br#"{"error":{"message":"invalid model for test-provider-key"}}"#, Some(key));
+        assert!(error.contains("invalid model") && !error.contains(key));
+        let raw = provider_http_error("Direct API", reqwest::StatusCode::BAD_GATEWAY,
+            b"<html>private request data</html>", None);
+        assert!(!raw.contains("private request data"));
+        let long = format!("{}{}", "x".repeat(510), key);
+        let short = provider_diagnostic(&long, Some(key));
+        assert_eq!(short.len(), 512);
+        assert!(!short.ends_with("te"));
+    }
+
+    #[tokio::test]
+    async fn acp_questions_use_only_one_time_answers_and_reject_on_stop() {
+        for answer in [Some(true), Some(false), None] {
+            let request: RequestPermissionRequest = serde_json::from_value(serde_json::json!({
+                "sessionId":"fixture", "toolCall":{"toolCallId":"123","title":"Test question"},
+                "options":[
+                    {"optionId":"always","kind":"allow_always","name":"Always"},
+                    {"optionId":"yes","kind":"allow_once","name":"Once"},
+                    {"optionId":"no","kind":"reject_once","name":"Deny"}
+                ]
+            })).unwrap();
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let response = tokio::spawn(async move { permission_response(request, &events).await });
+            let Some(AgentEvent::Permission { title, reply }) = rx.recv().await else {
+                panic!("expected an inline question");
+            };
+            assert_eq!(title, "Test question");
+            if let Some(allow) = answer {
+                reply.send(allow).unwrap();
+            } else {
+                drop(reply);
+            }
+            let result = serde_json::to_value(response.await.unwrap()).unwrap();
+            assert_eq!(result["outcome"]["optionId"], if answer == Some(true) { "yes" } else { "no" });
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_rejection_never_sends_an_echoed_key_to_chat() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (hub, _commands) = mcp_hub::start_mcp_hub().await.unwrap();
+        let key = "synthetic-explicit-secret";
+        let (handle, mut events) = spawn_direct_api_session(DirectApiConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            model: "test".into(),
+            api_key: key.into(),
+        }, hub).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            assert!(matches!(events.recv().await, Some(AgentEvent::SessionReady { .. })));
+            handle.send_prompt("hello".into()).unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut saw_key = false;
+            loop {
+                let mut line = String::new();
+                assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" { break; }
+                saw_key |= line.contains(key);
+            }
+            assert!(saw_key);
+            let body = format!("Invalid key: {key}");
+            stream.write_all(format!("HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            assert!(matches!(events.recv().await, Some(AgentEvent::Error(s))
+                if s.contains("401") && !s.contains(key)));
+        }).await.unwrap();
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn direct_stop_interrupts_headers_and_body_and_retry_omits_failed_turns() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::time::{Duration, timeout};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (hub, _commands) = mcp_hub::start_mcp_hub().await.unwrap();
+        let (handle, mut events) = spawn_direct_api_session(DirectApiConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            model: "test".into(),
+            api_key: String::new(),
+        }, hub).unwrap();
+        assert!(matches!(events.recv().await, Some(AgentEvent::SessionReady { .. })));
+
+        timeout(Duration::from_secs(10), async {
+            for prompt in ["before-headers", "during-body", "failed", "retry"] {
+                handle.send_prompt(prompt.into()).unwrap();
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" { break; }
+                    assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+                    if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = len.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; size];
+                stream.read_exact(&mut body).await.unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let messages = request["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), 2);
+                assert_eq!(messages[1]["content"], prompt);
+                if prompt == "during-body" {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 512\r\n\r\n{").await.unwrap();
+                }
+                if prompt == "retry" || prompt == "failed" {
+                    let (status, body) = if prompt == "retry" {
+                        ("200 OK", r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#)
+                    } else {
+                        ("503 Unavailable", "offline")
+                    };
+                    stream.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    if prompt == "retry" {
+                        assert!(matches!(events.recv().await, Some(AgentEvent::TextDelta(s)) if s == "ok"));
+                        assert!(matches!(events.recv().await, Some(AgentEvent::TurnCompleted { .. })));
+                    } else {
+                        assert!(matches!(events.recv().await, Some(AgentEvent::Error(s)) if s.contains("503")));
+                    }
+                } else {
+                    // Keep the connection open. Only Stop can complete the turn here.
+                    handle.cancel_turn();
+                    assert!(matches!(events.recv().await, Some(AgentEvent::TurnCompleted { stop_reason }) if stop_reason == "Cancelled"));
+                }
+            }
+        }).await.expect("Stop or retry hung");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn provider_keys_are_scoped_to_their_https_origin() {
+        let variable = DirectApiConfig::key_variable;
+        assert_eq!(variable("https://API.OPENAI.COM:443/v1"), Some("OPENAI_API_KEY"));
+        assert_eq!(variable("https://generativelanguage.googleapis.com/v1beta/openai"), Some("GEMINI_API_KEY"));
+        assert_eq!(variable("https://api.anthropic.com/v1"), Some("ANTHROPIC_API_KEY"));
+        for base in [
+            "http://localhost:11434/v1", "http://api.openai.com", "https://api.openai.com:8443",
+            "https://api.anthropic.com.example.org", "https://example.org/generativelanguage.googleapis.com",
+            "https://api.anthropic.com:443@example.org", "https://openrouter.ai/api/v1", "bad URL",
+        ] {
+            assert_eq!(variable(base), None, "{base}");
+        }
+        assert!(DirectApiConfig::same_origin("https://EXAMPLE.org/v1", "https://example.org/v2"));
+        assert!(!DirectApiConfig::same_origin("https://example.org/v1", "http://example.org/v1"));
+        assert!(!DirectApiConfig::same_origin("http://localhost:1", "http://localhost:2"));
+        let custom = DirectApiConfig { base_url: "http://localhost:1".into(), api_key: "explicit".into(), ..Default::default() };
+        assert_eq!(custom.effective_api_key().as_deref(), Some("explicit"));
+    }
 
     #[test]
     fn agent_kind_metadata() {

@@ -88,14 +88,22 @@
     }
   }
 
+  function activeImperativeTool(name) {
+    const entry = state.imperativeTools.get(name);
+    if (entry?.source === "imperativeNavigatorLegacy" && !state.config.enableLegacyNavigatorCompat) {
+      return undefined;
+    }
+    return entry;
+  }
+
   function collectAllTools() {
     const list = [];
-    for (const entry of state.imperativeTools.values()) {
-      list.push(entry.descriptor);
+    for (const [name, entry] of state.imperativeTools) {
+      if (activeImperativeTool(name)) list.push(entry.descriptor);
     }
     if (state.config.enableDeclarativeForms) {
       for (const entry of state.declarativeTools.values()) {
-        if (!state.imperativeTools.has(entry.descriptor.name)) {
+        if (!activeImperativeTool(entry.descriptor.name)) {
           list.push(entry.descriptor);
         }
       }
@@ -177,7 +185,8 @@
       origin: currentOrigin(),
     };
 
-    state.imperativeTools.set(name, { descriptor, execute, source });
+    const registration = { descriptor, execute, source };
+    state.imperativeTools.set(name, registration);
     emitTrace("toolRegistered", `Registered '${name}' (${source})`, {
       name,
       source,
@@ -188,7 +197,7 @@
     if (signal && typeof signal.addEventListener === "function") {
       const onAbort = () => {
         const current = state.imperativeTools.get(name);
-        if (current && current.execute === execute) {
+        if (current === registration) {
           state.imperativeTools.delete(name);
           emitTrace("toolUnregistered", `Unregistered '${name}' via AbortSignal`, { name });
           emitToolsSnapshot();
@@ -231,26 +240,35 @@
     return "";
   }
 
+  function sensitiveControl(el) {
+    const tokens = (el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+    return el.type === "password" || tokens.some((token) =>
+      ["current-password", "new-password", "one-time-code", "cc-number", "cc-csc"].includes(token)
+    );
+  }
+
+  function eligibleControl(el) {
+    return !sensitiveControl(el) && !el.matches(":disabled") &&
+      !["submit", "button", "reset", "image", "file", "hidden"].includes(el.type);
+  }
+
+  function allowsAutoSubmit(form) {
+    // Prefill ordinary fields, but a person must submit forms containing credentials.
+    return form.hasAttribute("toolautosubmit") && !Array.from(form.elements).some(sensitiveControl);
+  }
+
   function compileFormSchema(form) {
-    const properties = {};
+    const properties = Object.create(null);
     const required = [];
     const radioGroups = new Map();
 
     const controls = form.querySelectorAll("input, select, textarea");
     for (const el of controls) {
       const fieldName = el.getAttribute("name");
-      if (!fieldName) continue;
-      if (el.disabled) continue;
+      if (!fieldName || !eligibleControl(el)) continue;
 
       const tag = el.tagName.toLowerCase();
       const inputType = (el.getAttribute("type") || "text").toLowerCase();
-
-      if (
-        tag === "input" &&
-        ["submit", "button", "reset", "image", "file", "hidden"].includes(inputType)
-      ) {
-        continue;
-      }
 
       if (tag === "input" && inputType === "radio") {
         if (!radioGroups.has(fieldName)) {
@@ -264,7 +282,7 @@
         const grp = radioGroups.get(fieldName);
         if (el.value) grp.values.push(el.value);
         if (el.required) grp.required = true;
-        if (el.checked) grp.defaultValue = el.value;
+        if (el.defaultChecked) grp.defaultValue = el.value;
         continue;
       }
 
@@ -278,21 +296,22 @@
           .map((o) => o.value)
           .filter((v) => v !== "");
         if (opts.length > 0) prop.enum = opts;
-        if (el.value) prop.default = el.value;
-      } else if (tag === "textarea") {
-        prop.type = "string";
-        if (el.value) prop.default = el.value;
+        const selected = Array.from(el.options).find((o) => o.defaultSelected) || el.options[0];
+        if (selected?.value) prop.default = selected.value;
       } else if (inputType === "checkbox") {
         prop.type = "boolean";
-        prop.default = !!el.checked;
+        prop.default = el.defaultChecked;
       } else if (inputType === "number" || inputType === "range") {
         prop.type = "number";
         if (el.min !== "") prop.minimum = Number(el.min);
         if (el.max !== "") prop.maximum = Number(el.max);
-        if (el.value !== "") prop.default = Number(el.value);
+        if (el.defaultValue !== "" && Number.isFinite(Number(el.defaultValue))) {
+          prop.default = Number(el.defaultValue);
+        }
       } else {
+        // A rescan can run after typing or autofill. Never advertise free text
+        // from the page as a tool argument default to connected agents.
         prop.type = "string";
-        if (el.value !== "") prop.default = el.value;
       }
 
       properties[fieldName] = prop;
@@ -329,7 +348,7 @@
       const name = (form.getAttribute("toolname") || "").trim();
       if (!name) continue;
       const description = (form.getAttribute("tooldescription") || "").trim();
-      const autoSubmit = form.hasAttribute("toolautosubmit");
+      const autoSubmit = allowsAutoSubmit(form);
       const descriptor = {
         name,
         description,
@@ -342,7 +361,12 @@
         autoSubmit,
         origin: currentOrigin(),
       };
-      nextMap.set(name, { descriptor, form });
+      const previous = state.declarativeTools.get(name);
+      // Mutation observers also run for unrelated DOM updates. Keep the identity
+      // of an unchanged form, but invalidate calls if its element or schema changed.
+      nextMap.set(name, previous?.form === form &&
+        JSON.stringify(previous.descriptor) === JSON.stringify(descriptor)
+        ? previous : { descriptor, form });
     }
 
     const prevNames = Array.from(state.declarativeTools.keys()).sort().join("|");
@@ -421,7 +445,8 @@
 
     if (args && typeof args === "object") {
       for (const [key, val] of Object.entries(args)) {
-        const matches = form.querySelectorAll(`[name="${CSS.escape(key)}"]`);
+        const matches = Array.from(form.querySelectorAll("input, select, textarea"))
+          .filter((el) => el.name === key && eligibleControl(el));
         if (matches.length === 0) continue;
         for (const el of matches) {
           setControlValue(el, val);
@@ -436,11 +461,11 @@
       // Ignore scroll errors
     }
 
-    if (!descriptor.autoSubmit) {
+    if (!descriptor.autoSubmit || !allowsAutoSubmit(form)) {
       return {
         status: "prefilled",
         autoSubmitted: false,
-        message: `Form '${descriptor.name}' has been populated. Waiting for human submission (toolautosubmit not set).`,
+        message: `Form '${descriptor.name}' has been populated. Waiting for human submission.`,
         filled,
       };
     }
@@ -527,19 +552,33 @@
     const start = performance.now();
     emitTrace("invocationStart", `Calling '${toolName}'`, { callId, toolName, arguments: args });
 
-    if (state.pendingWaitPromises.size > 0) {
-      await Promise.allSettled(Array.from(state.pendingWaitPromises));
-    }
-
     const abortController = new AbortController();
     state.inFlightCalls.set(callId, abortController);
+    const { signal } = abortController;
+    const cancelled = new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
 
     try {
-      const imp = state.imperativeTools.get(toolName);
+      // The host checked the registration before dispatch. A page may withdraw or
+      // replace it under the same name while its initialization promise is pending.
+      const imp = activeImperativeTool(toolName);
+      const decl = !imp && state.config.enableDeclarativeForms && state.declarativeTools.get(toolName);
+      if (state.pendingWaitPromises.size > 0) {
+        await Promise.race([Promise.allSettled(Array.from(state.pendingWaitPromises)), cancelled]);
+        signal.throwIfAborted();
+        if (decl) scanDeclarativeForms();
+        if (imp !== activeImperativeTool(toolName) ||
+            (decl && (!state.config.enableDeclarativeForms || state.declarativeTools.get(toolName) !== decl))) {
+          throw new Error(`WebMCP tool '${toolName}' changed while waiting. Review it and try again.`);
+        }
+      }
+      signal.throwIfAborted();
       if (imp) {
         const client = {
-          signal: abortController.signal,
+          signal,
           requestUserInteraction: async (callback, message) => {
+            signal.throwIfAborted();
             if (typeof callback !== "function") {
               throw new TypeError("requestUserInteraction requires a callback function.");
             }
@@ -554,7 +593,7 @@
               toolName,
             });
             try {
-              return await callback();
+              return await Promise.race([callback(), cancelled]);
             } finally {
               postToHost({
                 type: "userInteractionCompleted",
@@ -565,7 +604,8 @@
           },
         };
 
-        const raw = await imp.execute(args || {}, client);
+        const raw = await Promise.race([imp.execute(args || {}, client), cancelled]);
+        signal.throwIfAborted();
         const { content, rawResult } = normalizeResult(raw);
         const durationMs = Math.round(performance.now() - start);
         postToHost({
@@ -581,9 +621,9 @@
         return;
       }
 
-      if (state.config.enableDeclarativeForms && state.declarativeTools.has(toolName)) {
-        const decl = state.declarativeTools.get(toolName);
-        const raw = await executeDeclarativeForm(decl, args || {});
+      if (decl) {
+        const raw = await Promise.race([executeDeclarativeForm(decl, args || {}), cancelled]);
+        signal.throwIfAborted();
         const { content, rawResult } = normalizeResult(raw);
         const durationMs = Math.round(performance.now() - start);
         postToHost({
@@ -635,7 +675,9 @@
         return;
       }
       emitTrace("waitForTools", "Page registered async tool loading promise", null);
-      const tracked = Promise.resolve(promise).finally(() => {
+      const tracked = Promise.resolve(promise).catch(() => {
+        emitTrace("error", "Page tool initialization failed", null);
+      }).finally(() => {
         state.pendingWaitPromises.delete(tracked);
         emitToolsSnapshot();
       });
@@ -787,7 +829,11 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["aria-label", "aria-hidden", "hidden", "toolname", "tooldescription", "toolautosubmit", "toolparamdescription", "name", "required"],
+      attributeFilter: [
+        "aria-label", "aria-hidden", "hidden", "toolname", "tooldescription", "toolautosubmit",
+        "toolparamdescription", "name", "required", "method", "disabled", "type", "autocomplete",
+        "min", "max", "checked", "selected", "value", "placeholder",
+      ],
     });
   }
 

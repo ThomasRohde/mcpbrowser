@@ -425,7 +425,7 @@
       return { sku: product.sku, name: product.name, cartCount: cart.reduce((a, b) => a + b.qty, 0) };
     }
 
-    function openHitlModal(message) {
+    function openHitlModal(message, signal) {
       return new Promise((resolve) => {
         const backdrop = document.getElementById("hitl-modal");
         const msgEl = document.getElementById("hitl-message");
@@ -438,12 +438,14 @@
           backdrop.classList.remove("open");
           approveBtn.removeEventListener("click", onApprove);
           denyBtn.removeEventListener("click", onDeny);
+          signal?.removeEventListener("abort", onDeny);
           resolve(approved);
         };
         const onApprove = () => cleanup(true);
         const onDeny = () => cleanup(false);
         approveBtn.addEventListener("click", onApprove);
         denyBtn.addEventListener("click", onDeny);
+        signal?.addEventListener("abort", onDeny, { once: true });
       });
     }
 
@@ -636,10 +638,10 @@
         execute: async (_args, client) => {
           logLine("clear_cart awaiting requestUserInteraction...");
           const approved = await client.requestUserInteraction(
-            () => openHitlModal("An AI agent wants to clear your shopping cart. Do you approve?"),
+            () => openHitlModal("An AI agent wants to clear your shopping cart. Do you approve?", client.signal),
             "Confirm clearing shopping cart"
           );
-          if (!approved) {
+          if (!approved || client.signal?.aborted) {
             logLine("clear_cart denied by user.");
             return { cleared: false, reason: "User denied confirmation in page modal." };
           }

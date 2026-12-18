@@ -17,6 +17,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Test injected WebMCP bridge
+        run: node --test tests/webmcp/bridge.test.mjs
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
