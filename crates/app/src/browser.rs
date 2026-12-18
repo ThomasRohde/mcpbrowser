@@ -345,12 +345,58 @@ struct DownloadItem {
     state: DownloadState,
 }
 
-struct PendingCustomExec {
+/// Both inspector and MCP calls belong to a specific tab and tool registration.
+/// A tab may have several concurrent MCP requests even though the runner shows one.
+struct PendingToolCall {
     call_id: String,
     tab_id: TabId,
-    tool_name: String,
+    tool: ToolDescriptor,
     started_at: std::time::Instant,
     response_tx: Option<oneshot::Sender<Result<ToolInvocationResult, String>>>,
+}
+
+impl PendingToolCall {
+    fn failure(&self, reason: &str) -> ToolInvocationResult {
+        failed_invocation(
+            self.call_id.clone(),
+            self.tool.name.clone(),
+            self.started_at.elapsed().as_millis() as u64,
+            reason.to_string(),
+        )
+    }
+
+    fn abandoned(&self) -> bool {
+        self.response_tx.as_ref().is_some_and(|tx| tx.is_closed())
+    }
+
+    fn matches(&self, tab_id: TabId, tool_name: &str) -> bool {
+        self.tab_id == tab_id && self.tool.name == tool_name
+    }
+
+    fn take_bridge_result(
+        pending: &mut HashMap<String, Self>,
+        tab_id: TabId,
+        result: &ToolInvocationResult,
+    ) -> Option<Self> {
+        let call = pending.get(&result.call_id)?;
+        if !call.matches(tab_id, &result.tool_name) {
+            return None;
+        }
+        pending.remove(&result.call_id)
+    }
+
+    fn bridge_ids_for_tab(pending: &HashMap<String, Self>, tab_id: TabId) -> Vec<String> {
+        pending.values()
+            .filter(|call| call.tab_id == tab_id)
+            .map(|call| call.call_id.clone())
+            .collect()
+    }
+}
+
+struct PendingCdpCall {
+    tab_id: TabId,
+    /// Only the inspector's explicit probe has no MCP recipient.
+    response_tx: Option<oneshot::Sender<Result<String, String>>>,
 }
 
 enum PendingApprovalAction {
@@ -696,9 +742,9 @@ pub struct BrowserApp {
     status_toast: Option<(String, bool)>,
 
     // MCP <-> WebView2 bridge routing & HITL
-    pending_mcp_calls: HashMap<String, oneshot::Sender<Result<ToolInvocationResult, String>>>,
-    pending_cdp_calls: HashMap<String, oneshot::Sender<Result<String, String>>>,
-    pending_custom_execs: HashMap<String, PendingCustomExec>,
+    pending_bridge_calls: HashMap<String, PendingToolCall>,
+    pending_cdp_calls: HashMap<String, PendingCdpCall>,
+    pending_custom_execs: HashMap<String, PendingToolCall>,
     /// Custom tools that hit the timeout but whose `Runtime.evaluate` has not settled yet.
     /// `Runtime.terminateExecution` cannot cancel pending timers or awaits, so the tab stays
     /// busy until the late reply arrives or the tab navigates. Maps request id to tab.
@@ -1192,7 +1238,7 @@ impl BrowserApp {
             report_notice: None,
             last_action_summary: None,
             status_toast: None,
-            pending_mcp_calls: HashMap::new(),
+            pending_bridge_calls: HashMap::new(),
             pending_cdp_calls: HashMap::new(),
             pending_custom_execs: HashMap::new(),
             expired_custom_execs: HashMap::new(),
@@ -2962,10 +3008,7 @@ impl BrowserApp {
         self.omnibox.inline = None;
         let url = self.resolve_url(raw_url);
         let tab_id = self.active_tab_id;
-        self.cancel_pending_approvals_for_tab(
-            tab_id,
-            "Cancelled because the tab navigated before approval completed",
-        );
+        self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", true, cx);
         let is_nt = url == NEW_TAB_URL;
         let mut needs_create = false;
         let mut needs_dispose = false;
@@ -3124,10 +3167,8 @@ impl BrowserApp {
     }
 
     fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_pending_approvals_for_tab(
-            tab_id,
-            "Cancelled because the tab was closed before approval completed",
-        );
+        self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab was closed", true, cx);
+        self.attached_tab_ids.retain(|id| *id != tab_id);
         if self.tabs.len() <= 1 {
             // Closing the last tab disposes its live WebView2 controller (stopping scripts/audio)
             // and resets the slot to a clean regular New Tab page.
@@ -3227,72 +3268,37 @@ impl BrowserApp {
         self.runner_error = None;
 
         let call_id = Uuid::new_v4().to_string();
-        let is_custom = tab
-            .tools
-            .iter()
-            .find(|t| t.name == tool_name)
-            .is_some_and(|t| t.source.is_custom());
-
-        if is_custom {
-            self.dispatch_custom_tool_call(
-                call_id,
-                tab.id,
-                tool_name,
-                parsed_args,
-                None,
-                cx,
-            );
-            cx.notify();
-            return;
-        }
-
-        let msg = HostToBridgeMessage::InvokeTool {
-            call_id: call_id.clone(),
-            tool_name: tool_name.clone(),
-            arguments: parsed_args.clone(),
-        };
-
-        if let Some(host) = &self.webview_host {
-            match host.send_bridge_message(tab.id, &msg) {
-                Ok(()) => {
-                    if let Some(t) = self.tab_mut(tab.id) {
-                        t.in_flight_call_id = Some(call_id);
-                        t.pending_hitl = None;
-                    }
-                    self.push_trace(
-                        tab.id,
-                        TraceKind::InvocationStart,
-                        format!("Manual invoke '{tool_name}'"),
-                        Some(parsed_args),
-                    );
-                }
-                Err(err) => {
-                    self.push_trace(
-                        tab.id,
-                        TraceKind::Error,
-                        format!("Failed to invoke '{tool_name}': {err}"),
-                        None,
-                    );
-                }
-            }
-        }
+        self.dispatch_page_tool(call_id, tab.id, tool_name, parsed_args, None, cx);
         cx.notify();
     }
 
     fn cancel_in_flight(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab().cloned() else {
-            return;
-        };
-        let Some(call_id) = tab.in_flight_call_id.clone() else {
-            return;
-        };
-        if let Some(host) = &self.webview_host {
-            let _ = host.send_bridge_message(
-                tab.id,
-                &HostToBridgeMessage::CancelInvocation { call_id },
-            );
+        if let Some(id) = self.active_tab().and_then(|t| t.in_flight_call_id.clone()) {
+            self.cancel_tool_call(&id, "Cancelled in Page tools", cx);
         }
         cx.notify();
+    }
+
+    fn cancel_tool_call(&mut self, id: &str, reason: &str, cx: &mut Context<Self>) {
+        let pending = if let Some(call) = self.pending_bridge_calls.remove(id) {
+            if let Some(host) = &self.webview_host {
+                let _ = host.send_bridge_message(
+                    call.tab_id,
+                    &HostToBridgeMessage::CancelInvocation { call_id: id.into() },
+                );
+            }
+            call
+        } else {
+            let Some(request) = self.pending_custom_execs.iter()
+                .find_map(|(key, p)| (p.call_id == id).then(|| key.clone())) else {
+                return;
+            };
+            let Some(call) = self.pending_custom_execs.remove(&request) else { return };
+            self.terminate_custom_exec(call.tab_id, request);
+            call
+        };
+        let res = pending.failure(reason);
+        self.finish_tool_invocation(pending, res, cx);
     }
 
     fn refresh_active_tools(&mut self, cx: &mut Context<Self>) {
@@ -3382,12 +3388,9 @@ impl BrowserApp {
         })
         .to_string();
 
-        host.call_devtools_protocol_method(
-            tab_id,
-            Uuid::new_v4().to_string(),
-            "Runtime.evaluate",
-            &params,
-        );
+        let id = Uuid::new_v4().to_string();
+        self.pending_cdp_calls.insert(id.clone(), PendingCdpCall { tab_id, response_tx: None });
+        host.call_devtools_protocol_method(tab_id, id, "Runtime.evaluate", &params);
         self.push_trace(
             tab_id,
             TraceKind::BridgeInit,
@@ -3641,6 +3644,9 @@ impl BrowserApp {
     fn handle_mcp_command(&mut self, cmd: McpCommand, window: &mut Window, cx: &mut Context<Self>) {
         match cmd {
             McpCommand::Navigate { url, response_tx } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 if self.active_tab().is_some_and(|t| t.is_inprivate) {
                     let _ = response_tx.send(Err(
                         "MCP tools cannot navigate or control InPrivate tabs.".to_string(),
@@ -3663,6 +3669,9 @@ impl BrowserApp {
                 tab_id,
                 response_tx,
             } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     if tab.is_inprivate {
                         let _ = response_tx.send(Err(
@@ -3745,6 +3754,9 @@ impl BrowserApp {
                 params_json,
                 response_tx,
             } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 let Some(target_tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
                     let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
                     return;
@@ -3815,7 +3827,7 @@ impl BrowserApp {
                 }
             }
             McpCommand::PruneAbandonedApprovals => {
-                self.prune_abandoned_approvals();
+                self.prune_abandoned_calls(cx);
                 cx.notify();
             }
             McpCommand::InvokePageTool {
@@ -4501,20 +4513,26 @@ impl BrowserApp {
             .values()
             .find(|p| p.tab_id == tab_id)
         {
+            let error = format!(
+                "Custom tool '{}' is still running on this tab ({} s so far). Wait for it to finish before you call '{tool_name}'.",
+                busy.tool.name,
+                busy.started_at.elapsed().as_secs()
+            );
             if let Some(tx) = response_tx {
-                let _ = tx.send(Err(format!(
-                    "Custom tool '{}' is still running on this tab ({} s so far). Wait for it to finish before you call '{tool_name}'.",
-                    busy.tool_name,
-                    busy.started_at.elapsed().as_secs()
-                )));
+                let _ = tx.send(Err(error));
+            } else {
+                self.runner_error = Some(error);
             }
             return;
         }
         if self.expired_custom_execs.values().any(|t| *t == tab_id) {
+            let error = format!(
+                "An earlier custom tool on this tab was stopped but still has pending work. Reload the tab before running '{tool_name}' again."
+            );
             if let Some(tx) = response_tx {
-                let _ = tx.send(Err(format!(
-                    "An earlier custom tool on this tab timed out and its async work has not stopped yet, so '{tool_name}' was not run. Reload the tab (browser_navigate to the same URL) to reset the page, then try again."
-                )));
+                let _ = tx.send(Err(error));
+            } else {
+                self.runner_error = Some(error);
             }
             return;
         }
@@ -4535,10 +4553,10 @@ impl BrowserApp {
         let req_id = Uuid::new_v4().to_string();
         self.pending_custom_execs.insert(
             req_id.clone(),
-            PendingCustomExec {
+            PendingToolCall {
                 call_id: call_id.clone(),
                 tab_id,
-                tool_name: tool_name.clone(),
+                tool: spec.to_descriptor(&site_scope),
                 started_at: std::time::Instant::now(),
                 response_tx,
             },
@@ -4569,8 +4587,6 @@ impl BrowserApp {
         self.expired_custom_execs.insert(req_id, tab_id);
         if let Some(host) = self.webview_host.clone() {
             let terminate_id = Uuid::new_v4().to_string();
-            let (term_tx, _) = oneshot::channel();
-            self.pending_cdp_calls.insert(terminate_id.clone(), term_tx);
             host.call_devtools_protocol_method(
                 tab_id,
                 terminate_id,
@@ -4589,21 +4605,16 @@ impl BrowserApp {
         self.terminate_custom_exec(pending.tab_id, req_id.to_string());
         let err = format!(
             "Custom tool '{}' did not finish within {secs} s, so mcpbrowser stopped its running script to keep the page responsive. Make the tool return within about 1 s: do less work per call and wait between steps. If the tool still has pending async steps, reload the tab before calling another custom tool.",
-            pending.tool_name
+            pending.tool.name
         );
-        let res = failed_invocation(
-            pending.call_id,
-            pending.tool_name,
-            pending.started_at.elapsed().as_millis() as u64,
-            err,
-        );
-        self.finish_tool_invocation(pending.tab_id, res, pending.response_tx, cx);
+        let res = pending.failure(&err);
+        self.finish_tool_invocation(pending, res, cx);
         cx.notify();
     }
 
     /// Fail every tool call that waits on this tab's page. Returns how many were stopped.
     ///
-    /// `context_destroyed` is true when the page's JS context is gone (renderer exited).
+    /// `context_destroyed` is true when leaving a document or its renderer has exited.
     /// Otherwise (renderer hung) running custom tools are sent `Runtime.terminateExecution`
     /// and keep the tab busy until they settle or the tab navigates.
     fn fail_in_flight_calls_for_tab(
@@ -4625,46 +4636,31 @@ impl BrowserApp {
             .collect();
         for req_id in custom_ids {
             if let Some(pending) = self.pending_custom_execs.remove(&req_id) {
-                if context_destroyed {
-                    let (late_tx, _) = oneshot::channel();
-                    self.pending_cdp_calls.insert(req_id, late_tx);
-                } else {
+                if !context_destroyed {
                     self.terminate_custom_exec(tab_id, req_id);
                 }
-                let res = failed_invocation(
-                    pending.call_id,
-                    pending.tool_name,
-                    pending.started_at.elapsed().as_millis() as u64,
-                    reason.to_string(),
-                );
-                self.finish_tool_invocation(tab_id, res, pending.response_tx, cx);
+                let res = pending.failure(reason);
+                self.finish_tool_invocation(pending, res, cx);
                 stopped += 1;
             }
         }
-        let bridge_call = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .and_then(|t| t.in_flight_call_id.clone())
-            .filter(|id| self.pending_mcp_calls.contains_key(id));
-        if let Some(call_id) = bridge_call {
-            // Use the card's tool name: an empty name would match any unfinished card.
-            let tool_name = self
-                .chat_entries
-                .iter()
-                .rev()
-                .find_map(|e| match e {
-                    ChatEntry::ToolCall {
-                        bridge_call_id: Some(id),
-                        raw_tool_name,
-                        ..
-                    } if *id == call_id => Some(raw_tool_name.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| "(page tool)".to_string());
-            let res = failed_invocation(call_id, tool_name, 0, reason.to_string());
-            self.finish_tool_invocation(tab_id, res, None, cx);
+        for id in PendingToolCall::bridge_ids_for_tab(&self.pending_bridge_calls, tab_id) {
+            self.cancel_tool_call(&id, reason, cx);
             stopped += 1;
+        }
+        let cdp_ids: Vec<_> = self.pending_cdp_calls.iter()
+            .filter(|(_, call)| call.tab_id == tab_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in cdp_ids {
+            if let Some(call) = self.pending_cdp_calls.remove(&id) {
+                if let Some(tx) = call.response_tx {
+                    let _ = tx.send(Err(reason.to_string()));
+                } else {
+                    self.cdp_probe_output = Some(reason.to_string());
+                }
+                stopped += 1;
+            }
         }
         self.cancel_pending_approvals_for_tab(tab_id, reason);
         if let Some(tab) = self.tab_mut(tab_id) {
@@ -4762,11 +4758,11 @@ impl BrowserApp {
 
     fn finish_tool_invocation(
         &mut self,
-        tab_id: TabId,
+        pending: PendingToolCall,
         res: ToolInvocationResult,
-        direct_response_tx: Option<oneshot::Sender<Result<ToolInvocationResult, String>>>,
         cx: &mut Context<Self>,
     ) {
+        let tab_id = pending.tab_id;
         let summary = if res.ok {
             format!("'{}' succeeded ({} ms)", res.tool_name, res.duration_ms)
         } else {
@@ -4792,7 +4788,6 @@ impl BrowserApp {
         for (ix, entry) in self.chat_entries.iter_mut().enumerate().rev() {
             if let ChatEntry::ToolCall {
                 bridge_call_id,
-                raw_tool_name,
                 result,
                 duration_ms,
                 ok,
@@ -4800,10 +4795,9 @@ impl BrowserApp {
                 ..
             } = entry
             {
-                let matches_call = bridge_call_id.as_deref() == Some(res.call_id.as_str());
-                let matches_name = result.is_none()
-                    && (raw_tool_name == &res.tool_name || raw_tool_name.ends_with(&res.tool_name));
-                if matches_call || matches_name {
+                // A manual inspector run, including an InPrivate one, must
+                // never fill a chat card just because its tool has the same name.
+                if pending.response_tx.is_some() && bridge_call_id.as_ref() == Some(&res.call_id) {
                     *result = Some(formatted_output.clone());
                     *duration_ms = Some(res.duration_ms);
                     *ok = Some(res.ok);
@@ -4827,17 +4821,23 @@ impl BrowserApp {
             });
         }
 
-        if let Some(tx) = direct_response_tx.or_else(|| self.pending_mcp_calls.remove(&res.call_id))
-        {
+        if let Some(tx) = pending.response_tx {
             let _ = tx.send(Ok(res.clone()));
         }
+        let next = self.pending_bridge_calls.values().chain(self.pending_custom_execs.values())
+            .filter(|p| p.tab_id == tab_id)
+            .max_by_key(|p| p.started_at)
+            .map(|p| p.call_id.clone());
         if let Some(tab) = self.tab_mut(tab_id) {
             if tab.in_flight_call_id.as_deref() == Some(res.call_id.as_str()) {
-                tab.in_flight_call_id = None;
+                tab.in_flight_call_id = next;
+                tab.pending_hitl = None;
             }
-            tab.pending_hitl = None;
-            tab.last_result = Some(res);
+            if tab.tools.contains(&pending.tool) {
+                tab.last_result = Some(res);
+            }
         }
+        self.sync_taskbar_attention(false);
         self.push_trace(tab_id, TraceKind::InvocationResult, summary, detail);
     }
 
@@ -4850,7 +4850,9 @@ impl BrowserApp {
     ) {
         if let Some(host) = &self.webview_host {
             let req_id = Uuid::new_v4().to_string();
-            self.pending_cdp_calls.insert(req_id.clone(), response_tx);
+            self.pending_cdp_calls.insert(req_id.clone(), PendingCdpCall {
+                tab_id, response_tx: Some(response_tx),
+            });
             host.call_devtools_protocol_method(tab_id, req_id, method, params_json);
         } else {
             let _ = response_tx.send(Err("WebView2 host is not initialized".to_string()));
@@ -4873,11 +4875,13 @@ impl BrowserApp {
                 bridge_call_id,
                 raw_tool_name,
                 arguments: entry_args,
+                status,
+                result,
                 ..
             } = entry
             {
-                if bridge_call_id.is_none()
-                    && (raw_tool_name == &tool_name || raw_tool_name.ends_with(&tool_name))
+                if bridge_call_id.is_none() && result.is_none() && status == "Running"
+                    && (raw_tool_name == &tool_name || raw_tool_name.ends_with(&format!("__{tool_name}")))
                 {
                     *bridge_call_id = Some(call_id.clone());
                     *entry_args = Some(arguments.clone());
@@ -4894,22 +4898,30 @@ impl BrowserApp {
             });
         }
 
-        let is_custom = self
-            .tabs
-            .iter()
+        self.dispatch_page_tool(call_id, tab_id, tool_name, arguments, Some(response_tx), cx);
+    }
+
+    fn dispatch_page_tool(
+        &mut self,
+        call_id: String,
+        tab_id: TabId,
+        tool_name: String,
+        arguments: serde_json::Value,
+        response_tx: Option<oneshot::Sender<Result<ToolInvocationResult, String>>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tool) = self.tabs.iter()
             .find(|t| t.id == tab_id)
             .and_then(|t| t.tools.iter().find(|tool| tool.name == tool_name))
-            .is_some_and(|tool| tool.source.is_custom());
-
-        if is_custom {
-            self.dispatch_custom_tool_call(
-                call_id,
-                tab_id,
-                tool_name,
-                arguments,
-                Some(response_tx),
-                cx,
-            );
+            .cloned()
+        else {
+            if let Some(tx) = response_tx {
+                let _ = tx.send(Err(format!("Tool '{tool_name}' is no longer available.")));
+            }
+            return;
+        };
+        if tool.source.is_custom() {
+            self.dispatch_custom_tool_call(call_id, tab_id, tool_name, arguments, response_tx, cx);
             return;
         }
 
@@ -4919,27 +4931,28 @@ impl BrowserApp {
             arguments: arguments.clone(),
         };
 
-        if let Some(host) = &self.webview_host {
-            match host.send_bridge_message(tab_id, &msg) {
-                Ok(()) => {
-                    self.pending_mcp_calls.insert(call_id.clone(), response_tx);
-                    if let Some(tab) = self.tab_mut(tab_id) {
-                        tab.in_flight_call_id = Some(call_id);
-                    }
-                    self.push_trace(
-                        tab_id,
-                        TraceKind::InvocationStart,
-                        format!("Agent invoke '{tool_name}'"),
-                        Some(arguments),
-                    );
-                }
-                Err(err) => {
-                    let _ = response_tx.send(Err(format!("WebView2 dispatch failed: {err}")));
-                }
-            }
-        } else {
-            let _ = response_tx.send(Err("WebView2 host is not initialized".to_string()));
+        let source = if response_tx.is_some() { "Agent" } else { "Manual" };
+        let pending = PendingToolCall {
+            call_id: call_id.clone(),
+            tab_id,
+            tool,
+            started_at: std::time::Instant::now(),
+            response_tx,
+        };
+        let dispatch = self.webview_host.as_ref()
+            .ok_or_else(|| "WebView2 host is not initialized".to_string())
+            .and_then(|host| host.send_bridge_message(tab_id, &msg).map_err(|e| e.to_string()));
+        if let Err(err) = dispatch {
+            let res = pending.failure(&format!("WebView2 dispatch failed: {err}"));
+            self.finish_tool_invocation(pending, res, cx);
+            return;
         }
+        self.pending_bridge_calls.insert(call_id.clone(), pending);
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.in_flight_call_id = Some(call_id);
+            tab.pending_hitl = None;
+        }
+        self.push_trace(tab_id, TraceKind::InvocationStart, format!("{source} invoke '{tool_name}'"), Some(arguments));
     }
 
     fn cancel_pending_approvals_for_tab(&mut self, tab_id: TabId, reason: &str) {
@@ -4987,8 +5000,18 @@ impl BrowserApp {
         self.sync_taskbar_attention(false);
     }
 
-    /// Drop approval cards whose tool call is gone (timed out or stopped).
-    fn prune_abandoned_approvals(&mut self) {
+    /// A timeout or Stop can also occur after the user approved a call.
+    fn prune_abandoned_calls(&mut self, cx: &mut Context<Self>) {
+        let abandoned: Vec<_> = self.pending_bridge_calls.values().chain(self.pending_custom_execs.values())
+            .filter(|p| p.abandoned())
+            .map(|p| p.call_id.clone())
+            .collect();
+        for id in abandoned {
+            self.cancel_tool_call(&id, "The caller stopped waiting or timed out", cx);
+        }
+        self.pending_cdp_calls.retain(|_, call| {
+            !call.response_tx.as_ref().is_some_and(|tx| tx.is_closed())
+        });
         let before = self.pending_approvals.len();
         self.pending_approvals.retain(|a| !a.action.is_abandoned());
         if self.pending_approvals.len() != before {
@@ -5694,7 +5717,7 @@ impl BrowserApp {
             AgentEvent::TurnCompleted { .. } => {
                 self.agent_permissions.clear();
                 // A stopped turn drops its waiting tool call; clear its approval card.
-                self.prune_abandoned_approvals();
+                self.prune_abandoned_calls(cx);
                 self.agent_busy = false;
                 self.agent_status = self
                     .agent_connected_name
@@ -5713,7 +5736,7 @@ impl BrowserApp {
             }
             AgentEvent::Error(err) => {
                 self.agent_permissions.clear();
-                self.prune_abandoned_approvals();
+                self.prune_abandoned_calls(cx);
                 self.agent_busy = false;
                 let text = self.recover_queued_prompt(err, window, cx);
                 self.agent_status = "Error".to_string();
@@ -5780,12 +5803,7 @@ impl BrowserApp {
                 }
             }
             HostEvent::NavigationStarting { tab_id, url } => {
-                self.cancel_pending_approvals_for_tab(
-                    tab_id,
-                    "Cancelled because the tab navigated before approval completed",
-                );
-                // A new document has a fresh JS context; timed-out tools there are gone.
-                self.expired_custom_execs.retain(|_, t| *t != tab_id);
+                self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", true, cx);
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = true;
                     tab.url = url.clone();
@@ -6067,15 +6085,15 @@ impl BrowserApp {
                 if let Some(pending) = self.pending_custom_execs.remove(&request_id) {
                     let duration_ms = pending.started_at.elapsed().as_millis() as u64;
                     let mut inv = parse_cdp_custom_tool_result(
-                        pending.call_id,
-                        pending.tool_name,
+                        pending.call_id.clone(),
+                        pending.tool.name.clone(),
                         duration_ms,
                         result,
                     );
                     if let Some(note) = slow_tool_note(duration_ms) {
                         inv.content.push(ToolContentBlock::Text { text: note });
                     }
-                    self.finish_tool_invocation(pending.tab_id, inv, pending.response_tx, cx);
+                    self.finish_tool_invocation(pending, inv, cx);
                     cx.notify();
                     return;
                 }
@@ -6083,7 +6101,9 @@ impl BrowserApp {
                     // A timed-out custom tool finally settled; the tab is free again.
                     return;
                 }
-                if let Some(tx) = self.pending_cdp_calls.remove(&request_id) {
+                // Late replies to retired calls are not inspector probes.
+                let Some(call) = self.pending_cdp_calls.remove(&request_id) else { return };
+                if let Some(tx) = call.response_tx {
                     let _ = tx.send(result);
                     return;
                 }
@@ -6590,24 +6610,32 @@ impl BrowserApp {
                 }
             }
             BridgeToHostMessage::InvocationResult(res) => {
-                self.finish_tool_invocation(tab_id, res, None, cx);
+                if let Some(pending) = PendingToolCall::take_bridge_result(
+                    &mut self.pending_bridge_calls, tab_id, &res,
+                ) {
+                    self.finish_tool_invocation(pending, res, cx);
+                }
             }
             BridgeToHostMessage::UserInteractionRequested {
-                tool_name, message, ..
+                call_id, tool_name, message,
             } => {
+                if !self.pending_bridge_calls.get(&call_id).is_some_and(|p| p.matches(tab_id, &tool_name)) {
+                    return;
+                }
                 let prompt = message.unwrap_or_else(|| {
                     format!("Tool '{tool_name}' is waiting for your confirmation inside the page.")
                 });
                 if let Some(tab) = self.tab_mut(tab_id) {
+                    tab.in_flight_call_id = Some(call_id);
                     tab.pending_hitl = Some(prompt.clone());
                 }
                 self.push_trace(tab_id, TraceKind::UserInteraction, prompt, None);
                 self.notify_agent_attention(true, true);
             }
-            BridgeToHostMessage::UserInteractionCompleted { tool_name, .. } => {
-                if let Some(tab) = self.tab_mut(tab_id) {
-                    tab.pending_hitl = None;
-                }
+            BridgeToHostMessage::UserInteractionCompleted { call_id, tool_name } => {
+                let Some(tab) = self.tab_mut(tab_id) else { return };
+                if tab.in_flight_call_id.as_ref() != Some(&call_id) { return; }
+                tab.pending_hitl = None;
                 self.push_trace(
                     tab_id,
                     TraceKind::UserInteraction,
@@ -15082,6 +15110,44 @@ mod tests {
         assert!(tab.uses_pack(pinned));
         tab.is_inprivate = true;
         assert!(!tab.uses_pack(pinned));
+    }
+
+    #[::core::prelude::v1::test]
+    fn navigating_a_tab_retires_all_its_calls_without_consuming_other_replies() {
+        let mut pending = HashMap::new();
+        let mut waiting = Vec::new();
+        for (id, tab) in [("one", 1), ("two", 1), ("other", 2)] {
+            let (sender, receiver) = oneshot::channel();
+            pending.insert(id.to_string(), PendingToolCall {
+                call_id: id.into(),
+                tab_id: TabId(tab),
+                tool: serde_json::from_value(serde_json::json!({
+                    "name":"lookup", "description":"test", "source":"imperativeDocument",
+                    "inputSchema":{"type":"object"}
+                })).unwrap(),
+                started_at: std::time::Instant::now(),
+                response_tx: Some(sender),
+            });
+            waiting.push(receiver);
+        }
+        for id in PendingToolCall::bridge_ids_for_tab(&pending, TabId(1)) {
+            let p = pending.remove(&id).unwrap();
+            let res = p.failure("navigated");
+            p.response_tx.unwrap().send(Ok(res)).unwrap();
+        }
+        for rx in &mut waiting[..2] {
+            let result = rx.try_recv().unwrap().unwrap();
+            assert!(!result.ok);
+            assert_eq!(result.error.as_deref(), Some("navigated"));
+            assert!(PendingToolCall::take_bridge_result(&mut pending, TabId(1), &result).is_none());
+        }
+        let result = pending["other"].failure("fixture");
+        assert!(PendingToolCall::take_bridge_result(&mut pending, TabId(1), &result).is_none());
+        assert!(!pending["other"].abandoned());
+        drop(waiting);
+        let call = PendingToolCall::take_bridge_result(&mut pending, TabId(2), &result).unwrap();
+        assert!(call.abandoned());
+        assert!(PendingToolCall::take_bridge_result(&mut pending, TabId(2), &result).is_none());
     }
 
     #[::core::prelude::v1::test]
