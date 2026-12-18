@@ -151,7 +151,7 @@ All shortcuts work globally **and** when keyboard focus is inside Edge WebView2:
 | `Ctrl+J` | Toggle Downloads bar |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom In / Zoom Out / Reset Zoom |
 | `Ctrl+I` | Focus Agent Chat composer |
-| `Ctrl+Shift+I` | Open WebMCP Tools Inspector |
+| `Ctrl+Shift+I` | Open the Page tools drawer (WebMCP Tools Inspector) |
 | `Ctrl+B` | Toggle AI side panel |
 | `F12` | Open Edge DevTools |
 | `Enter` / `Shift+Enter` | Send prompt / Insert newline in Agent composer |

@@ -58,6 +58,15 @@ const CUSTOM_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// Custom tools that block the page longer than this get a note in their result that
 /// tells the agent to make smaller, faster calls.
 const SLOW_TOOL_NOTE_MS: u64 = 2_000;
+
+/// Height of the agent chips strip at the top of the right dock.
+const AGENT_CHIPS_HEIGHT: f32 = 44.0;
+/// Height of the page tools and trace drawer when it is expanded.
+const DRAWER_HEIGHT: f32 = 320.0;
+/// Height of the drawer header, which stays visible when the drawer is collapsed.
+const DRAWER_HEADER_HEIGHT: f32 = 36.0;
+/// The agent chat keeps at least this height; the drawer shrinks first.
+const CHAT_MIN_HEIGHT: f32 = 260.0;
 /// At most one automatic reload per tab in this interval after a renderer crash or hang,
 /// so a page that crashes on load does not reload in a loop.
 const AUTO_RELOAD_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -171,32 +180,11 @@ pub fn bind_browser_keys(cx: &mut App) {
     ]);
 }
 
+/// Which panel the bottom drawer of the right dock shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InspectorTab {
-    Agent,
+enum DrawerTab {
     Tools,
     Trace,
-    Settings,
-}
-
-impl InspectorTab {
-    fn index(self) -> usize {
-        match self {
-            Self::Agent => 0,
-            Self::Tools => 1,
-            Self::Trace => 2,
-            Self::Settings => 3,
-        }
-    }
-
-    fn from_index(idx: usize) -> Self {
-        match idx {
-            0 => Self::Agent,
-            1 => Self::Tools,
-            2 => Self::Trace,
-            _ => Self::Settings,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -668,7 +656,11 @@ pub struct BrowserApp {
     _subscriptions: Vec<Subscription>,
 
     inspector_open: bool,
-    inspector_tab: InspectorTab,
+    /// The settings sheet covers the agent chat in the right dock while it is open.
+    settings_sheet_open: bool,
+    /// The bottom drawer of the right dock (page tools and trace) is expanded.
+    drawer_open: bool,
+    drawer_tab: DrawerTab,
     traces: Vec<TraceEvent>,
     report_notice: Option<String>,
     last_action_summary: Option<String>,
@@ -946,7 +938,7 @@ impl BrowserApp {
         });
 
         let prompt_sub = cx.subscribe_in(&prompt_input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) && !this.settings_sheet_open {
                 this.send_agent_prompt(None, window, cx);
             }
         });
@@ -1154,7 +1146,10 @@ impl BrowserApp {
                 cx.on_release(|this, _cx| this.flush_chat_history()),
             ],
             inspector_open: true,
-            inspector_tab: InspectorTab::Agent,
+            settings_sheet_open: false,
+            // Agent first: the drawer starts collapsed so the chat gets the room.
+            drawer_open: false,
+            drawer_tab: DrawerTab::Tools,
             traces: Vec::new(),
             report_notice: None,
             last_action_summary: None,
@@ -1616,9 +1611,16 @@ impl BrowserApp {
         cx.notify();
     }
 
+    /// Expands the bottom drawer of the right dock on `tab` and closes the settings sheet.
+    fn show_drawer(&mut self, tab: DrawerTab) {
+        self.settings_sheet_open = false;
+        self.drawer_open = true;
+        self.drawer_tab = tab;
+    }
+
     fn open_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.inspector_open = true;
-        self.inspector_tab = InspectorTab::Settings;
+        self.settings_sheet_open = true;
         self.open_settings_sections.insert(section);
         cx.notify();
     }
@@ -1791,7 +1793,7 @@ impl BrowserApp {
         cx: &mut Context<Self>,
     ) {
         self.inspector_open = true;
-        self.inspector_tab = InspectorTab::Tools;
+        self.show_drawer(DrawerTab::Tools);
         self.select_tool(tool_name.clone(), window, cx);
         if let Some(val) = args {
             if let Some(tool) = self
@@ -1978,7 +1980,7 @@ impl BrowserApp {
             host.focus_host_window();
         }
         self.inspector_open = true;
-        self.inspector_tab = InspectorTab::Agent;
+        self.settings_sheet_open = false;
         window.activate_window();
         self.prompt_input.update(cx, |input, cx| {
             input.focus(window, cx);
@@ -2180,7 +2182,7 @@ impl BrowserApp {
             PaletteAction::SelectAgent(kind) => {
                 self.select_agent(kind, window, cx);
                 self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Agent;
+                self.settings_sheet_open = false;
                 cx.notify();
             }
             PaletteAction::SetSearchEngine(engine) => {
@@ -2221,12 +2223,12 @@ impl BrowserApp {
             PaletteAction::RestoreChat(sid) => {
                 self.restore_chat_session(sid, window, cx);
                 self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Agent;
+                self.settings_sheet_open = false;
                 cx.notify();
             }
             PaletteAction::OpenSettings => {
                 self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Settings;
+                self.settings_sheet_open = true;
                 cx.notify();
             }
             PaletteAction::CheckForUpdates => {
@@ -2264,6 +2266,11 @@ impl BrowserApp {
         }
         if self.downloads_open {
             self.downloads_open = false;
+            cx.notify();
+            return;
+        }
+        if self.settings_sheet_open {
+            self.settings_sheet_open = false;
             cx.notify();
             return;
         }
@@ -2328,7 +2335,7 @@ impl BrowserApp {
                     host.focus_host_window();
                 }
                 self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Tools;
+                self.show_drawer(DrawerTab::Tools);
                 cx.notify();
             }
             BrowserShortcut::ToggleDock => {
@@ -3644,7 +3651,7 @@ impl BrowserApp {
                         },
                     });
                     self.inspector_open = true;
-                    self.inspector_tab = InspectorTab::Agent;
+                    self.settings_sheet_open = false;
                     self.notify_agent_attention(true, true);
                     cx.notify();
                 }
@@ -3753,7 +3760,7 @@ impl BrowserApp {
                         action: PendingApprovalAction::WebMcp { registration, response_tx },
                     });
                     self.inspector_open = true;
-                    self.inspector_tab = InspectorTab::Agent;
+                    self.settings_sheet_open = false;
                     self.notify_agent_attention(true, true);
                 }
                 cx.notify();
@@ -3826,7 +3833,7 @@ impl BrowserApp {
                     },
                 });
                 self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Agent;
+                self.settings_sheet_open = false;
                 self.notify_agent_attention(true, true);
                 cx.notify();
             }
@@ -3874,7 +3881,7 @@ impl BrowserApp {
                     },
                 });
                 self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Agent;
+                self.settings_sheet_open = false;
                 self.notify_agent_attention(true, true);
                 cx.notify();
             }
@@ -4001,7 +4008,7 @@ impl BrowserApp {
                     },
                 });
                 self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Agent;
+                self.settings_sheet_open = false;
                 self.notify_agent_attention(true, true);
                 cx.notify();
             }
@@ -4201,7 +4208,7 @@ impl BrowserApp {
 
         let site_scope = self.tab_site_scope(&tab);
         self.inspector_open = true;
-        self.inspector_tab = InspectorTab::Agent;
+        self.settings_sheet_open = false;
 
         let prompt = match refine_tool_name {
             Some(tool_name) => format!(
@@ -5810,7 +5817,7 @@ impl BrowserApp {
                     self.switch_tab(tab_id, window, cx);
                 }
                 self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Agent;
+                self.settings_sheet_open = false;
                 window.activate_window();
                 let prompt = match action {
                     PageContextAction::AskAgentSelection(sel) => format!(
@@ -6571,7 +6578,7 @@ impl BrowserApp {
                 2 => this.switch_profile_preference("Work".to_string(), cx),
                 3 => {
                     this.inspector_open = true;
-                    this.inspector_tab = InspectorTab::Settings;
+                    this.settings_sheet_open = true;
                     cx.notify();
                 }
                 id if id >= 100 => {
@@ -7694,7 +7701,7 @@ impl BrowserApp {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.inspector_open = true;
-                                this.inspector_tab = InspectorTab::Tools;
+                                this.show_drawer(DrawerTab::Tools);
                                 cx.notify();
                             }))
                             .child(
@@ -8062,13 +8069,14 @@ impl BrowserApp {
             )
     }
 
+    /// The right dock: agent chips on top, the agent chat in the middle, a drawer with
+    /// page tools and trace at the bottom, and settings as a sheet over the chat.
     fn render_inspector_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let active_tab = self.inspector_tab;
-        let tool_count = self.active_tab().map_or(0, |t| t.tools.len());
-        let approval_count = self.pending_approvals.len();
+        let sheet_open = self.settings_sheet_open;
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -8077,59 +8085,8 @@ impl BrowserApp {
             .bg(theme.sidebar)
             .border_l_1()
             .border_color(theme.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_1p5()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        TabBar::new("dock-tabs")
-                            .segmented()
-                            .selected_index(active_tab.index())
-                            .on_click(cx.listener(|this, idx: &usize, _, cx| {
-                                this.inspector_tab = InspectorTab::from_index(*idx);
-                                cx.notify();
-                            }))
-                            .child(Tab::new().label(if approval_count > 0 {
-                                format!("Agent ({approval_count}!)")
-                            } else {
-                                "Agent".to_string()
-                            }))
-                            .child(Tab::new().label(format!("Tools ({tool_count})")))
-                            .child(Tab::new().label("Trace"))
-                            .child(Tab::new().label("Settings")),
-                    )
-                    .child(
-                        Button::new("insp-rescan")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::RefreshCw)
-                            .tooltip("Rescan page WebMCP tools")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_active_tools(cx);
-                            })),
-                    ),
-            )
-            .when(matches!(active_tab, InspectorTab::Agent | InspectorTab::Tools), |panel| {
-                let Some(tab) = self.active_tab().filter(|t| !t.is_inprivate && !t.is_new_tab()) else {
-                    return panel;
-                };
-                let custom = tab.tools.iter().any(|t| t.source.is_custom());
-                let count = tab.native_tools.len();
-                let message = if tab.needs_site_access() && (custom || active_tab == InspectorTab::Agent) {
-                    "Open Site tools on the page and choose the access you need in this tab. Reloading may end access.".to_string()
-                } else if active_tab == InspectorTab::Agent && custom && count > 0
-                    && !self.native_banner_dismissed_origins.contains(&self.tab_site_scope(tab))
-                {
-                    format!("The agent is using saved tools. To use the site's {count} registered tools, open Tools and choose Use native tools.")
-                } else {
-                    return panel;
-                };
+            .child(self.render_agent_chips(cx))
+            .when_some(self.site_access_banner(), |panel, message| {
                 panel.child(
                     div()
                         .flex_none()
@@ -8141,12 +8098,346 @@ impl BrowserApp {
                         .child(message),
                 )
             })
-            .child(match active_tab {
-                InspectorTab::Agent => self.render_agent_panel(cx).into_any_element(),
-                InspectorTab::Tools => self.render_tools_inspector(cx).into_any_element(),
-                InspectorTab::Trace => self.render_trace_inspector(cx).into_any_element(),
-                InspectorTab::Settings => self.render_settings_panel(cx).into_any_element(),
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    // Keep room for the agent header and composer. On a short window
+                    // the drawer shrinks instead.
+                    .min_h(px(CHAT_MIN_HEIGHT))
+                    .overflow_hidden()
+                    .child(self.render_agent_panel(cx)),
+            )
+            .child(self.render_dock_drawer(cx))
+            .when(sheet_open, |panel| {
+                panel
+                    .child(
+                        div()
+                            .id("settings-sheet-scrim")
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(px(AGENT_CHIPS_HEIGHT))
+                            .bottom_0()
+                            .bg(gpui_kit::black().opacity(0.45))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_sheet_open = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(self.render_settings_sheet(cx))
             })
+    }
+
+    /// A banner about site access or saved tools, shown above the agent chat.
+    fn site_access_banner(&self) -> Option<String> {
+        let tab = self.active_tab().filter(|t| !t.is_inprivate && !t.is_new_tab())?;
+        let custom = tab.tools.iter().any(|t| t.source.is_custom());
+        let count = tab.native_tools.len();
+        if tab.needs_site_access() {
+            Some("Open Site tools on the page and choose the access you need in this tab. Reloading may end access.".to_string())
+        } else if custom
+            && count > 0
+            && !self.native_banner_dismissed_origins.contains(&self.tab_site_scope(tab))
+        {
+            Some(format!(
+                "The agent is using saved tools. To use the site's {count} registered tools, open Page tools and choose Use native tools."
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// One chip per agent. A click on a chip switches to that agent; a click on the
+    /// chip of the current agent connects it when it is offline.
+    fn render_agent_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let selected = self.settings.selected_agent;
+        let is_connected = self.agent_session.is_some();
+        let is_ready = is_connected && self.agent_connected_name.is_some();
+
+        let agents = [
+            AgentKind::ClaudeCode,
+            AgentKind::OpenAiCodex,
+            AgentKind::GitHubCopilot,
+            AgentKind::Antigravity,
+            AgentKind::DirectApi,
+            AgentKind::CustomAcp,
+        ];
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .h(px(AGENT_CHIPS_HEIGHT))
+            .pl_2()
+            .pr_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .id("agent-chips")
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .overflow_x_scroll()
+                    .children(agents.into_iter().map(|kind| {
+                        let active = kind == selected;
+                        let dot = if !active {
+                            None
+                        } else if is_ready {
+                            Some(theme.success)
+                        } else if is_connected {
+                            Some(theme.warning)
+                        } else {
+                            Some(theme.muted_foreground.opacity(0.5))
+                        };
+                        let tooltip = if !active {
+                            format!("Switch to {}", kind.display_name())
+                        } else if is_connected {
+                            format!("{} · {}", kind.display_name(), self.agent_status)
+                        } else {
+                            format!("Connect {}", kind.display_name())
+                        };
+                        div()
+                            .id(SharedString::from(format!("agent-chip-{}", kind.short_label())))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1p5()
+                            .h(px(28.0))
+                            .px_2p5()
+                            .rounded_full()
+                            .border_1()
+                            .cursor_pointer()
+                            .text_xs()
+                            .when(active, |d| {
+                                d.border_color(theme.primary)
+                                    .bg(theme.primary.opacity(0.16))
+                                    .text_color(theme.foreground)
+                                    .font_semibold()
+                            })
+                            .when(!active, |d| {
+                                d.border_color(theme.border)
+                                    .text_color(theme.muted_foreground)
+                                    .hover(|s| s.bg(theme.secondary).text_color(theme.foreground))
+                            })
+                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if kind == this.settings.selected_agent {
+                                    if this.agent_session.is_none() {
+                                        this.connect_agent(window, cx);
+                                    }
+                                } else {
+                                    this.select_agent(kind, window, cx);
+                                }
+                                this.settings_sheet_open = false;
+                                cx.notify();
+                            }))
+                            .child(kind.short_label())
+                            .when_some(dot, |d, color| {
+                                d.child(div().size(px(7.0)).rounded_full().bg(color))
+                            })
+                    })),
+            )
+            .child(
+                Button::new("agent-chips-add")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Plus)
+                    .tooltip("Agent profiles and settings")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_settings_section(SettingsSection::AgentsAndBridge, cx);
+                    })),
+            )
+    }
+
+    /// The bottom drawer with page tools and the trace. Its header stays visible
+    /// when it is collapsed and holds the settings button.
+    fn render_dock_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let open = self.drawer_open;
+        let drawer_tab = self.drawer_tab;
+        let tool_count = self.active_tab().map_or(0, |t| t.tools.len());
+        let trace_count = self.traces.len();
+
+        let tab_button = |id: &'static str, label: String, tab: DrawerTab| {
+            let active = open && drawer_tab == tab;
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .h(px(26.0))
+                .px_2()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .when(active, |d| {
+                    d.bg(theme.secondary)
+                        .text_color(theme.foreground)
+                        .font_semibold()
+                })
+                .when(!active, |d| {
+                    d.text_color(theme.muted_foreground)
+                        .hover(|s| s.text_color(theme.foreground))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.drawer_open && this.drawer_tab == tab {
+                        this.drawer_open = false;
+                    } else {
+                        this.drawer_open = true;
+                        this.drawer_tab = tab;
+                    }
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink(1.0)
+            .min_h(px(DRAWER_HEADER_HEIGHT))
+            .overflow_hidden()
+            .bg(theme.background)
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_none()
+                    .h(px(DRAWER_HEADER_HEIGHT))
+                    .px_2()
+                    .child(tab_button(
+                        "drawer-tab-tools",
+                        format!("Page tools {tool_count}"),
+                        DrawerTab::Tools,
+                    ))
+                    .child(tab_button(
+                        "drawer-tab-trace",
+                        format!("Trace {trace_count}"),
+                        DrawerTab::Trace,
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("drawer-rescan")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("Rescan page WebMCP tools")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_active_tools(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("drawer-toggle")
+                            .xsmall()
+                            .ghost()
+                            .icon(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .tooltip(if open { "Collapse drawer" } else { "Expand drawer" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.drawer_open = !this.drawer_open;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("drawer-settings")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Settings)
+                            .tooltip("Settings")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_sheet_open = !this.settings_sheet_open;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .h(px(DRAWER_HEIGHT))
+                        .flex_shrink(1.0)
+                        .min_h_0()
+                        .overflow_hidden()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(match drawer_tab {
+                            DrawerTab::Tools => self.render_tools_inspector(cx).into_any_element(),
+                            DrawerTab::Trace => self.render_trace_inspector(cx).into_any_element(),
+                        }),
+                )
+            })
+    }
+
+    /// Settings as a sheet over the agent chat. The agent chips stay visible above it.
+    fn render_settings_sheet(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+
+        div()
+            .id("settings-sheet")
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(AGENT_CHIPS_HEIGHT + 12.0))
+            .bottom_0()
+            .flex()
+            .flex_col()
+            .bg(theme.sidebar)
+            .border_t_1()
+            .border_color(theme.border)
+            .rounded_t_xl()
+            .shadow_lg()
+            .overflow_hidden()
+            // Clicks inside the sheet must not reach the scrim below it.
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .pt_2()
+                    .child(div().w(px(36.0)).h(px(4.0)).rounded_full().bg(theme.border)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_1p5()
+                    .child(div().text_base().font_semibold().child("Settings"))
+                    .child(
+                        Button::new("settings-sheet-close")
+                            .small()
+                            .ghost()
+                            .icon(IconName::X)
+                            .tooltip("Close settings (Esc)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_sheet_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.render_settings_panel(cx)),
+            )
     }
 
     fn render_agent_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -8268,59 +8559,6 @@ impl BrowserApp {
                                         theme.warning
                                     } else {
                                         theme.muted_foreground.opacity(0.45)
-                                    }),
-                            )
-                            .child(
-                                Button::new("agent-top-menu")
-                                    .xsmall()
-                                    .ghost()
-                                    .dropdown_caret(true)
-                                    .label(selected.short_label())
-                                    .dropdown_menu_with_anchor(Anchor::TopLeft, {
-                                        let entity = app_entity.clone();
-                                        move |menu, _, _| {
-                                            let mut m = menu.min_w(px(210.0)).label("AI Agent");
-                                            for kind in all_agents {
-                                                let e = entity.clone();
-                                                m = m.item(
-                                                    PopupMenuItem::new(kind.display_name())
-                                                        .checked(selected == kind)
-                                                        .on_click(move |_, window, cx| {
-                                                            e.update(cx, |this, cx| {
-                                                                this.select_agent(kind, window, cx);
-                                                            });
-                                                        }),
-                                                );
-                                            }
-                                            m = m.separator();
-                                            let e = entity.clone();
-                                            if is_connected {
-                                                m = m.item(
-                                                    PopupMenuItem::new("Disconnect Agent")
-                                                        .icon(IconName::X)
-                                                        .danger()
-                                                        .on_click(move |_, _, cx| {
-                                                            e.update(cx, |this, cx| {
-                                                                this.disconnect_agent(cx);
-                                                            });
-                                                        }),
-                                                );
-                                            } else {
-                                                m = m.item(
-                                                    PopupMenuItem::new(format!(
-                                                        "Connect {}",
-                                                        selected.short_label()
-                                                    ))
-                                                    .icon(IconName::Plug)
-                                                    .on_click(move |_, window, cx| {
-                                                        e.update(cx, |this, cx| {
-                                                            this.connect_agent(window, cx);
-                                                        });
-                                                    }),
-                                                );
-                                            }
-                                            m
-                                        }
                                     }),
                             )
                             .child(
@@ -8777,6 +9015,7 @@ impl BrowserApp {
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .px_3()
                     .py_3()
@@ -9503,7 +9742,7 @@ impl BrowserApp {
                                                                                 e_tools.update(
                                                                                     cx,
                                                                                     |this, cx| {
-                                                                                        this.inspector_tab = InspectorTab::Tools;
+                                                                                        this.show_drawer(DrawerTab::Tools);
                                                                                         cx.notify();
                                                                                     },
                                                                                 );
@@ -13813,7 +14052,18 @@ impl BrowserApp {
 }
 
 impl Render for BrowserApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The settings sheet covers the agent chat, so the hidden composer must not
+        // keep keyboard focus: typing or Enter there would send a prompt unseen.
+        if self.settings_sheet_open
+            && self
+                .prompt_input
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        {
+            self.root_focus.focus(window, cx);
+        }
         let theme = cx.theme().clone();
         let webview_host = self.webview_host.clone();
         let host_error = self.host_error.clone();

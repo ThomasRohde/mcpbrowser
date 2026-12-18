@@ -4,6 +4,14 @@ All notable changes to `mcpbrowser` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- New layout for the right side panel. The agent chat now fills the panel.
+  - Agent chips at the top show each agent. Click a chip to switch to that agent, or click the current agent to connect it. A dot shows if it is connected. The **+** button opens the agent profiles in Settings.
+  - **Page tools** and **Trace** are in a drawer at the bottom of the panel. The drawer starts closed. Click a tab to open or close it.
+  - **Settings** opens as a sheet over the chat, from the gear in the drawer. Press **Esc** or click outside the sheet to close it.
+
 ## [1.9.0] - 2026-12-18
 
 ### Added
