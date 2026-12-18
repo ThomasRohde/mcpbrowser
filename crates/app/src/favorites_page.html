@@ -222,16 +222,20 @@
     const hosts = [...new Set(state.all.map((b) => hostOf(b.url)))].filter((h) => h && !state.iconsAsked.has(h));
     if (!hosts.length) return;
     hosts.forEach((h) => state.iconsAsked.add(h));
-    try {
-      const r = await host("favicons", { hosts });
-      let changed = false;
-      for (const [h, url] of Object.entries(r.icons || {})) {
-        if (typeof url === "string" && url.startsWith("data:image/png;base64,") && state.icons.get(h) !== url) {
-          state.icons.set(h, url); changed = true;
+    // The browser answers at most 1000 hosts per request.
+    for (let i = 0; i < hosts.length; i += 1000) {
+      const batch = hosts.slice(i, i + 1000);
+      try {
+        const r = await host("favicons", { hosts: batch });
+        let changed = false;
+        for (const [h, url] of Object.entries(r.icons || {})) {
+          if (typeof url === "string" && url.startsWith("data:image/png;base64,") && state.icons.get(h) !== url) {
+            state.icons.set(h, url); changed = true;
+          }
         }
-      }
-      if (changed) render();
-    } catch { hosts.forEach((h) => state.iconsAsked.delete(h)); }
+        if (changed) render();
+      } catch { batch.forEach((h) => state.iconsAsked.delete(h)); }
+    }
   }
 
   function visible() {

@@ -6075,7 +6075,7 @@ impl BrowserApp {
                     .map(|a| {
                         a.iter()
                             .filter_map(|v| v.as_str().map(str::to_string))
-                            .take(5000)
+                            .take(1000)
                             .collect()
                     })
                     .unwrap_or_default();
