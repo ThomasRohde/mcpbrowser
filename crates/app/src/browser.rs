@@ -770,6 +770,20 @@ fn startup_tabs(saved: SavedSession, favorites_base_url: &str) -> (Vec<TabState>
     (tabs, active)
 }
 
+/// A queued event can arrive after the source tab closes. Missing tabs must
+/// never implicitly become regular tabs, either for new windows or diagnostics.
+fn tab_is_inprivate(tabs: &[TabState], id: TabId) -> Option<bool> {
+    tabs.iter().find(|t| t.id == id).map(|t| t.is_inprivate)
+}
+
+fn record_tab_trace(tabs: &[TabState], traces: &mut Vec<TraceEvent>, event: TraceEvent) {
+    // Reports include this shared trace even after switching or closing tabs.
+    if tab_is_inprivate(tabs, event.tab_id) == Some(false) {
+        traces.insert(0, event);
+        traces.truncate(250);
+    }
+}
+
 impl BrowserApp {
     pub fn new(
         playground_url: String,
@@ -2385,27 +2399,7 @@ impl BrowserApp {
     }
 
     fn open_inprivate_tab(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        let tab_id = TabId(self.next_tab_id);
-        self.next_tab_id += 1;
-        let resolved = self.resolve_url(&url);
-        let mut tab = TabState::new(tab_id, resolved.clone());
-        tab.is_inprivate = true;
-        tab.webview_created = true;
-
-        if let Some(host) = &self.webview_host {
-            host.create_tab_with_options(tab_id, resolved.clone(), true);
-            host.set_active_tab(tab_id);
-        }
-
-        self.tabs.push(tab);
-        self.active_tab_id = tab_id;
-        self.url_input.update(cx, |s, cx| {
-            s.set_value(resolved.clone(), window, cx);
-        });
-        self.sync_viewport_visibility();
-        self.sync_mcp_hub();
-        self.set_status_toast("Opened InPrivate tab (no history or cookies saved)", false, cx);
-        cx.notify();
+        self.open_tab(url, true, window, cx);
     }
 
     fn toggle_tab_mute(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
@@ -2436,17 +2430,8 @@ impl BrowserApp {
     }
 
     fn duplicate_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((url, is_inprivate)) = self
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .map(|t| (t.url.clone(), t.is_inprivate))
-        {
-            if is_inprivate {
-                self.open_inprivate_tab(url, window, cx);
-            } else {
-                self.open_new_tab(url, window, cx);
-            }
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+            self.open_tab(tab.url.clone(), tab.is_inprivate, window, cx);
         }
     }
 
@@ -2763,11 +2748,11 @@ impl BrowserApp {
         summary: impl Into<String>,
         detail: Option<serde_json::Value>,
     ) {
-        self.traces
-            .insert(0, TraceEvent::new(tab_id, kind, summary, detail));
-        if self.traces.len() > 250 {
-            self.traces.truncate(250);
-        }
+        record_tab_trace(
+            &self.tabs,
+            &mut self.traces,
+            TraceEvent::new(tab_id, kind, summary, detail),
+        );
     }
 
     /// Update the address bar predictions after the user edits the address bar.
@@ -2996,15 +2981,32 @@ impl BrowserApp {
     }
 
     fn open_new_tab(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab(url, false, window, cx);
+    }
+
+    fn open_child_tab(
+        &mut self,
+        source: TabId,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(private) = tab_is_inprivate(&self.tabs, source) {
+            self.open_tab(url, private, window, cx);
+        }
+    }
+
+    fn open_tab(&mut self, url: String, private: bool, window: &mut Window, cx: &mut Context<Self>) {
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let resolved = self.resolve_url(&url);
         let is_nt = resolved == NEW_TAB_URL;
         let mut tab = TabState::new(tab_id, resolved.clone());
+        tab.is_inprivate = private;
 
         if !is_nt {
             if let Some(host) = &self.webview_host {
-                host.create_tab(tab_id, resolved.clone());
+                host.create_tab_with_options(tab_id, resolved.clone(), private);
                 host.set_active_tab(tab_id);
             }
             tab.webview_created = true;
@@ -3021,7 +3023,11 @@ impl BrowserApp {
             );
         });
         self.sync_viewport_visibility();
-        self.save_session();
+        if private {
+            self.set_status_toast("Opened InPrivate tab (no history or cookies saved)", false, cx);
+        } else {
+            self.save_session();
+        }
         self.sync_mcp_hub();
         self.push_trace(
             tab_id,
@@ -3394,6 +3400,10 @@ impl BrowserApp {
     }
 
     fn export_report(&mut self, as_json: bool, cx: &mut Context<Self>) {
+        if tab_is_inprivate(&self.tabs, self.active_tab_id) != Some(false) {
+            self.set_status_toast("Reports are unavailable in InPrivate tabs.", true, cx);
+            return;
+        }
         let report = self.build_current_report();
         let reports_dir = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
@@ -4705,7 +4715,13 @@ impl BrowserApp {
             .tabs
             .iter()
             .find(|t| t.id == tab_id)
-            .map(|t| truncate_str(&t.title, 40))
+            .map(|t| {
+                if t.is_inprivate {
+                    "InPrivate".into()
+                } else {
+                    truncate_str(&t.title, 40)
+                }
+            })
             .unwrap_or_default();
         let action = if reload {
             "mcpbrowser reloaded it."
@@ -5983,16 +5999,7 @@ impl BrowserApp {
                 source_tab_id,
                 url,
             } => {
-                let is_inprivate = self
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == source_tab_id)
-                    .is_some_and(|t| t.is_inprivate);
-                if is_inprivate {
-                    self.open_inprivate_tab(url, window, cx);
-                } else {
-                    self.open_new_tab(url, window, cx);
-                }
+                self.open_child_tab(source_tab_id, url, window, cx);
                 return;
             }
             HostEvent::CdpResult {
@@ -6180,15 +6187,18 @@ impl BrowserApp {
     }
 
     fn open_favorites_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(private) = tab_is_inprivate(&self.tabs, self.active_tab_id) else {
+            return;
+        };
         if let Some(id) = self
             .tabs
             .iter()
-            .find(|t| !t.is_inprivate && self.is_favorites_tab(t))
+            .find(|t| t.is_inprivate == private && self.is_favorites_tab(t))
             .map(|t| t.id)
         {
             self.switch_tab(id, window, cx);
         } else {
-            self.open_new_tab(favorites::FAVORITES_ALIAS.to_string(), window, cx);
+            self.open_tab(favorites::FAVORITES_ALIAS.to_string(), private, window, cx);
         }
     }
 
@@ -6265,7 +6275,7 @@ impl BrowserApp {
                             request_id,
                             Ok(serde_json::json!({ "opened": url, "title": title, "newTab": true })),
                         );
-                        self.open_new_tab(url, window, cx);
+                        self.open_child_tab(tab_id, url, window, cx);
                     }
                     None => self.reply_internal(
                         tab_id,
@@ -6928,26 +6938,27 @@ impl BrowserApp {
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.switch_tab(id, window, cx);
                                         }))
-                                        .child(if let Some(fav) = favicon {
+                                        .when(inprivate, |d| {
+                                            d.child(
+                                                Icon::new(IconName::EyeOff)
+                                                    .size(px(12.0))
+                                                    .text_color(theme.primary),
+                                            )
+                                        })
+                                        .when_some(favicon.clone(), |d, fav| d.child(
                                             img(fav)
                                                 .size(px(13.0))
-                                                .rounded_sm()
-                                                .into_any_element()
-                                        } else if inprivate {
-                                            Icon::new(IconName::EyeOff)
-                                                .size(px(12.0))
-                                                .text_color(theme.primary)
-                                                .into_any_element()
-                                        } else {
+                                                .rounded_sm(),
+                                        ))
+                                        .when(favicon.is_none() && !inprivate, |d| d.child(
                                             Icon::new(IconName::Globe)
                                                 .size(px(12.0))
                                                 .text_color(if is_active {
                                                     theme.primary
                                                 } else {
                                                     theme.muted_foreground
-                                                })
-                                                .into_any_element()
-                                        })
+                                                }),
+                                        ))
                                         .when(!pinned, |this| this.child(title))
                                         .when(playing_audio || muted, |this| {
                                             this.child(
@@ -11576,7 +11587,12 @@ impl BrowserApp {
 
     fn render_trace_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let report_notice = self.report_notice.clone();
+        let private = tab_is_inprivate(&self.tabs, self.active_tab_id) != Some(false);
+        let report_notice = if private {
+            Some("InPrivate tabs are excluded from traces and reports.".to_string())
+        } else {
+            self.report_notice.clone()
+        };
 
         div()
             .flex()
@@ -11603,6 +11619,7 @@ impl BrowserApp {
                             .gap_1()
                             .child(
                                 Button::new("btn-export-md")
+                                    .disabled(private)
                                     .xsmall()
                                     .outline()
                                     .icon(IconName::Download)
@@ -11613,6 +11630,7 @@ impl BrowserApp {
                             )
                             .child(
                                 Button::new("btn-export-json")
+                                    .disabled(private)
                                     .xsmall()
                                     .outline()
                                     .label("JSON")
@@ -11622,11 +11640,15 @@ impl BrowserApp {
                             )
                             .child(
                                 Button::new("btn-copy-report")
+                                    .disabled(private)
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::Copy)
                                     .tooltip("Copy Markdown Report")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        if tab_is_inprivate(&this.tabs, this.active_tab_id) != Some(false) {
+                                            return;
+                                        }
                                         let md = this.build_current_report().to_markdown();
                                         cx.write_to_clipboard(ClipboardItem::new_string(md));
                                         this.report_notice =
@@ -11651,7 +11673,11 @@ impl BrowserApp {
                     ),
             )
             .when_some(report_notice, |d, note| {
-                d.child(div().text_xs().text_color(theme.success).child(note))
+                d.child(div().text_xs().text_color(if private {
+                    theme.muted_foreground
+                } else {
+                    theme.success
+                }).child(note))
             })
             .child(
                 div()
@@ -14903,6 +14929,32 @@ mod tests {
             title: String::new(),
             pinned: false,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn child_tabs_inherit_source_privacy_and_late_events_never_become_regular() {
+        let regular = TabState::new(TabId(1), "https://regular.test".into());
+        let mut private = TabState::new(TabId(2), "https://private.test".into());
+        private.is_inprivate = true;
+        let mut tabs = vec![regular, private];
+        let mut traces = Vec::new();
+        let mut trace = |tabs: &[TabState], id, url: &str| {
+            record_tab_trace(
+                tabs,
+                &mut traces,
+                TraceEvent::new(id, TraceKind::Navigation, url, Some(serde_json::json!({ "url": url }))),
+            );
+        };
+        assert_eq!(tab_is_inprivate(&tabs, TabId(1)), Some(false));
+        assert_eq!(tab_is_inprivate(&tabs, TabId(2)), Some(true));
+        trace(&tabs, TabId(1), &tabs[0].url);
+        trace(&tabs, TabId(2), &tabs[1].url);
+        tabs.pop();
+        assert_eq!(tab_is_inprivate(&tabs, TabId(2)), None);
+        trace(&tabs, TabId(2), "https://private.test/late");
+        let exported = serde_json::to_string(&traces).unwrap();
+        assert!(exported.contains("regular.test"));
+        assert!(!exported.contains("private.test"));
     }
 
     #[::core::prelude::v1::test]
