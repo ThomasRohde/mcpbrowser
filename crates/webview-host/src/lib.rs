@@ -165,6 +165,10 @@ pub enum HostEvent {
         tab_id: TabId,
         url: String,
     },
+    /// The renderer has committed a new document. Downloads never reach this point.
+    ContentLoading {
+        tab_id: TabId,
+    },
     NavigationCompleted {
         tab_id: TabId,
         success: bool,
@@ -260,7 +264,9 @@ mod win {
         COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
-        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, CreateCoreWebView2EnvironmentWithOptions,
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_WEB_ERROR_STATUS,
+        COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+        CreateCoreWebView2EnvironmentWithOptions,
         ICoreWebView2, ICoreWebView2_2, ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2_11,
         ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2Controller, ICoreWebView2Environment,
         ICoreWebView2Environment9, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
@@ -269,7 +275,7 @@ mod win {
     use webview2_com::{
         AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
         BytesReceivedChangedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
-        ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
+        ContentLoadingEventHandler, ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
         CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, CustomItemSelectedEventHandler,
         DocumentTitleChangedEventHandler, DownloadStartingEventHandler,
@@ -1741,11 +1747,24 @@ mod win {
             }
         }
 
+        {
+            let tx = tx.clone();
+            let handler = ContentLoadingEventHandler::create(Box::new(move |_, _| {
+                let _ = tx.send(HostEvent::ContentLoading { tab_id });
+                Ok(())
+            }));
+            let mut token = 0i64;
+            unsafe {
+                let _ = webview.add_ContentLoading(&handler, &mut token);
+            }
+        }
+
         // 3. NavigationCompleted
         {
             let tx = tx.clone();
             let handler = NavigationCompletedEventHandler::create(Box::new(move |wv, args| {
                 let mut success = false;
+                let mut canceled = false;
                 if let Some(args) = args {
                     // A superseded request can complete after the next one has started.
                     let mut id = 0;
@@ -1758,8 +1777,17 @@ mod win {
                     if unsafe { args.IsSuccess(&mut ok) }.is_ok() {
                         success = ok.as_bool();
                     }
+                    if !success {
+                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                        // WebView2 reports an attachment as CONNECTION_ABORTED before
+                        // it delivers DownloadStarting, even in a fresh controller.
+                        canceled = unsafe { args.WebErrorStatus(&mut status) }.is_ok()
+                            && matches!(status, COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+                                | COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED);
+                    }
                 }
-                let retained_source = if success {
+                // Preserve genuine network failures for retry, including on the first load.
+                let retained_source = if !canceled {
                     None
                 } else {
                     wv.and_then(|wv| {

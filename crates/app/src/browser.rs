@@ -337,14 +337,22 @@ impl TabState {
     }
 
     fn restore_retained_source(&mut self, source: Option<String>) -> bool {
-        let Some(url) = source.filter(|s| !s.is_empty() && s != "about:blank" && *s != self.url) else {
+        let Some(url) = source.filter(|s| *s != self.url) else {
             return false;
         };
         if self.is_new_tab() || !self.webview_created {
             return false;
         }
-        self.origin = origin_from_url(&url);
-        self.url = url;
+        if url.is_empty() || url == "about:blank" {
+            // A download can be the very first navigation. Keep the controller alive for
+            // the transfer, but never replay the attachment on a session restore.
+            self.url = NEW_TAB_URL.to_string();
+            self.title = "New Tab".to_string();
+            self.origin.clear();
+        } else {
+            self.origin = origin_from_url(&url);
+            self.url = url;
+        }
         true
     }
 
@@ -3217,8 +3225,11 @@ impl BrowserApp {
     fn navigate_active_to(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let url = self.resolve_url(raw_url);
         let tab_id = self.active_tab_id;
-        self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", true, cx);
         let is_nt = url == NEW_TAB_URL;
+        if !is_nt {
+            self.save_runner_draft(cx);
+        }
+        self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", is_nt, cx);
         let mut needs_create = false;
         let mut needs_dispose = false;
         let mut is_inprivate = false;
@@ -3261,6 +3272,8 @@ impl BrowserApp {
                     host.create_tab_with_options(tab_id, url.clone(), is_inprivate);
                     host.set_active_tab(tab_id);
                 } else {
+                    // A first-navigation download leaves a hidden controller on New Tab.
+                    host.set_active_tab(tab_id);
                     host.navigate(tab_id, &url);
                 }
             }
@@ -3373,14 +3386,7 @@ impl BrowserApp {
                 .as_ref()
                 .and_then(|name| tab.tools.iter().find(|t| &t.name == name))
             {
-                if let Some(draft) = RunnerDraft::take_for(&mut self.runner_drafts, tab_id, tool) {
-                    self.args_input.update(cx, |s, cx| s.set_value(draft.json, window, cx));
-                    self.runner_mode = draft.mode;
-                    self.form_fields = draft.fields;
-                    self.runner_error = draft.error;
-                } else {
-                    self.set_tool_arguments(tool, &tool.sample_arguments(), window, cx);
-                }
+                self.restore_tool_arguments(tab_id, tool, window, cx);
             } else {
                 self.form_fields.clear();
                 self.runner_error = None;
@@ -4437,6 +4443,23 @@ impl BrowserApp {
 
     /// Reconcile a tab's effective `tools` list from its live `native_tools` and any cached
     /// `SiteCustomToolPack` for its origin (InPrivate tabs always stay native-only).
+    fn restore_tool_arguments(
+        &mut self,
+        tab_id: TabId,
+        tool: &ToolDescriptor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = RunnerDraft::take_for(&mut self.runner_drafts, tab_id, tool) {
+            self.args_input.update(cx, |s, cx| s.set_value(draft.json, window, cx));
+            self.runner_mode = draft.mode;
+            self.form_fields = draft.fields;
+            self.runner_error = draft.error;
+        } else {
+            self.set_tool_arguments(tool, &tool.sample_arguments(), window, cx);
+        }
+    }
+
     fn reconcile_tab_tools(
         &mut self,
         tab_id: TabId,
@@ -4493,9 +4516,14 @@ impl BrowserApp {
                 self.runner_drafts.remove(&tab_id);
             }
             if current.is_none() {
-                tab.selected_tool = effective.first().map(|t| t.name.clone());
+                // A canceled navigation briefly clears the registered tools. Prefer
+                // the previous selection when the same document reports them again.
+                let selection = self.runner_drafts.get(&tab_id)
+                    .and_then(|draft| effective.iter().find(|t| **t == draft.tool))
+                    .or_else(|| effective.first());
+                tab.selected_tool = selection.map(|t| t.name.clone());
                 if is_active_tab {
-                    auto_selected_tool = effective.first().cloned();
+                    auto_selected_tool = selection.cloned();
                 }
             } else if is_active_tab && previous != current {
                 auto_selected_tool = current.cloned();
@@ -4512,7 +4540,7 @@ impl BrowserApp {
         }
 
         if let Some(first) = auto_selected_tool {
-            self.set_tool_arguments(&first, &first.sample_arguments(), window, cx);
+            self.restore_tool_arguments(tab_id, &first, window, cx);
         }
 
         if let Some((origin, native_count)) = native_available_origin {
@@ -4863,11 +4891,19 @@ impl BrowserApp {
         cx.notify();
     }
 
+    fn forget_document_state(&mut self, tab_id: TabId) {
+        self.runner_drafts.remove(&tab_id);
+        if self.active_tab_id == tab_id {
+            self.form_fields.clear();
+            self.runner_error = None;
+        }
+        self.expired_custom_execs.retain(|_, t| *t != tab_id);
+    }
+
     /// Fail every tool call that waits on this tab's page. Returns how many were stopped.
     ///
-    /// `context_destroyed` is true when leaving a document or its renderer has exited.
-    /// Otherwise (renderer hung) running custom tools are sent `Runtime.terminateExecution`
-    /// and keep the tab busy until they settle or the tab navigates.
+    /// A navigation request can become a download. Until ContentLoading confirms
+    /// replacement, keep the current document busy until terminated calls settle.
     fn fail_in_flight_calls_for_tab(
         &mut self,
         tab_id: TabId,
@@ -4877,12 +4913,7 @@ impl BrowserApp {
     ) -> usize {
         let mut stopped = 0;
         if context_destroyed {
-            self.runner_drafts.remove(&tab_id);
-            if self.active_tab_id == tab_id {
-                self.form_fields.clear();
-                self.runner_error = None;
-            }
-            self.expired_custom_execs.retain(|_, t| *t != tab_id);
+            self.forget_document_state(tab_id);
         }
         let custom_ids: Vec<String> = self
             .pending_custom_execs
@@ -6082,7 +6113,10 @@ impl BrowserApp {
                 }
             }
             HostEvent::NavigationStarting { tab_id, url } => {
-                self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", true, cx);
+                if tab_id == self.active_tab_id {
+                    self.save_runner_draft(cx);
+                }
+                self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", false, cx);
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = true;
                     tab.url = url.clone();
@@ -6098,6 +6132,7 @@ impl BrowserApp {
                 }
                 self.sync_mcp_hub();
             }
+            HostEvent::ContentLoading { tab_id } => self.forget_document_state(tab_id),
             HostEvent::NavigationCompleted { tab_id, success, retained_source } => {
                 let mut completed_url_title: Option<(String, String, bool)> = None;
                 let mut retained = false;
@@ -6125,9 +6160,14 @@ impl BrowserApp {
                         self.reset_address_for_active_tab(window, cx);
                     }
                     self.save_session();
-                    self.reconcile_tab_tools(tab_id, window, cx);
-                    if let Some(host) = &self.webview_host {
-                        let _ = host.send_bridge_message(tab_id, &HostToBridgeMessage::RefreshTools);
+                    if self.tabs.iter().any(|t| t.id == tab_id && t.is_new_tab()) {
+                        self.sync_viewport_visibility();
+                        self.sync_mcp_hub();
+                    } else {
+                        self.reconcile_tab_tools(tab_id, window, cx);
+                        if let Some(host) = &self.webview_host {
+                            let _ = host.send_bridge_message(tab_id, &HostToBridgeMessage::RefreshTools);
+                        }
                     }
                 } else if !success {
                     self.sync_mcp_hub();
@@ -15706,14 +15746,28 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn aborted_download_restores_document_origin_but_not_an_empty_controller() {
+    fn aborted_download_restores_document_origin_and_preserves_network_errors() {
         let mut tab = TabState::new(TabId(10), "https://files.example.test/report".into());
         tab.webview_created = true;
-        assert!(!tab.restore_retained_source(Some("about:blank".into())));
+        assert!(!tab.restore_retained_source(None));
         assert!(!tab.restore_retained_source(Some(tab.url.clone())));
         assert!(tab.restore_retained_source(Some("https://reports.example.test/list".into())));
         assert_eq!(tab.origin, "https://reports.example.test");
         assert_eq!(tab.url, "https://reports.example.test/list");
+    }
+
+    #[::core::prelude::v1::test]
+    fn first_navigation_download_keeps_the_controller_but_never_restores_the_attachment() {
+        for source in ["about:blank", ""] {
+            let mut tab = TabState::new(TabId(4), "https://files.example.test/report".into());
+            tab.webview_created = true;
+            tab.origin = "https://files.example.test".to_string();
+            tab.pinned = true;
+            assert!(tab.restore_retained_source(Some(source.into())));
+            assert!(tab.is_new_tab() && tab.webview_created && tab.pinned);
+            assert!(!tab.can_attach());
+            assert!(tab.origin.is_empty());
+        }
     }
 
     #[::core::prelude::v1::test]
