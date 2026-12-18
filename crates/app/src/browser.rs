@@ -1147,7 +1147,8 @@ impl BrowserApp {
             ],
             inspector_open: true,
             settings_sheet_open: false,
-            drawer_open: true,
+            // Agent first: the drawer starts collapsed so the chat gets the room.
+            drawer_open: false,
             drawer_tab: DrawerTab::Tools,
             traces: Vec::new(),
             report_notice: None,
@@ -9014,6 +9015,7 @@ impl BrowserApp {
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .px_3()
                     .py_3()
