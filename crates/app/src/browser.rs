@@ -859,6 +859,9 @@ impl BrowserApp {
         let chat_scroller = cx.new(|cx| MessageScrollerState::new(initial_chat_count, cx));
         let command_state = cx.new(|cx| CommandState::new(window, cx));
         let root_focus = cx.focus_handle();
+        // Keyboard shortcuts need a mounted dispatch target even before the
+        // first click and after a transient text field leaves the view tree.
+        root_focus.focus(window, cx);
         let app_logo = Arc::new(gpui_kit::Image::from_bytes(
             gpui_kit::ImageFormat::Png,
             include_bytes!("../../../assets/mcpbrowser-logo.png").to_vec(),
@@ -2016,6 +2019,14 @@ impl BrowserApp {
         });
     }
 
+    fn toggle_side_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspector_open = !self.inspector_open;
+        if !self.inspector_open {
+            self.root_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     fn focus_agent_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(host) = &self.webview_host {
             host.focus_host_window();
@@ -2194,11 +2205,12 @@ impl BrowserApp {
         cx.notify();
     }
 
-    fn close_command_palette(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.command_palette_open {
             return;
         }
         self.command_palette_open = false;
+        self.root_focus.focus(window, cx);
         self.sync_viewport_visibility();
         cx.notify();
     }
@@ -2239,8 +2251,7 @@ impl BrowserApp {
             }
             PaletteAction::ToggleTheme => self.toggle_theme(window, cx),
             PaletteAction::ToggleDock => {
-                self.inspector_open = !self.inspector_open;
-                cx.notify();
+                self.toggle_side_dock(window, cx);
             }
             PaletteAction::ToggleBookmarksBar => {
                 self.settings.show_bookmarks_bar = !self.settings.show_bookmarks_bar;
@@ -2310,7 +2321,7 @@ impl BrowserApp {
             return;
         }
         if self.find_bar_open {
-            self.close_find_bar(cx);
+            self.close_find_bar(window, cx);
             return;
         }
         if self.downloads_open {
@@ -2319,6 +2330,7 @@ impl BrowserApp {
             return;
         }
         if self.settings_sheet_open {
+            self.root_focus.focus(window, cx);
             self.settings_sheet_open = false;
             cx.notify();
             return;
@@ -2388,8 +2400,7 @@ impl BrowserApp {
                 cx.notify();
             }
             BrowserShortcut::ToggleDock => {
-                self.inspector_open = !self.inspector_open;
-                cx.notify();
+                self.toggle_side_dock(window, cx);
             }
             BrowserShortcut::ToggleBookmarksBar => {
                 self.settings.show_bookmarks_bar = !self.settings.show_bookmarks_bar;
@@ -2526,8 +2537,9 @@ impl BrowserApp {
         cx.notify();
     }
 
-    fn close_find_bar(&mut self, cx: &mut Context<Self>) {
+    fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find_bar_open = false;
+        self.root_focus.focus(window, cx);
         if let Some(host) = &self.webview_host {
             host.execute_script(self.active_tab_id, "window.getSelection && window.getSelection().removeAllRanges();");
         }
@@ -7946,9 +7958,8 @@ impl BrowserApp {
                             } else {
                                 "Show Side Panel"
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.inspector_open = !this.inspector_open;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_side_dock(window, cx);
                             })),
                     ),
             )
@@ -8008,8 +8019,8 @@ impl BrowserApp {
                             .ghost()
                             .icon(IconName::X)
                             .tooltip("Close (Esc)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_find_bar(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_find_bar(window, cx);
                             })),
                     ),
             )
@@ -8329,7 +8340,8 @@ impl BrowserApp {
                             .top(px(AGENT_CHIPS_HEIGHT))
                             .bottom_0()
                             .bg(gpui_kit::black().opacity(0.45))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.root_focus.focus(window, cx);
                                 this.settings_sheet_open = false;
                                 cx.notify();
                             })),
@@ -8631,7 +8643,8 @@ impl BrowserApp {
                             .ghost()
                             .icon(IconName::X)
                             .tooltip("Close settings (Esc)")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.root_focus.focus(window, cx);
                                 this.settings_sheet_open = false;
                                 cx.notify();
                             })),
