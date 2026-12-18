@@ -8,7 +8,7 @@
 
 Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** (reusing the system Evergreen runtime — no bundled Chromium).
 
-[![Release v1.10.1](https://img.shields.io/badge/Release-v1.10.1-22C55E)](#windows-installer--release)
+[![Release v1.11.0](https://img.shields.io/badge/Release-v1.11.0-22C55E)](#windows-installer--release)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white)](#windows-installer--release)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white)](#building-from-source)
 [![GPUI + gpui-kit](https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit%201.0-3B82F6)](#architecture)
@@ -82,7 +82,7 @@ The runner fills in required samples and schema defaults. Leave other optional f
 - **Per-Profile Persistent Storage:** Stored cleanly under `%LOCALAPPDATA%\mcpbrowser\Profiles\<name>\` (`settings.json`, `history.json`, `session.json`, `chats.json`, and `webview-userdata/`).
 - **Native New Tab / Start Page & Smart Omnibox:** Fast GPU-rendered Start Page with time-of-day greeting, Smart Omnibox distinguishing URLs / `localhost` / IPv4 vs. web search (**Google, DuckDuckGo, Bing, Perplexity, Kagi**), inline URL completion and a suggestion dropdown ranked by visit frequency and recency from local history (clear it in Settings), Bookmarks & Top Sites speed dial, and Recently Closed Tabs quick restore.
 - **Favorites Page with Agent Tools (`mcpbrowser://favorites`):** Import favorites from Edge, Chrome, Brave, Vivaldi, Opera, Firefox and other browsers on this PC, or from an exported bookmarks HTML file. Favorites show their site icons on the bar and on the page. Search, edit, move and delete favorites by folder, find duplicates and dead links, and undo changes. The page exposes 21 WebMCP tools (`list_favorites`, `import_favorites`, `search_favorites`, `analyze_favorites`, `find_duplicate_favorites`, `get_prune_candidates`, `suggest_new_favorites`, `suggest_folders`, `check_favorite_links`, `add_favorite`, `update_favorite`, `move_favorites`, `sort_favorites`, `delete_favorites`, `undo_favorites_change` and more), so an agent can clean up and organize your favorites. Delete tools always need your approval.
-- **Tabs & Browsing Controls:** Real tab Favicons (`ICoreWebView2_15::GetFavicon`), live Audio indicator & click-to-mute (`ICoreWebView2_8`), Pinned Tabs, middle-click close, Duplicate / Close Other Tabs, Session Restore, `Ctrl+Shift+T` reopen closed tabs, Per-Tab Zoom (`Ctrl+`/`Ctrl-`/`Ctrl+0` + zoom reset pill), Find in Page (`Ctrl+F`), Download Manager (`Ctrl+J`) with Open & Show in Folder, Multi-Profile switcher, and ephemeral **InPrivate Tabs** (`Ctrl+Shift+N`).
+- **Tabs & Browsing Controls:** Real tab Favicons (`ICoreWebView2_15::GetFavicon`), live Audio indicator & click-to-mute (`ICoreWebView2_8`), Pinned Tabs, middle-click close, Duplicate / Close Other Tabs, Session Restore, `Ctrl+Shift+T` reopen closed tabs, Per-Tab Zoom (`Ctrl+`/`Ctrl-`/`Ctrl+0` + zoom reset pill), Find in Page (`Ctrl+F`), Download Manager (`Ctrl+J`) with Open, Show in Folder, Delete (to the Recycle Bin) and a choice of download folder, Multi-Profile switcher, and ephemeral **InPrivate Tabs** (`Ctrl+Shift+N`).
 
 ### WebMCP Canvas (live demo on GitHub Pages)
 [**WebMCP Canvas**](https://thomasrohde.github.io/mcpbrowser/canvas/) is a blank page that an agent builds while you watch. Open it in MCP Browser and ask the agent for a landing page, a dashboard or a report.

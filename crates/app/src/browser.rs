@@ -989,6 +989,7 @@ impl BrowserApp {
 
         if let Some(host) = &webview_host {
             host.set_color_scheme(settings.dark_mode);
+            host.set_download_folder(settings.download_folder.clone());
             for tab in &mut initial_tabs {
                 if !tab.is_new_tab() {
                     host.create_tab(tab.id, tab.url.clone());
@@ -2526,6 +2527,63 @@ impl BrowserApp {
                 .arg(p)
                 .spawn();
         }
+    }
+
+    /// Move a finished or failed download to the Recycle Bin and drop it from the
+    /// downloads bar. A file that is already gone is only dropped from the list.
+    fn delete_download(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(ix) = self.downloads.iter().position(|d| d.id == id) else {
+            return;
+        };
+        let item = self.downloads[ix].clone();
+        let path = std::path::Path::new(&item.path);
+        if !item.path.is_empty() && path.is_file() {
+            if let Err(err) = webview_host::move_to_recycle_bin(path) {
+                self.set_status_toast(
+                    format!("Could not delete {}: {err}", item.filename),
+                    true,
+                    cx,
+                );
+                return;
+            }
+            self.set_status_toast(format!("Deleted {}", item.filename), false, cx);
+        }
+        self.downloads.remove(ix);
+        cx.notify();
+    }
+
+    /// The folder new downloads go to: the custom folder, or the system Downloads folder.
+    fn effective_download_folder(&self) -> Option<PathBuf> {
+        self.settings
+            .download_folder
+            .clone()
+            .or_else(webview_host::system_downloads_folder)
+    }
+
+    fn set_download_folder(&mut self, folder: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.settings.download_folder = folder;
+        self.save_settings();
+        if let Some(host) = &self.webview_host {
+            host.set_download_folder(self.settings.download_folder.clone());
+        }
+        cx.notify();
+    }
+
+    fn choose_download_folder(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose download folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut picked))) = paths.await {
+                if let Some(folder) = picked.pop() {
+                    let _ = this.update(cx, |this, cx| this.set_download_folder(Some(folder), cx));
+                }
+            }
+        })
+        .detach();
     }
 
     fn reveal_download_in_folder(path: &str) {
@@ -8014,6 +8072,7 @@ impl BrowserApp {
                     .children(items.into_iter().take(5).enumerate().map(|(ix, dl)| {
                         let open_path = dl.path.clone();
                         let reveal_path = dl.path.clone();
+                        let delete_id = dl.id.clone();
                         let status_text = match dl.state {
                             DownloadState::Completed => "Done".to_string(),
                             DownloadState::Interrupted => "Interrupted".to_string(),
@@ -8071,6 +8130,18 @@ impl BrowserApp {
                                         .on_click(move |_, _, _| {
                                             Self::reveal_download_in_folder(&reveal_path);
                                         }),
+                                )
+                            })
+                            .when(dl.state != DownloadState::InProgress, |d| {
+                                d.child(
+                                    Button::new(SharedString::from(format!("dl-delete-{ix}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Trash)
+                                        .tooltip("Delete (move to Recycle Bin)")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.delete_download(&delete_id, cx);
+                                        })),
                                 )
                             })
                     })),
@@ -11872,6 +11943,75 @@ impl BrowserApp {
                                             SearchEngine::ALL
                                                 .into_iter()
                                                 .map(|eng| Tab::new().label(eng.label())),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Download folder"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .truncate()
+                                                .child(match self.effective_download_folder() {
+                                                    Some(folder) => {
+                                                        let shown = folder.display().to_string();
+                                                        if self.settings.download_folder.is_none() {
+                                                            format!("{shown} (system default)")
+                                                        } else {
+                                                            shown
+                                                        }
+                                                    }
+                                                    None => "System Downloads folder".to_string(),
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_shrink_0()
+                                                .gap_1()
+                                                .when(self.settings.download_folder.is_some(), |d| {
+                                                    d.child(
+                                                        Button::new("btn-reset-download-folder")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label("Use default")
+                                                            .tooltip("Save downloads in the system Downloads folder")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.set_download_folder(None, cx);
+                                                            })),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("btn-choose-download-folder")
+                                                        .xsmall()
+                                                        .outline()
+                                                        .icon(IconName::FolderOpen)
+                                                        .label("Change...")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.choose_download_folder(cx);
+                                                        })),
+                                                ),
                                         ),
                                 ),
                         )
