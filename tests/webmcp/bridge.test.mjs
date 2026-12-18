@@ -131,6 +131,40 @@ test("cancelling while waiting for initialization never invokes the tool", async
   assert.equal(fixture.results().length, 1);
 });
 
+test("a delayed call cannot run a replacement tool with the same name", async () => {
+  const fixture = bridge();
+  let release, calls = 0;
+  fixture.api.waitForToolsUntil(new Promise((resolve) => { release = resolve; }));
+  const execute = () => { calls++; };
+  fixture.api.registerTool({ name: "read", annotations: { readOnlyHint: true }, execute });
+  fixture.invoke("read");
+  fixture.api.registerTool({ name: "read", annotations: { readOnlyHint: false }, execute });
+  release();
+  await tick();
+  assert.equal(calls, 0);
+  assert.equal(fixture.results().length, 1);
+  assert.match(fixture.results()[0].error, /changed while waiting/);
+});
+
+test("a delayed form call survives rescans but not element, schema or method changes", async () => {
+  for (const change of ["rescan", "replace", "schema", "method"]) {
+    const forms = [form([control("password", "password")])];
+    const fixture = bridge(forms);
+    let release;
+    fixture.api.waitForToolsUntil(new Promise((resolve) => { release = resolve; }));
+    fixture.invoke("search");
+    if (change === "replace") forms[0] = form([control("password", "password")]);
+    if (change === "schema") forms[0].elements.push(control("note", "text"));
+    if (change === "method") forms[0].method = "post";
+    fixture.send({ type: "refreshTools" });
+    release();
+    await tick();
+    assert.equal(fixture.results().length, 1);
+    assert.equal(fixture.results()[0].ok, change === "rescan", change);
+    if (change !== "rescan") assert.match(fixture.results()[0].error, /changed while waiting/);
+  }
+});
+
 test("cancellation reports once even if the page ignores its signal and returns late", async () => {
   const fixture = bridge();
   let finish, signal;

@@ -361,7 +361,12 @@
         autoSubmit,
         origin: currentOrigin(),
       };
-      nextMap.set(name, { descriptor, form });
+      const previous = state.declarativeTools.get(name);
+      // Mutation observers also run for unrelated DOM updates. Keep the identity
+      // of an unchanged form, but invalidate calls if its element or schema changed.
+      nextMap.set(name, previous?.form === form &&
+        JSON.stringify(previous.descriptor) === JSON.stringify(descriptor)
+        ? previous : { descriptor, form });
     }
 
     const prevNames = Array.from(state.declarativeTools.keys()).sort().join("|");
@@ -555,11 +560,20 @@
     });
 
     try {
+      // The host checked the registration before dispatch. A page may withdraw or
+      // replace it under the same name while its initialization promise is pending.
+      const imp = activeImperativeTool(toolName);
+      const decl = !imp && state.config.enableDeclarativeForms && state.declarativeTools.get(toolName);
       if (state.pendingWaitPromises.size > 0) {
         await Promise.race([Promise.allSettled(Array.from(state.pendingWaitPromises)), cancelled]);
+        signal.throwIfAborted();
+        if (decl) scanDeclarativeForms();
+        if (imp !== activeImperativeTool(toolName) ||
+            (decl && (!state.config.enableDeclarativeForms || state.declarativeTools.get(toolName) !== decl))) {
+          throw new Error(`WebMCP tool '${toolName}' changed while waiting. Review it and try again.`);
+        }
       }
       signal.throwIfAborted();
-      const imp = activeImperativeTool(toolName);
       if (imp) {
         const client = {
           signal,
@@ -607,8 +621,7 @@
         return;
       }
 
-      if (state.config.enableDeclarativeForms && state.declarativeTools.has(toolName)) {
-        const decl = state.declarativeTools.get(toolName);
+      if (decl) {
         const raw = await Promise.race([executeDeclarativeForm(decl, args || {}), cancelled]);
         signal.throwIfAborted();
         const { content, rawResult } = normalizeResult(raw);
