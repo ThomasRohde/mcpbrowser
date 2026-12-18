@@ -102,15 +102,20 @@ function renderPins() {
     },"","pin");
     pin.title = t.text;
     const offset = used.get(t.target)||0;
-    pin.style.top = (rect.top-origin.top)/ui.zoom + offset + "px";
-    pin.style.left = Math.min(origin.width/ui.zoom-30,(rect.right-origin.left)/ui.zoom-8)+"px";
+    const board = t.region && n.querySelector(".cv-board");
+    const grid = board?.getBoundingClientRect();
+    const spatial = grid && board.clientWidth>570;
+    const top = spatial ? grid.top+t.region.y*32*ui.zoom : rect.top;
+    const right = spatial ? grid.left+grid.width*(t.region.x+t.region.w)/12 : rect.right;
+    pin.style.top = (top-origin.top)/ui.zoom + (spatial ? 0 : offset) + "px";
+    pin.style.left = Math.min(origin.width/ui.zoom-30,(right-origin.left)/ui.zoom-8)+"px";
     used.set(t.target,offset+30);
     pins.append(pin);
   }
   if (ui.region) {
     const g = ui.region;
     const board = ui.nodes.get(g.parent)?.querySelector(".cv-board");
-    if (!board) return;
+    if (!board || board.clientWidth<=570) return;
     const rect = board.getBoundingClientRect();
     const mark = el("div",{class:"region"});
     Object.assign(mark.style,{
@@ -245,12 +250,20 @@ function applyFrame() {
   for (const n of $(".cv-root").children) n.hidden = !!list.length && n.dataset.id !== list[ui.frame].id;
   const bar = $("#present");
   bar.hidden = false;
-  bar.replaceChildren(
-    ...(list.length ? [button("left","Previous frame","previous"),el("span",{text:(ui.frame+1)+" / "+list.length}),button("right","Next frame","next"),sep()] : []),
-    button("close","Exit presentation","exit","Exit"));
+  const hasControls = !!$('[data-action="next"]',bar);
+  if (hasControls !== !!list.length || !$('[aria-label="Exit presentation"]',bar)) {
+    bar.replaceChildren(
+      ...(list.length ? [button("left","Previous frame","previous"),el("span",{"aria-live":"polite"}),button("right","Next frame","next"),sep()] : []),
+      button("close","Exit presentation","exit","Exit"));
+  }
   if (list.length) {
-    $('[data-action="previous"]',bar).disabled = ui.frame === 0;
-    $('[data-action="next"]',bar).disabled = ui.frame === list.length-1;
+    const prev = $('[data-action="previous"]',bar), next = $('[data-action="next"]',bar);
+    const active = document.activeElement;
+    $('span[aria-live]',bar).textContent = (ui.frame+1)+" / "+list.length;
+    prev.disabled = ui.frame===0;
+    next.disabled = ui.frame===list.length-1;
+    if (active===prev && prev.disabled) next.focus({preventScroll:true});
+    if (active===next && next.disabled) prev.focus({preventScroll:true});
   }
 }
 function mode(name) {
@@ -346,14 +359,24 @@ function wire() {
     const action = e.target.closest("[data-action]")?.dataset.action;
     if (action) command(action);
   });
+  let titleBase;
+  title.onfocus = ()=>{titleBase = {id:s.doc?.id,title:s.doc?.title};};
   title.onkeydown = e=>{
     if (e.key==="Escape") {title.value=s.doc.title;title.blur();}
     if (e.key==="Enter") title.blur();
   };
   title.onchange = ()=>guard(async()=>{
-    if (title.value.trim() && title.value.trim() !== s.doc.title && !ui.preview)
-      await s.edit([{ action:"title",value:title.value }]);
-    title.value=s.doc.title;
+    const next = title.value.trim();
+    try {
+      if (next && next !== s.doc.title && next !== titleBase?.title && !ui.preview) {
+        if (s.doc.id!==titleBase?.id || s.doc.title!==titleBase.title) throw Error("The title changed while you were editing it.");
+        await s.edit([{action:"title",value:next}],{revision:s.revision});
+      }
+    } catch (error) {
+      const field = el("input",{class:"field","aria-label":"Your unsaved title",value:next});
+      modal("Unsaved title",el("p",{text:error.message+" Copy your draft to keep it."}),field);
+      field.select();
+    } finally { title.value=s.doc.title; saveStatus(); }
   });
   title.oninput = saveStatus;
   title.onblur = ()=>queueMicrotask(saveStatus);

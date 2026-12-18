@@ -58,13 +58,15 @@ export function positionTools(ui) {
   bar.style.left = Math.max(stage.left + 6, Math.min(box.left,stage.right - bar.offsetWidth - 8)) + "px";
   const above = box.top - bar.offsetHeight - 10;
   const gutter = ui.page.firstElementChild.getBoundingClientRect().top - bar.offsetHeight - 10;
+  const dock = $("#dock").getBoundingClientRect();
+  const lowerEdge = dock.width > dock.height ? dock.top-5 : stage.bottom;
   // Keep the row above the selection reachable. At the top of a page the
   // paper margin is available. Further down, dock at the far viewport edge.
   const top = gutter >= stage.top+5 && gutter <= above ? gutter :
     box.top > stage.top + stage.height*.55 ? stage.top+6 :
-    box.bottom + bar.offsetHeight + 24 < stage.bottom ? stage.bottom-bar.offsetHeight-14 : above >= stage.top+5 ? above : stage.top+6;
+    box.bottom + bar.offsetHeight + 24 < lowerEdge ? lowerEdge-bar.offsetHeight-10 : above >= stage.top+5 ? above : stage.top+6;
   bar.style.top = top + "px";
-  r.style.visibility = offscreen || box.right > stage.right || box.bottom > stage.bottom ? "hidden" : "";
+  r.style.visibility = offscreen || box.right > stage.right || box.bottom+8 > lowerEdge ? "hidden" : "";
   r.style.left = box.right - 6 + "px";
   r.style.top = box.bottom - 6 + "px";
 }
@@ -95,14 +97,39 @@ function select(ui, ids, { reveal = false, focus = false, keepPoint = false } = 
 function textSelection(ui) {
   if (ui.inline) {
     const { input, id, key } = ui.inline;
+    if (input.value !== ui.inline.value) return null;
     const { selectionStart:start,selectionEnd:end } = input;
-    return end > start ? {id,field:key,start,end,text:input.value.slice(start,end).slice(0,2000),draft:true} : null;
+    return end > start ? {id,field:key,start,end,text:input.value.slice(start,end).slice(0,2000)} : null;
   }
   const range = getSelection();
   if (!range?.rangeCount || range.isCollapsed || !ui.page.contains(range.anchorNode)) return null;
   const node = range.anchorNode.parentElement?.closest(".cv-block");
   if (!node || !node.contains(range.focusNode)) return null;
-  return { id:node.dataset.id, text:range.toString().slice(0,2000) };
+  const id = node.dataset.id;
+  const selected = range.toString();
+  const result = { id, text:selected.slice(0,2000) };
+  const block = blockAt(ui.s.doc,id);
+  const field = fields[block.type];
+  const source = block.props[field];
+  if (!selected || typeof source !== "string") return result;
+  const prefix = range.getRangeAt(0).cloneRange();
+  prefix.selectNodeContents(node);
+  prefix.setEnd(range.getRangeAt(0).startContainer,range.getRangeAt(0).startOffset);
+  const offset = prefix.toString().length;
+  const rendered = node.textContent;
+  // Source and visible offsets can differ because of Markdown and formulas.
+  // Match by occurrence only when the two sets of matches are unambiguous.
+  const positions = text=>{
+    const list = [];
+    for (let i=text.indexOf(selected); i!==-1; i=text.indexOf(selected,i+selected.length)) list.push(i);
+    return list;
+  };
+  if (rendered===source && source.slice(offset,offset+selected.length)===selected)
+    return {...result,field,start:offset,end:offset+selected.length};
+  const visible = positions(rendered), raw = positions(source);
+  const start = raw[visible.indexOf(offset)];
+  if (raw.length===visible.length && start!=null) return {...result,field,start,end:start+selected.length};
+  return {...result,renderedStart:offset,renderedEnd:offset+selected.length};
 }
 
 function beginInline(ui, cell, replaceText) {
@@ -170,8 +197,12 @@ function beginInline(ui, cell, replaceText) {
   };
   input.focus();
   if (replaceText == null) {
-    const selected = ui.highlight?.text;
-    if (selected && value.includes(selected)) input.setSelectionRange(value.indexOf(selected),value.indexOf(selected)+selected.length);
+    const selected = ui.highlight;
+    if (selected?.id===b.id && selected.field===key && selected.start!=null) input.setSelectionRange(selected.start,selected.end);
+    else if (selected?.id===b.id && selected.text) {
+      input.setSelectionRange(0,0);
+      toast("The selected text includes formatting or a calculation. Select its source to edit.");
+    }
     else input.select();
   }
   grow();
@@ -411,6 +442,10 @@ function shortcuts(ui,e) {
   if (ui.preview) { if (e.key === "Escape") ui.command("dismiss"); return; }
   const key = e.key.toLowerCase();
   const mod = e.ctrlKey || e.metaKey;
+  if (ui.mode !== "edit" && key==="escape" && !e.target.closest("select")) {
+    e.preventDefault();
+    return ui.command("exit");
+  }
   if (e.target.closest("input,textarea,select,[contenteditable]")) return;
   if (ui.mode !== "edit") {
     if (key === "escape") ui.command("exit");

@@ -421,3 +421,72 @@ test("interrupt between recording history and saving the document rolls back bot
   expect((await edit(page,[text("real","Retry")])).changed).toBe(true);
   expect((await read(page)).recent).toHaveLength(1);
 });
+
+test("the second occurrence stays selected and unpublished draft highlights are private",async({page,context})=>{
+  await install(context);
+  await open(page);
+  await edit(page,[text("copy","Hello repeat and repeat world")]);
+  await block(page,"copy").click();
+  await block(page,"copy").locator("p").evaluate(node=>{
+    const range=document.createRange();
+    range.setStart(node.firstChild,17);
+    range.setEnd(node.firstChild,23);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  });
+  await expect.poll(async()=> (await read(page)).highlight).toMatchObject({id:"copy",start:17,end:23,text:"repeat"});
+  await page.keyboard.press("Enter");
+  await page.keyboard.insertText("TWO");
+  const input=page.locator(".inline-editor");
+  await expect(input).toHaveValue("Hello repeat and TWO world");
+  await input.press("Control+a");
+  const result = await read(page);
+  expect(result.highlight).toBeNull();
+  expect(JSON.stringify(result)).not.toContain("TWO");
+  await input.press("Control+Enter");
+  await expect(block(page,"copy")).toHaveText("Hello repeat and TWO world");
+});
+
+test("a concurrent title change cannot be overwritten by blurring a stale field",async({page,context})=>{
+  await install(context);
+  await open(page);
+  const remote=await context.newPage();
+  await remote.goto(page.url());
+  const title=page.getByLabel("Canvas title");
+  await title.fill("Local pending");
+  expect((await edit(remote,[{action:"title",value:"Remote title"}])).changed).toBe(true);
+  await expect.poll(async()=> (await read(page)).title).toBe("Remote title");
+  await title.press("Enter");
+  await expect(page.getByLabel("Your unsaved title")).toHaveValue("Local pending");
+  await expect(title).toHaveValue("Remote title");
+  expect((await read(remote)).title).toBe("Remote title");
+});
+
+test("the selected point survives cross-filtering and the agent can fill a human board region",async({page,context})=>{
+  await install(context);
+  await open(page);
+  await call(page,"create",{example:"signal"});
+  const plot=block(page,"rates").locator(".cv-viz-plot");
+  await plot.press("ArrowRight");
+  await plot.press("Enter");
+  await expect(page.getByRole("combobox",{name:"Traffic channel"})).toHaveValue("Search");
+  const point=await read(page);
+  expect(point.point).toMatchObject({id:"rates",label:"Search",source:"sample",sourceRows:[1],value:6});
+  await block(page,"audience").locator(".cv-viz-plot").click({modifiers:["Shift"]});
+  expect((await read(page)).selected.map(b=>b.id)).toEqual(["rates","audience"]);
+  const board=await call(page,"create",{title:"Comparison"});
+  const created=await edit(page,[{action:"add",type:"group",id:"board",props:{layout:"board"}}],"apply",board.revision);
+  const a=await page.locator(".cv-board").boundingBox();
+  await page.mouse.move(a.x+a.width/3+5,a.y+40);
+  await page.mouse.down();
+  await page.mouse.move(a.x+a.width*.71,a.y+155,{steps:5});
+  await page.mouse.up();
+  const region=(await read(page)).region;
+  expect(region).toMatchObject({parent:"board",x:4,y:1,w:5,h:4});
+  const {parent,w,x,y,h}=region;
+  const placed=await edit(page,[{...text("comparison","North · 17%     South · 23%"),parent,span:w,box:{x,y,h}}],"apply",created.revision);
+  expect(placed.changed).toBe(true);
+  const bounds=(await call(page,"inspect",{ids:["comparison"],include:["geometry"]})).items[0].bounds;
+  expect(Math.abs(bounds.x-a.x-a.width/3)).toBeLessThan(6);
+  expect(bounds.issues).toEqual([]);
+});

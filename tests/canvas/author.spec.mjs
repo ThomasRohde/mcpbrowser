@@ -260,3 +260,39 @@ test("sketch fits the page on a phone and returns to a readable layout",async({p
   await expect(p.locator("#hint")).toBeHidden();
   await expect(p.locator("#sheet")).toHaveCSS("zoom","1");
 });
+
+test("phone selection tools clear the dock and presentation preserves focus and reading space",async({page:p})=>{
+  for (const [width,height] of [[390,844],[375,667],[650,768]]) {
+    await p.setViewportSize({width,height});
+    await p.goto("./#example=air");
+    await block(p,"cover").click();
+    const bar=await p.locator("#toolbar").boundingBox(),dock=await p.locator("#dock").boundingBox();
+    expect(bar.y+bar.height).toBeLessThan(dock.y);
+    await p.locator("#dock [data-action=inspect]").click();
+    await expect(p.locator("#panel")).toBeVisible();
+    await click(p,"Close panel");
+  }
+  await p.setViewportSize({width:320,height:568});
+  await p.goto("./#example=tide");
+  await expect(p.locator("#title")).toHaveValue("The borrowed road");
+  await click(p,"Presentation (Ctrl+Enter)");
+  const next=p.getByRole("button",{name:"Next frame"});
+  await next.focus();
+  await p.keyboard.press("Enter");
+  await expect(next).toBeFocused();
+  await p.keyboard.press("Enter");
+  await expect(p.locator("#present")).toContainText("3 / 4");
+  const nav=await p.locator("#present").boundingBox(),page=await p.locator("#stage").boundingBox();
+  expect(nav.height).toBeLessThan(58);
+  expect(page.y+page.height).toBeLessThanOrEqual(nav.y);
+  await p.keyboard.press("Enter");
+  await expect(p.getByRole("button",{name:"Previous frame"})).toBeFocused();
+  await p.keyboard.press("Escape");
+  await p.goto("./#example=ferry");
+  await expect(p.locator("#title")).toHaveValue("The island line");
+  await click(p,"Presentation (Ctrl+Enter)");
+  await p.getByRole("slider",{name:"One-way fare"}).press("ArrowRight");
+  await expect(block(p,"profit")).toContainText("€214,000");
+  await p.keyboard.press("Escape");
+  await expect(p.locator("#top")).toBeVisible();
+});

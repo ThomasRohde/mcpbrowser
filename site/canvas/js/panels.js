@@ -102,7 +102,8 @@ function layers(ui) {
 function notes(ui) {
   const target = ui.current();
   const region = ui.region;
-  const threads = [...ui.s.doc.threads].reverse().sort((a,b)=>a.resolved-b.resolved);
+  const priority = t=>Number(t.resolved)*2 + Number(t.target!==target?.id);
+  const threads = [...ui.s.doc.threads].reverse().sort((a,b)=>priority(a)-priority(b));
   const draft = el("textarea",{class:"field",placeholder:"Leave an instruction or ask a question…",rows:3,maxlength:4000,"aria-label":"Note text"});
   const attached = target ? (ui.region ? "Selected region" : blockSummary(target) || target.id) : "Entire canvas";
   const drafts = ui.noteDrafts;

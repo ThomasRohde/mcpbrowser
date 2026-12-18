@@ -88,7 +88,7 @@ function context(ui, recent) {
     id: doc.id, title: doc.title, revision: s.revision, count: doc.blocks.length,
     mode: ui.mode, reviewOnly: s.reviewOnly, viewport: viewport(ui),
     selected: selected.slice(0,50).map(b => ({ id:b.id, type:b.type, summary:blockSummary(b) })),
-    focused: ui.focused, editing: s.editing(), highlight: ui.highlight, point: ui.point, region: ui.region,
+    focused: ui.focused, editing: s.editing(), highlight: ui.inline?.dirty ? null : ui.highlight, point: ui.point, region: ui.region,
     notes: open.slice(0,10).map(t => ({id:t.id,target:t.target,text:t.text.slice(0,300),quote:t.quote,region:t.region})), openNotes: open.length,
     pending: s.pending.map(p => ({id:p.id,summary:p.summary,stale:p.base !== doc.updatedAt})),
     errors: Object.entries(ui.committed.errors).slice(0,10), recent: recent.map(shortChange),
