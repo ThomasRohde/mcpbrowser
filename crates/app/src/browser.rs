@@ -320,6 +320,7 @@ struct QueuedPrompt {
     targets: PromptTargets,
 }
 
+/// The discriminants are direct child indices in `render_settings_panel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SettingsSection {
     Appearance,
@@ -858,6 +859,7 @@ pub struct BrowserApp {
     tool_code_open: bool,
     site_skill_preview_open: bool,
     open_settings_sections: HashSet<SettingsSection>,
+    settings_scroll: ScrollHandle,
 
     // GitHub Releases Auto-Updater state
     update_tx: mpsc::UnboundedSender<UpdateEvent>,
@@ -1376,6 +1378,7 @@ impl BrowserApp {
             tool_schema_open: false,
             tool_code_open: false,
             site_skill_preview_open: false,
+            settings_scroll: ScrollHandle::new(),
             open_settings_sections: HashSet::from([
                 SettingsSection::Appearance,
                 SettingsSection::General,
@@ -1822,6 +1825,7 @@ impl BrowserApp {
         self.inspector_open = true;
         self.settings_sheet_open = true;
         self.open_settings_sections.insert(section);
+        self.settings_scroll.scroll_to_top_of_item(section as usize);
         cx.notify();
     }
 
@@ -12104,6 +12108,28 @@ impl BrowserApp {
             )
     }
 
+    // Keep every option in reach even with the inspector at its 320px minimum.
+    // Match the actual stored value, including custom values outside the presets.
+    fn settings_choices<T: Copy + PartialEq + 'static>(
+        id: &'static str,
+        choices: impl IntoIterator<Item = (T, &'static str)>,
+        current: T,
+        set: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + Copy + 'static,
+        cx: &Context<Self>,
+    ) -> Div {
+        div().flex().flex_wrap().gap_1().children(
+            choices.into_iter().enumerate().map(|(index, (value, label))| {
+                Button::new(SharedString::from(format!("{id}-{index}")))
+                    .xsmall()
+                    .label(label)
+                    .aria_selected(value == current)
+                    .when(value == current, |b| b.primary())
+                    .when(value != current, |b| b.outline())
+                    .on_click(cx.listener(move |this, _, window, cx| set(this, value, window, cx)))
+            }),
+        )
+    }
+
     fn render_settings_section(
         &self,
         id: &'static str,
@@ -12130,12 +12156,17 @@ impl BrowserApp {
             .child(
                 div()
                     .id(id)
+                    .role(Role::Button)
+                    .aria_label(title)
+                    .aria_expanded(is_open)
                     .w_full()
                     .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .gap_y_1()
                     .px_3()
                     .py_2()
                     .cursor_pointer()
@@ -12170,8 +12201,7 @@ impl BrowserApp {
                     .when(!summary.is_empty(), |row| {
                         row.child(
                             div()
-                                .flex_none()
-                                .max_w(px(170.0))
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .truncate()
@@ -12281,6 +12311,7 @@ impl BrowserApp {
 
         div()
             .id("settings-panel-scroll")
+            .track_scroll(&self.settings_scroll)
             .w_full()
             .min_w_0()
             .flex()
@@ -12410,11 +12441,13 @@ impl BrowserApp {
                 "General & Omnibox",
                 general_summary,
                 || {
-                    let cur_engine = self.settings.search_engine;
-                    let engine_idx = SearchEngine::ALL
-                        .iter()
-                        .position(|e| *e == cur_engine)
-                        .unwrap_or(0);
+                    let folder_label = match self.effective_download_folder() {
+                        Some(folder) if self.settings.download_folder.is_none() => {
+                            format!("{} (system default)", folder.display())
+                        }
+                        Some(folder) => folder.display().to_string(),
+                        None => "System Downloads folder".to_string(),
+                    };
                     div()
                         .w_full()
                         .min_w_0()
@@ -12432,21 +12465,13 @@ impl BrowserApp {
                                         .text_color(theme.muted_foreground)
                                         .child("Default Search Engine"),
                                 )
-                                .child(
-                                    TabBar::new("set-search-engine-tabs")
-                                        .segmented()
-                                        .selected_index(engine_idx)
-                                        .on_click(cx.listener(|this, idx: &usize, window, cx| {
-                                            if let Some(&eng) = SearchEngine::ALL.get(*idx) {
-                                                this.set_search_engine(eng, window, cx);
-                                            }
-                                        }))
-                                        .children(
-                                            SearchEngine::ALL
-                                                .into_iter()
-                                                .map(|eng| Tab::new().label(eng.label())),
-                                        ),
-                                ),
+                                .child(Self::settings_choices(
+                                    "set-search-engine",
+                                    SearchEngine::ALL.map(|engine| (engine, engine.label())),
+                                    self.settings.search_engine,
+                                    Self::set_search_engine,
+                                    cx,
+                                )),
                         )
                         .child(
                             div()
@@ -12471,20 +12496,15 @@ impl BrowserApp {
                                         .gap_2()
                                         .child(
                                             div()
+                                                .id("download-folder-path")
                                                 .min_w_0()
                                                 .text_xs()
                                                 .text_color(theme.foreground)
                                                 .truncate()
-                                                .child(match self.effective_download_folder() {
-                                                    Some(folder) => {
-                                                        let shown = folder.display().to_string();
-                                                        if self.settings.download_folder.is_none() {
-                                                            format!("{shown} (system default)")
-                                                        } else {
-                                                            shown
-                                                        }
-                                                    }
-                                                    None => "System Downloads folder".to_string(),
+                                                .child(folder_label.clone())
+                                                .tooltip(move |window, cx| {
+                                                    gpui_kit::component::tooltip::Tooltip::new(folder_label.clone())
+                                                        .build(window, cx)
                                                 }),
                                         )
                                         .child(
@@ -12558,6 +12578,7 @@ impl BrowserApp {
                                 .w_full()
                                 .min_w_0()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
@@ -12566,7 +12587,7 @@ impl BrowserApp {
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .child(format!(
-                                            "Browsing history: {} {} (max 5,000)",
+                                            "History: {} {} (max 5,000)",
                                             self.history.entries.len(),
                                             if self.history.entries.len() == 1 { "page" } else { "pages" }
                                         )),
@@ -12956,17 +12977,6 @@ impl BrowserApp {
                 "WebMCP Engine & Permissions",
                 webmcp_summary,
                 || {
-                    let approval_timeout_idx = APPROVAL_TIMEOUT_CHOICES
-                        .iter()
-                        .position(|(secs, _)| *secs == self.settings.approval_timeout_secs)
-                        .unwrap_or(1);
-                    let policy_idx = if self.settings.tab_exposure_policy
-                        == TabExposurePolicy::ActiveTabOnly
-                    {
-                        0
-                    } else {
-                        1
-                    };
                     div()
                         .w_full()
                         .min_w_0()
@@ -13071,21 +13081,14 @@ impl BrowserApp {
                                         .text_color(theme.foreground)
                                         .child("Multi-Tab Context Policy"),
                                 )
-                                .child(
-                                    TabBar::new("set-tab-policy-tabs")
-                                        .segmented()
-                                        .selected_index(policy_idx)
-                                        .on_click(cx.listener(|this, idx: &usize, _, cx| {
-                                            let next = if *idx == 0 {
-                                                TabExposurePolicy::ActiveTabOnly
-                                            } else {
-                                                TabExposurePolicy::AllTabsNamespaced
-                                            };
-                                            this.set_exposure_policy(next, cx);
-                                        }))
-                                        .child(Tab::new().label("Active Tab Only"))
-                                        .child(Tab::new().label("All Tabs (Namespaced)")),
-                                ),
+                                .child(Self::settings_choices(
+                                    "set-tab-policy",
+                                    [TabExposurePolicy::ActiveTabOnly, TabExposurePolicy::AllTabsNamespaced]
+                                        .map(|policy| (policy, policy.label())),
+                                    self.settings.tab_exposure_policy,
+                                    |this, policy, _, cx| this.set_exposure_policy(policy, cx),
+                                    cx,
+                                )),
                         )
                         // Approval Wait Time
                         .child(
@@ -13103,23 +13106,18 @@ impl BrowserApp {
                                         .text_xs()
                                         .font_medium()
                                         .text_color(theme.foreground)
-                                        .child("Approval Wait Time"),
-                                )
-                                .child(
-                                    TabBar::new("set-approval-timeout-tabs")
-                                        .segmented()
-                                        .selected_index(approval_timeout_idx)
-                                        .on_click(cx.listener(|this, idx: &usize, _, cx| {
-                                            if let Some((secs, _)) =
-                                                APPROVAL_TIMEOUT_CHOICES.get(*idx)
-                                            {
-                                                this.set_approval_timeout_secs(*secs, cx);
-                                            }
-                                        }))
-                                        .children(APPROVAL_TIMEOUT_CHOICES.iter().map(
-                                            |(_, label)| Tab::new().label(*label),
+                                        .child(format!(
+                                            "Approval Wait Time · {}",
+                                            self.settings.approval_timeout_label()
                                         )),
                                 )
+                                .child(Self::settings_choices(
+                                    "set-approval-timeout",
+                                    APPROVAL_TIMEOUT_CHOICES,
+                                    self.settings.approval_timeout_secs,
+                                    |this, secs, _, cx| this.set_approval_timeout_secs(secs, cx),
+                                    cx,
+                                ))
                                 .child(
                                     div()
                                         .w_full()
@@ -13710,6 +13708,8 @@ impl BrowserApp {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
+                                .gap_1()
                                 .items_center()
                                 .justify_between()
                                 .child(
@@ -13923,6 +13923,7 @@ impl BrowserApp {
                             col.child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
                                     .gap_2()
