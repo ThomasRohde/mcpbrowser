@@ -755,6 +755,20 @@ struct PersistedChats {
 }
 
 impl PersistedChats {
+    fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        storage::write_profile_file(path, serde_json::to_vec(self)?)
+    }
+
+    fn clear_archive(
+        path: &std::path::Path,
+        active_entries: &[ChatEntry],
+        history: &mut Vec<SavedChatSession>,
+    ) -> std::io::Result<()> {
+        Self { active_entries: active_entries.to_vec(), history: Vec::new() }.save(path)?;
+        history.clear();
+        Ok(())
+    }
+
     fn load(path: &std::path::Path) -> Self {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
@@ -1947,11 +1961,23 @@ impl BrowserApp {
             active_entries: self.chat_entries.clone(),
             history: self.chat_history.clone(),
         };
-        if let Ok(json) = serde_json::to_string(&store) {
-            if let Err(error) = storage::write_profile_file(&self.chats_path, json) {
-                tracing::warn!(%error, "Chat history could not be saved");
+        if let Err(error) = store.save(&self.chats_path) {
+            tracing::warn!(%error, "Chat history could not be saved");
+        }
+    }
+
+    fn clear_archived_chats(&mut self, cx: &mut Context<Self>) {
+        match PersistedChats::clear_archive(&self.chats_path, &self.chat_entries, &mut self.chat_history) {
+            Ok(()) => {
+                self.chat_save_scheduled = false;
+                self.set_status_toast("Cleared saved chats. Current chat kept.", false, cx);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Could not clear saved chats");
+                self.set_status_toast("Could not clear saved chats. Check profile access and retry.", true, cx);
             }
         }
+        cx.notify();
     }
 
     fn toggle_attached_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
@@ -3189,8 +3215,10 @@ impl BrowserApp {
     }
 
     fn remove_history_entry(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.history.remove(url) {
-            self.history.save(&self.history_path);
+        if let Err(error) = self.history.delete_and_save(&self.history_path, Some(url)) {
+            tracing::warn!(%error, "Could not remove history entry");
+            self.set_status_toast("Could not remove history entry. Check profile access and retry.", true, cx);
+            return;
         }
         if self.omnibox.selected.is_some() || self.omnibox.inline.is_some() {
             let typed = self.omnibox.typed.clone();
@@ -3207,8 +3235,14 @@ impl BrowserApp {
     }
 
     fn clear_browsing_history(&mut self, cx: &mut Context<Self>) {
-        let removed = self.history.clear();
-        self.history.save(&self.history_path);
+        let removed = match self.history.delete_and_save(&self.history_path, None) {
+            Ok(removed) => removed,
+            Err(error) => {
+                tracing::warn!(%error, "Could not clear browsing history");
+                self.set_status_toast("Could not clear history. Check profile access and retry.", true, cx);
+                return;
+            }
+        };
         self.close_omnibox_dropdown(cx);
         self.set_status_toast(
             format!(
@@ -9311,9 +9345,7 @@ impl BrowserApp {
                                                     .danger()
                                                     .on_click(move |_, _, cx| {
                                                         e.update(cx, |this, cx| {
-                                                            this.chat_history.clear();
-                                                            this.save_chat_history();
-                                                            cx.notify();
+                                                            this.clear_archived_chats(cx);
                                                         });
                                                     }),
                                             )
@@ -15901,6 +15933,25 @@ mod tests {
         assert_ne!(submitted, capture(&tabs[..1], 0));
         tabs[0].url.push_str("different");
         assert_ne!(submitted, capture(&tabs, 0));
+    }
+
+    #[::core::prelude::v1::test]
+    fn clearing_saved_chats_requires_a_successful_write_and_keeps_the_active_chat() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let path = root.join("chats.json");
+        let active = vec![ChatEntry::User { id: 2, text: "Current".into() }];
+        let mut history = vec![SavedChatSession {
+            id: 1, title: "Previous".into(), agent: AgentKind::OpenAiCodex, entries: Vec::new(),
+        }];
+        PersistedChats { active_entries: active.clone(), history: history.clone() }.save(&path).unwrap();
+        assert!(PersistedChats::clear_archive(&root, &active, &mut history).is_err());
+        assert_eq!(history.len(), 1);
+        assert_eq!(PersistedChats::load(&path).history.len(), 1);
+        PersistedChats::clear_archive(&path, &active, &mut history).unwrap();
+        let reopened = PersistedChats::load(&path);
+        assert!(history.is_empty() && reopened.history.is_empty());
+        assert_eq!(reopened.active_entries.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[::core::prelude::v1::test]

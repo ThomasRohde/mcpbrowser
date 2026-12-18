@@ -471,6 +471,18 @@ impl HistoryStore {
         matches.into_iter().take(limit).collect()
     }
 
+    /// Only remove entries from the UI after the profile file has been replaced.
+    pub fn delete_and_save(&mut self, path: &Path, url: Option<&str>) -> std::io::Result<usize> {
+        let mut next = self.clone();
+        let count = match url {
+            Some(url) => usize::from(next.remove(url)),
+            None => next.clear(),
+        };
+        save_json(path, &next)?;
+        *self = next;
+        Ok(count)
+    }
+
     /// Remove one URL from history. Returns true when it was there.
     pub fn remove(&mut self, url: &str) -> bool {
         let before = self.entries.len();
@@ -1211,6 +1223,27 @@ mod tests {
         assert!(SiteSkillStore::exists_non_empty(&tmp));
         assert!(SiteSkillStore::delete(&tmp));
         assert!(!SiteSkillStore::exists_non_empty(&tmp));
+    }
+
+    #[test]
+    fn history_deletion_retains_entries_until_the_file_is_replaced() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let file = root.join("history.json");
+        let blocked = root.join("blocked");
+        let mut store = HistoryStore::default();
+        let url = "https://example.test/one";
+        store.record_visit(url, "One");
+        store.record_visit("https://example.test/two", "Two");
+        save_json(&file, &store).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        for target in [Some(url), None] {
+            assert!(store.delete_and_save(&blocked, target).is_err());
+            assert_eq!(store.entries, HistoryStore::load(&file).entries);
+            assert_eq!(store.delete_and_save(&file, target).unwrap(), 1);
+            assert_eq!(store.entries, HistoryStore::load(&file).entries);
+        }
+        assert!(store.entries.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
