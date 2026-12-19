@@ -1997,6 +1997,7 @@ mod win {
 
         // 2. NavigationStarting
         let latest_navigation = Rc::new(std::cell::Cell::new(None));
+        let error_navigation = Rc::new(std::cell::Cell::new(None));
         let security = Rc::new(RefCell::new(security::engine::Observer::default()));
         {
             let tx = tx.clone();
@@ -2034,13 +2035,20 @@ mod win {
         {
             let tx = tx.clone();
             let published = published.clone();
+            let error_navigation = error_navigation.clone();
             let handler = ContentLoadingEventHandler::create(Box::new(move |view, args| {
                 let mut id = 0;
                 let mut raw = PWSTR::null();
                 let mut error_page = windows_core::BOOL::from(true);
                 let committed = args.and_then(|a| unsafe {
                     a.IsErrorPage(&mut error_page).ok()?;
-                    a.NavigationId(&mut id).ok().filter(|_| !error_page.as_bool()).map(|_| id)
+                    a.NavigationId(&mut id).ok()?;
+                    if error_page.as_bool() {
+                        error_navigation.set(Some(id));
+                        None
+                    } else {
+                        Some(id)
+                    }
                 });
                 let url = view.and_then(|v| unsafe { v.Source(&mut raw) }.ok().map(|_| take_pwstr(raw)));
                 published.borrow_mut().commit(committed, url.as_deref().unwrap_or(""));
@@ -2063,19 +2071,22 @@ mod win {
                 if let Some(args) = args {
                     // A superseded request can complete after the next one has started.
                     let mut id = 0;
-                    if unsafe { args.NavigationId(&mut id) }.is_ok()
+                    let identified = unsafe { args.NavigationId(&mut id) }.is_ok();
+                    if identified
                         && latest_navigation.get().is_some_and(|latest| latest != id)
                     {
                         return Ok(());
                     }
+                    let error_page = identified && error_navigation.get() == Some(id);
                     let mut ok = windows_core::BOOL::from(false);
                     if unsafe { args.IsSuccess(&mut ok) }.is_ok() {
-                        success = ok.as_bool();
+                        success = ok.as_bool() && !error_page;
                     }
                     if !success {
                         // WebView2 reports an attachment as CONNECTION_ABORTED before
                         // it delivers DownloadStarting, even in a fresh controller.
                         canceled = unsafe { args.WebErrorStatus(&mut status) }.is_ok()
+                            && !error_page
                             && matches!(status, COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
                                 | COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED);
                     }

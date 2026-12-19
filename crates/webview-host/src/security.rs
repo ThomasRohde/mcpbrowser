@@ -58,6 +58,11 @@ fn visible_security(json: &str) -> Connection {
         })
     })();
     let issues = v["securityStateIssueIds"].as_array();
+    // Chromium can refresh its built-in network error document without
+    // another failed NavigationCompleted (observed for a DNS retry).
+    if issues.is_some_and(|list| list.iter().any(|issue| issue == "is-error-page")) {
+        return Connection::Failed;
+    }
     let mixed = issues.is_some_and(|list| {
         list.iter()
             .filter_map(|s| s.as_str())
@@ -303,6 +308,8 @@ mod tests {
             read(&event),
             Connection::Degraded { mixed: true, .. }
         ));
+        event["visibleSecurityState"]["securityStateIssueIds"] = json!(["is-error-page"]);
+        assert_eq!(read(&event), Connection::Failed);
         event["visibleSecurityState"]["securityStateIssueIds"] = json!([]);
         event["visibleSecurityState"]["certificateSecurityState"]["certificateHasWeakSignature"] =
             json!(true);
