@@ -130,6 +130,10 @@ impl Default for BrowserSnapshot {
 /// Commands dispatched from an MCP client or Direct LLM runner into the GPUI browser UI.
 pub enum McpCommand {
     Agent { stamp: TurnStamp, command: Box<McpCommand> },
+    Describe {
+        args: Value,
+        response_tx: oneshot::Sender<Result<String, String>>,
+    },
     /// A client cancelled or timed out. Retire only calls whose receivers are gone.
     PruneAbandonedApprovals,
     InvokePageTool {
@@ -1028,7 +1032,7 @@ fn collect_exposed_rmcp_tools(snap: &BrowserSnapshot, embedded: bool) -> Vec<Too
     if embedded {
         tools.retain(|t| t.name != "browser_switch_tab");
     }
-    for desc in &snap.active_tools {
+    for desc in snap.active_tools.iter().filter(|d| d.name != "ternlet_describe") {
         tools.push(to_rmcp_tool(desc, None));
     }
 
@@ -1064,6 +1068,15 @@ async fn route_tool(
     args: Value,
 ) -> Result<ToolOutput, String> {
     let builtin = match name {
+        "ternlet_describe" => {
+            let (response_tx, response_rx) = oneshot::channel();
+            shared.send(McpCommand::Describe { args, response_tx })
+                .map_err(|_| "Browser UI is no longer running".to_string())?;
+            match tokio::time::timeout(Duration::from_secs(5), response_rx).await {
+                Ok(Ok(reply)) => reply,
+                _ => Err("Browser discovery expired or this turn lost access".into()),
+            }
+        }
         "browser_get_page_info" => discovery::page_info(shared, args).await,
         "browser_list_tabs" => {
             let tabs = shared
@@ -1603,6 +1616,28 @@ fn builtin_browser_tools() -> Vec<Tool> {
     let mut read_only = ToolAnnotations::default();
     read_only.read_only_hint = Some(true);
 
+    let mut describe = Tool::default();
+    describe.name = Cow::Borrowed("ternlet_describe");
+    describe.description = Some(Cow::Borrowed(
+        "Discover Ternlet, its Canvas surfaces, preferences, agent activity and allowed tools. Start without arguments. Preview preferences without writing. Use canvas_guide and canvas_edit on the built-in Canvas to propose a working interface. Only the user can connect, install or apply.",
+    ));
+    describe.input_schema = Arc::new(value_to_json_object(serde_json::json!({
+        "type":"object", "additionalProperties":false,
+        "properties":{
+            "topic":{"type":"string","enum":["overview","settings","workspace","agents","tasks","tools","canvas"]},
+            "offset":{"type":"integer","minimum":0},
+            "limit":{"type":"integer","minimum":1,"maximum":50},
+            "tabId":{"type":"integer","minimum":1,"description":"Filter workspace, tasks or tools by an authorized tab."},
+            "preview":{"type":"object","description":"Optional partial preferences for topic settings. Returns a diff only.",
+                "additionalProperties":false,"properties":{
+                    "themePreset":{"enum":["nordic","ocean","sage","lavender","warm","graphite"]},
+                    "darkMode":{"type":"boolean"},"showBookmarksBar":{"type":"boolean"},
+                    "restoreSession":{"type":"boolean"},"searchEngine":{"enum":["google","duckDuckGo","bing","perplexity","kagi"]}
+                }}
+        }
+    })));
+    describe.annotations = Some(read_only.clone());
+
     let mut page_info = Tool::default();
     page_info.name = Cow::Borrowed("browser_get_page_info");
     page_info.description = Some(Cow::Borrowed(
@@ -1869,6 +1904,7 @@ fn builtin_browser_tools() -> Vec<Tool> {
     propose_skill.input_schema = propose_skill_schema;
 
     vec![
+        describe,
         page_info,
         list_tabs,
         switch_tab,

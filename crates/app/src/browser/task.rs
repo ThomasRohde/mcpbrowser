@@ -270,6 +270,7 @@ impl BrowserApp {
         self.agent_channel.take();
         self.retire_operations("Browser task ended", cx);
         if let Some(task) = self.agent_task.take() {
+            self.canvas.end_task("Stopped");
             self.last_work_tab = task.id();
         }
     }

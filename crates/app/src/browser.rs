@@ -1,3 +1,4 @@
+mod canvas;
 mod task;
 use task::{AgentTask, PromptTargets};
 use std::collections::{HashMap, HashSet};
@@ -844,6 +845,7 @@ fn interrupt_pending_cards(entries: &mut [ChatEntry]) -> bool {
 }
 
 pub struct BrowserApp {
+    canvas: canvas::CanvasHost,
     playground_url: String,
     /// Base URL of the separate loopback server for the Favorites page (its own origin).
     favorites_base_url: String,
@@ -1361,6 +1363,7 @@ impl BrowserApp {
 
         let agent_selectors = settings.cached_agent_selectors();
         let mut app = Self {
+            canvas: canvas::CanvasHost::default(),
             playground_url,
             favorites_base_url,
             runtime,
@@ -4116,6 +4119,7 @@ impl BrowserApp {
         let (cmd, turn) = match cmd {
             McpCommand::Agent { stamp, command } => {
                 let target = match command.as_ref() {
+                    McpCommand::Describe { .. } => TabId(0),
                     McpCommand::RunCdp { tab_id, .. } | McpCommand::InvokePageTool { tab_id, .. }
                     | McpCommand::SaveCustomTools { tab_id, .. } | McpCommand::DeleteCustomTools { tab_id, .. }
                     | McpCommand::Navigate { tab_id, .. } | McpCommand::GetSiteSkill { tab_id, .. } => *tab_id,
@@ -4130,6 +4134,12 @@ impl BrowserApp {
         };
         match cmd {
             McpCommand::Agent { .. } => unreachable!(),
+            McpCommand::Describe { args, response_tx } => {
+                if !response_tx.is_closed() {
+                    let result = self.describe_ternlet(args, turn.is_some()).map(|v| v.to_string());
+                    let _ = response_tx.send(result);
+                }
+            }
             McpCommand::Navigate { tab_id, url, response_tx } => {
                 if response_tx.is_closed() {
                     return;
@@ -6164,6 +6174,7 @@ impl BrowserApp {
             self.agent_history_start = self.chat_entries.len().saturating_sub(1);
         }
         self.agent_task = Some(self.capture_task(reconnect, targets));
+        self.canvas.start_task(self.agent_task.as_ref().and_then(AgentTask::id), self.settings.selected_agent);
         self.last_work_tab = None;
         self.queued_prompt = Some(QueuedPrompt { entry_id: id, text: trimmed });
         self.agent_busy = true;
@@ -6307,6 +6318,7 @@ impl BrowserApp {
                 name,
             } => {
                 let clean = clean_tool_display_name(name.as_deref(), &title);
+                self.canvas.task_step();
                 self.agent_status = format!("Running {clean}...");
                 let id = self.next_chat_id;
                 self.next_chat_id += 1;
@@ -6354,6 +6366,7 @@ impl BrowserApp {
                 }
             }
             AgentEvent::TurnCompleted { .. } => {
+                self.canvas.end_task("Completed");
                 self.release_task(cx);
                 interrupt_pending_cards(&mut self.chat_entries);
                 self.agent_permissions.clear();
@@ -6376,6 +6389,7 @@ impl BrowserApp {
                 }
             }
             AgentEvent::Error(err) => {
+                self.canvas.end_task("Failed");
                 self.release_task(cx);
                 interrupt_pending_cards(&mut self.chat_entries);
                 self.agent_permissions.clear();

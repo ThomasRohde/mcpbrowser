@@ -205,6 +205,8 @@ pub struct AppSettings {
     pub load_failed: bool,
     #[serde(default = "default_true")]
     pub dark_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_undo: Option<PreferenceUndo>,
     #[serde(default)]
     pub dock: DockLayout,
     #[serde(default)]
@@ -258,6 +260,77 @@ pub struct AppSettings {
     /// Folder for new downloads. `None` means the system Downloads folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_folder: Option<PathBuf>,
+}
+
+/// The complete set of settings a Canvas can propose. Deliberately separate
+/// from credentials, website access, profile paths and agent configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Preferences {
+    pub dark_mode: bool,
+    pub theme_preset: ThemePreset,
+    pub show_bookmarks_bar: bool,
+    pub restore_session: bool,
+    pub search_engine: SearchEngine,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreferenceUndo {
+    before: Preferences,
+    after: Preferences,
+}
+
+impl Preferences {
+    pub fn read(s: &AppSettings) -> Self {
+        Self {
+            dark_mode: s.dark_mode, theme_preset: s.theme_preset,
+            show_bookmarks_bar: s.show_bookmarks_bar, restore_session: s.restore_session,
+            search_engine: s.search_engine,
+        }
+    }
+
+    pub fn preview(self, changes: &serde_json::Value) -> Result<Self, String> {
+        let fields = changes.as_object().ok_or("Expected preference changes")?;
+        let mut next = serde_json::json!(self);
+        for (key, value) in fields {
+            if next.get(key).is_none() {
+                return Err("Unsupported preference".into());
+            }
+            next[key] = value.clone();
+        }
+        serde_json::from_value(next).map_err(|_| "Invalid preference value".into())
+    }
+
+    pub fn restore(self, s: &AppSettings) -> Result<Self, String> {
+        let undo = s.canvas_undo.as_ref().ok_or("No previous Canvas change")?;
+        let mut restored = serde_json::json!(self);
+        let before = serde_json::json!(undo.before);
+        let after = serde_json::json!(undo.after);
+        for (key, old) in before.as_object().unwrap() {
+            if old != &after[key] {
+                if restored[key] != after[key] {
+                    return Err("This preference changed since application. Review current settings first.".into());
+                }
+                restored[key] = old.clone();
+            }
+        }
+        serde_json::from_value(restored).map_err(|_| "Invalid previous configuration".into())
+    }
+
+    pub fn save(self, s: &mut AppSettings, path: &Path, undo: bool) -> Result<(), String> {
+        let before = Self::read(s);
+        if self == before { return Ok(()); }
+        let mut next = s.clone();
+        next.canvas_undo = (!undo).then_some(PreferenceUndo { before, after: self });
+        next.dark_mode = self.dark_mode;
+        next.theme_preset = self.theme_preset;
+        next.show_bookmarks_bar = self.show_bookmarks_bar;
+        next.restore_session = self.restore_session;
+        next.search_engine = self.search_engine;
+        next.save_to(path).map_err(|_| "Could not save preferences. No change applied.")?;
+        *s = next;
+        Ok(())
+    }
 }
 
 // A stale cache from another version must not reset the rest of the profile.
@@ -325,6 +398,7 @@ impl Default for AppSettings {
         Self {
             load_failed: false,
             dark_mode: true,
+            canvas_undo: None,
             dock: DockLayout::default(),
             theme_preset: ThemePreset::default(),
             search_engine: SearchEngine::default(),
@@ -469,6 +543,35 @@ impl AppSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_changes_preview_persist_and_restore_only_reviewed_fields() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let file = dir.join("settings.json");
+        let mut s = AppSettings::default();
+        let original = Preferences::read(&s);
+        for invalid in [r#"{"darkMode":"true"}"#,r#"{"themePreset":"bad"}"#,
+            r#"{"approvedOrigins":[]}"#,r#"{"directApi":{}}"#,r#"{"searchEngine":null}"#] {
+            assert!(original.preview(&serde_json::from_str(invalid).unwrap()).is_err());
+        }
+        let next = original.preview(&serde_json::json!({"themePreset":"sage","darkMode":false})).unwrap();
+        assert_eq!(Preferences::read(&s),original);
+        s.load_failed = true;
+        assert!(next.save(&mut s,&file,false).is_err());
+        assert_eq!(Preferences::read(&s),original);
+        s.load_failed = false;
+        next.save(&mut s,&file,false).unwrap();
+        let mut saved = AppSettings::load_from(&file);
+        assert_eq!(Preferences::read(&saved),next);
+        saved.theme_preset = ThemePreset::Warm;
+        assert!(Preferences::read(&saved).restore(&saved).is_err());
+        saved.theme_preset = ThemePreset::Sage;
+        saved.restore_session = false;
+        Preferences::read(&saved).restore(&saved).unwrap().save(&mut saved,&file,true).unwrap();
+        assert_eq!(saved.theme_preset,original.theme_preset);
+        assert!(saved.dark_mode && !saved.restore_session && saved.canvas_undo.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn dock_layout_survives_restart_and_is_profile_local() {
