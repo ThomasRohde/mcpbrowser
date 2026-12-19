@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Resize the split between chat and Page tools or Trace. Double-click the divider to maximize or restore the drawer. Ternlet remembers the panel width, split position and open drawer tab per profile across restarts.
+
 ## [1.14.0] - 2026-12-19
 
 ### Changed

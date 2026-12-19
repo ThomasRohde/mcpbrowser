@@ -152,6 +152,50 @@ impl Default for AutoUpdateConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DrawerTab {
+    Tools,
+    Trace,
+}
+
+/// Preferred sizes in logical pixels. A smaller window constrains the displayed
+/// layout without changing these preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DockLayout {
+    pub width: f32,
+    pub drawer_height: f32,
+    pub drawer_open: bool,
+    pub drawer_tab: DrawerTab,
+}
+
+impl Default for DockLayout {
+    fn default() -> Self {
+        Self {
+            width: 460.0,
+            drawer_height: 356.0,
+            drawer_open: false,
+            drawer_tab: DrawerTab::Tools,
+        }
+    }
+}
+
+impl DockLayout {
+    pub const CHAT_MIN_HEIGHT: f32 = 260.0;
+    pub const MIN_DRAWER_HEIGHT: f32 = 120.0;
+
+    pub fn fit_width(width: f32, available: f32) -> f32 {
+        // Keep at least 320 pixels for the page, even on a smaller monitor.
+        width.clamp(320.0, (available - 320.0).clamp(320.0, 820.0))
+    }
+
+    pub fn fit_drawer(height: f32, available: f32) -> f32 {
+        let limit = (available - Self::CHAT_MIN_HEIGHT).max(Self::MIN_DRAWER_HEIGHT);
+        height.clamp(Self::MIN_DRAWER_HEIGHT, limit)
+    }
+}
+
 /// Persistent user settings & origin-scoped permission memory stored in `%LOCALAPPDATA%\Ternlet\Profiles\<profile>\settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -161,6 +205,8 @@ pub struct AppSettings {
     pub load_failed: bool,
     #[serde(default = "default_true")]
     pub dark_mode: bool,
+    #[serde(default)]
+    pub dock: DockLayout,
     #[serde(default)]
     pub theme_preset: ThemePreset,
     #[serde(default)]
@@ -279,6 +325,7 @@ impl Default for AppSettings {
         Self {
             load_failed: false,
             dark_mode: true,
+            dock: DockLayout::default(),
             theme_preset: ThemePreset::default(),
             search_engine: SearchEngine::default(),
             restore_session: true,
@@ -422,6 +469,39 @@ impl AppSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_layout_survives_restart_and_is_profile_local() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let file = dir.join("settings.json");
+        storage::write_profile_file(&file, r#"{"darkMode":false}"#).unwrap();
+        let mut settings = AppSettings::load_from(&file);
+        assert_eq!(settings.dock, DockLayout::default());
+        settings.dock = DockLayout {
+            width: 568.5,
+            drawer_height: 421.0,
+            drawer_open: true,
+            drawer_tab: DrawerTab::Trace,
+        };
+        settings.save_to(&file).unwrap();
+        let restored = AppSettings::load_from(&file);
+        assert_eq!(restored.dock, settings.dock);
+        assert!(!restored.dark_mode);
+        let other = AppSettings::load_from(&dir.join("other.json"));
+        assert_eq!(other.dock, DockLayout::default());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dock_resizing_leaves_room_for_the_page_and_chat() {
+        assert_eq!(DockLayout::fit_width(200.0, 900.0), 320.0);
+        assert_eq!(DockLayout::fit_width(780.0, 900.0), 580.0);
+        assert_eq!(DockLayout::fit_width(780.0, 1480.0), 780.0);
+        assert_eq!(DockLayout::fit_width(950.0, 1480.0), 820.0);
+        assert_eq!(DockLayout::fit_drawer(-5.0, 600.0), 120.0);
+        assert_eq!(DockLayout::fit_drawer(480.0, 600.0), 340.0);
+        assert_eq!(DockLayout::fit_drawer(480.0, 800.0), 480.0);
+    }
 
     #[test]
     fn unreadable_settings_are_not_overwritten_with_defaults() {

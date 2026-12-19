@@ -24,6 +24,7 @@ use gpui_kit::component::message::{
 };
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::radio::RadioGroup;
+use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::switch::Switch;
@@ -31,8 +32,7 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar, h_resizable,
-    resizable_panel,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -59,12 +59,10 @@ const CUSTOM_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// tells the agent to make smaller, faster calls.
 const SLOW_TOOL_NOTE_MS: u64 = 2_000;
 
-/// Height of the page tools and trace drawer when it is expanded.
-const DRAWER_HEIGHT: f32 = 320.0;
+/// The grip is centered on a full-width drag target.
+const DIVIDER_HEIGHT: f32 = 8.0;
 /// Height of the drawer header, which stays visible when the drawer is collapsed.
 const DRAWER_HEADER_HEIGHT: f32 = 36.0;
-/// The agent chat keeps at least this height; the drawer shrinks first.
-const CHAT_MIN_HEIGHT: f32 = 260.0;
 /// At most one automatic reload per tab in this interval after a renderer crash or hang,
 /// so a page that crashes on load does not reload in a loop.
 const AUTO_RELOAD_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -94,7 +92,7 @@ use crate::tool_form::{self, Field, FieldKind};
 use crate::omnibox::{SearchEngine, resolve_omnibox_input};
 use crate::playground_server;
 use crate::report::WebMcpReport;
-use crate::settings::{APPROVAL_TIMEOUT_CHOICES, AppSettings, Bookmark, ThemePreset};
+use crate::settings::{APPROVAL_TIMEOUT_CHOICES, AppSettings, Bookmark, DockLayout, DrawerTab, ThemePreset};
 use crate::storage::{
     self, CustomToolSkillStore, CustomToolStore, HistoryEntry, HistoryStore, CANVAS_URL, NEW_TAB_URL,
     SavedSession, SavedTab, SiteSkillStore, SiteToolMode,
@@ -180,12 +178,8 @@ pub fn bind_browser_keys(cx: &mut App) {
     ]);
 }
 
-/// Which panel the bottom drawer of the right dock shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DrawerTab {
-    Tools,
-    Trace,
-}
+struct ResizeDock;
+struct ResizeDrawer;
 
 #[derive(Debug, Clone)]
 struct TabState {
@@ -936,9 +930,8 @@ pub struct BrowserApp {
     inspector_open: bool,
     /// The settings sheet covers the agent chat in the right dock while it is open.
     settings_sheet_open: bool,
-    /// The bottom drawer of the right dock (page tools and trace) is expanded.
-    drawer_open: bool,
-    drawer_tab: DrawerTab,
+    /// Temporary focus mode never replaces the saved split.
+    drawer_maximized: bool,
     traces: Vec<TraceEvent>,
     report_notice: Option<String>,
     status_toast: Option<(TabId, String, bool)>,
@@ -1467,9 +1460,7 @@ impl BrowserApp {
             ],
             inspector_open: true,
             settings_sheet_open: false,
-            // Agent first: the drawer starts collapsed so the chat gets the room.
-            drawer_open: false,
-            drawer_tab: DrawerTab::Tools,
+            drawer_maximized: false,
             traces: Vec::new(),
             report_notice: None,
             status_toast: None,
@@ -1945,8 +1936,55 @@ impl BrowserApp {
     /// Expands the bottom drawer of the right dock on `tab` and closes the settings sheet.
     fn show_drawer(&mut self, tab: DrawerTab) {
         self.settings_sheet_open = false;
-        self.drawer_open = true;
-        self.drawer_tab = tab;
+        if !self.settings.dock.drawer_open || self.settings.dock.drawer_tab != tab {
+            self.settings.dock.drawer_open = true;
+            self.settings.dock.drawer_tab = tab;
+            self.save_settings();
+        }
+    }
+
+    fn toggle_drawer(&mut self, tab: DrawerTab) {
+        if self.settings.dock.drawer_open && self.settings.dock.drawer_tab == tab {
+            self.settings.dock.drawer_open = false;
+            self.drawer_maximized = false;
+            self.save_settings();
+        } else {
+            self.show_drawer(tab);
+        }
+    }
+
+    fn show_agent_panel(&mut self) {
+        self.inspector_open = true;
+        self.settings_sheet_open = false;
+        self.drawer_maximized = false;
+    }
+
+    fn can_maximize_drawer(&self) -> bool {
+        self.pending_approvals.is_empty() && self.agent_permissions.is_empty()
+    }
+
+    fn toggle_drawer_maximized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.drawer_maximized && !self.can_maximize_drawer() {
+            return;
+        }
+        self.drawer_maximized = !self.drawer_maximized;
+        self.root_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    // GPUI owns the drag view until release or cancellation, even when the
+    // pointer leaves the handle. Persist once per drag, not on every move.
+    fn dock_drag_view(browser: WeakEntity<Self>, cx: &mut App) -> Entity<Empty> {
+        cx.new(|cx| {
+            cx.on_release(move |_, cx| {
+                let _ = browser.update(cx, |this, cx| {
+                    this.save_settings();
+                    cx.notify();
+                });
+            })
+            .detach();
+            Empty
+        })
     }
 
     fn open_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
@@ -2391,8 +2429,7 @@ impl BrowserApp {
         if let Some(host) = &self.webview_host {
             host.focus_host_window();
         }
-        self.inspector_open = true;
-        self.settings_sheet_open = false;
+        self.show_agent_panel();
         window.activate_window();
         self.prompt_input.update(cx, |input, cx| {
             input.focus(window, cx);
@@ -2628,8 +2665,7 @@ impl BrowserApp {
             }
             PaletteAction::SelectAgent(kind) => {
                 self.select_agent(kind, window, cx);
-                self.inspector_open = true;
-                self.settings_sheet_open = false;
+                self.show_agent_panel();
                 cx.notify();
             }
             PaletteAction::SetSearchEngine(engine) => {
@@ -2668,8 +2704,7 @@ impl BrowserApp {
             }
             PaletteAction::RestoreChat(sid) => {
                 self.restore_chat_session(sid, window, cx);
-                self.inspector_open = true;
-                self.settings_sheet_open = false;
+                self.show_agent_panel();
                 cx.notify();
             }
             PaletteAction::OpenSettings => {
@@ -4209,8 +4244,7 @@ impl BrowserApp {
                             response_tx,
                         },
                     });
-                    self.inspector_open = true;
-                    self.settings_sheet_open = false;
+                    self.show_agent_panel();
                     self.notify_agent_attention(true, true);
                     cx.notify();
                 }
@@ -4318,8 +4352,7 @@ impl BrowserApp {
                         arguments,
                         action: PendingApprovalAction::WebMcp { registration, response_tx },
                     });
-                    self.inspector_open = true;
-                    self.settings_sheet_open = false;
+                    self.show_agent_panel();
                     self.notify_agent_attention(true, true);
                 }
                 cx.notify();
@@ -4391,8 +4424,7 @@ impl BrowserApp {
                         response_tx,
                     },
                 });
-                self.inspector_open = true;
-                self.settings_sheet_open = false;
+                self.show_agent_panel();
                 self.notify_agent_attention(true, true);
                 cx.notify();
             }
@@ -4439,8 +4471,7 @@ impl BrowserApp {
                         response_tx,
                     },
                 });
-                self.inspector_open = true;
-                self.settings_sheet_open = false;
+                self.show_agent_panel();
                 self.notify_agent_attention(true, true);
                 cx.notify();
             }
@@ -4566,8 +4597,7 @@ impl BrowserApp {
                         response_tx,
                     },
                 });
-                self.inspector_open = true;
-                self.settings_sheet_open = false;
+                self.show_agent_panel();
                 self.notify_agent_attention(true, true);
                 cx.notify();
             }
@@ -4789,8 +4819,7 @@ impl BrowserApp {
         }
 
         let site_scope = self.tab_site_scope(&tab);
-        self.inspector_open = true;
-        self.settings_sheet_open = false;
+        self.show_agent_panel();
 
         let prompt = match refine_tool_name {
             Some(tool_name) => format!(
@@ -6047,8 +6076,7 @@ impl BrowserApp {
             AgentEvent::Permission { title, reply } => {
                 if self.agent_busy && !reply.is_closed() {
                     self.agent_permissions.push((Uuid::new_v4(), title, reply));
-                    self.inspector_open = true;
-                    self.settings_sheet_open = false;
+                    self.show_agent_panel();
                     self.notify_agent_attention(true, true);
                 }
             }
@@ -6526,8 +6554,7 @@ impl BrowserApp {
                 if self.active_tab_id != tab_id {
                     self.switch_tab(tab_id, window, cx);
                 }
-                self.inspector_open = true;
-                self.settings_sheet_open = false;
+                self.show_agent_panel();
                 window.activate_window();
                 let prompt = match action {
                     PageContextAction::AskAgentSelection(sel) => format!(
@@ -8920,13 +8947,29 @@ impl BrowserApp {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    // Keep room for the agent header and composer. On a short window
-                    // the drawer shrinks instead.
-                    .min_h(px(CHAT_MIN_HEIGHT))
-                    .overflow_hidden()
-                    .child(self.render_agent_panel(cx)),
+                    .min_h_0()
+                    .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeDrawer>, _, cx| {
+                        let height = event.bounds.bottom() - event.event.position.y;
+                        this.settings.dock.drawer_height = DockLayout::fit_drawer(
+                            f32::from(height) + DIVIDER_HEIGHT / 2.0,
+                            event.bounds.size.height.into(),
+                        );
+                        this.drawer_maximized = false;
+                        cx.notify();
+                    }))
+                    .when(!self.drawer_maximized, |split| {
+                        split.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h(px(DockLayout::CHAT_MIN_HEIGHT))
+                                .overflow_hidden()
+                                .child(self.render_agent_panel(cx)),
+                        )
+                    })
+                    .child(self.render_dock_drawer(cx)),
             )
-            .child(self.render_dock_drawer(cx))
             .when(self.settings_sheet_open, |panel| {
                 panel
                     .child(
@@ -9065,7 +9108,7 @@ impl BrowserApp {
                                 } else {
                                     this.select_agent(kind, window, cx);
                                 }
-                                this.settings_sheet_open = false;
+                                this.show_agent_panel();
                                 cx.notify();
                             }))
                             .child(kind.short_label())
@@ -9090,8 +9133,10 @@ impl BrowserApp {
     /// when it is collapsed and holds the settings button.
     fn render_dock_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let open = self.drawer_open;
-        let drawer_tab = self.drawer_tab;
+        let dock = self.settings.dock;
+        let open = dock.drawer_open;
+        let drawer_tab = dock.drawer_tab;
+        let maximized = self.drawer_maximized;
         let tool_count = self.active_tab().map_or(0, |t| t.tools.len());
         let rescan_hint = self.active_tab().and_then(TabState::rescan_unavailable);
         let trace_count = self.traces.len();
@@ -9118,12 +9163,7 @@ impl BrowserApp {
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.release_runner_focus(window, cx);
-                    if this.drawer_open && this.drawer_tab == tab {
-                        this.drawer_open = false;
-                    } else {
-                        this.drawer_open = true;
-                        this.drawer_tab = tab;
-                    }
+                    this.toggle_drawer(tab);
                     cx.notify();
                 }))
                 .child(label)
@@ -9132,12 +9172,46 @@ impl BrowserApp {
         div()
             .flex()
             .flex_col()
-            .flex_shrink(1.0)
-            .min_h(px(DRAWER_HEADER_HEIGHT))
+            .when(maximized, |d| d.flex_1())
+            .when(open && !maximized, |d| {
+                d.h(px(dock.drawer_height.max(DockLayout::MIN_DRAWER_HEIGHT)))
+                    .flex_shrink(1.0)
+            })
+            .min_h(px(DRAWER_HEADER_HEIGHT + if open { DIVIDER_HEIGHT } else { 0.0 }))
             .overflow_hidden()
             .bg(theme.background)
-            .border_t_1()
-            .border_color(theme.border)
+            .when(!open, |d| d.border_t_1().border_color(theme.border))
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .id("dock-divider")
+                        .flex_none()
+                        .h(px(DIVIDER_HEIGHT))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_row_resize()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .hover(|s| s.bg(theme.secondary))
+                        .on_drag(ResizeDrawer, {
+                            let browser = cx.weak_entity();
+                            move |_, _, _, cx| Self::dock_drag_view(browser.clone(), cx)
+                        })
+                        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                            if event.click_count() == 2 {
+                                this.toggle_drawer_maximized(window, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .w(px(32.0))
+                                .h(px(3.0))
+                                .rounded_full()
+                                .bg(theme.muted_foreground.opacity(0.55)),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -9168,6 +9242,25 @@ impl BrowserApp {
                                 this.refresh_active_tools(cx);
                             })),
                     )
+                    .when(open, |row| {
+                        row.child(
+                            Button::new("drawer-maximize")
+                                .xsmall()
+                                .ghost()
+                                .icon(if maximized { IconName::Minimize2 } else { IconName::Maximize2 })
+                                .disabled(!self.can_maximize_drawer())
+                                .tooltip(if maximized {
+                                    "Restore chat and tools"
+                                } else if self.can_maximize_drawer() {
+                                    "Maximize drawer (or double-click the divider)"
+                                } else {
+                                    "Answer the pending request in chat first"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_drawer_maximized(window, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("drawer-toggle")
                             .xsmall()
@@ -9178,9 +9271,9 @@ impl BrowserApp {
                                 IconName::ChevronRight
                             })
                             .tooltip(if open { "Collapse drawer" } else { "Expand drawer" })
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.release_runner_focus(window, cx);
-                                this.drawer_open = !this.drawer_open;
+                                this.toggle_drawer(drawer_tab);
                                 cx.notify();
                             })),
                     )
@@ -9201,8 +9294,7 @@ impl BrowserApp {
                     div()
                         .flex()
                         .flex_col()
-                        .h(px(DRAWER_HEIGHT))
-                        .flex_shrink(1.0)
+                        .flex_1()
                         .min_h_0()
                         .overflow_hidden()
                         .border_t_1()
@@ -9865,7 +9957,11 @@ impl BrowserApp {
                 let private = active.is_some_and(|tab| tab.is_inprivate);
                 let can_compare = self.tabs.iter().filter(|tab| tab.can_attach()).nth(1).is_some();
                 let prompts = active.map(|tab| tab.agent_starters(can_compare)).unwrap_or_default();
-                let compact = self.drawer_open && self.last_window_viewport_size.height <= px(720.0);
+                // Reserve the browser chrome and enough space for the composer
+                // and all three starter prompts when the split moves up.
+                let dock = self.settings.dock;
+                let compact = dock.drawer_open
+                    && self.last_window_viewport_size.height - px(dock.drawer_height) <= px(475.0);
                 let hint = if private {
                     "Agents cannot see InPrivate pages. Chat messages are saved to this profile."
                 } else if compact && new_tab && !is_connected {
@@ -9907,7 +10003,7 @@ impl BrowserApp {
                             .when(compact, |d| d.gap_1())
                             .when(!compact, |d| d.gap_2())
                             .px_2()
-                            .when(!self.drawer_open, |d| {
+                            .when(!dock.drawer_open, |d| {
                                 d.pt_6().child(
                                     div()
                                         .size(px(36.0))
@@ -10993,7 +11089,9 @@ impl BrowserApp {
 
     fn render_tools_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let compact = self.last_window_viewport_size.height <= px(720.0);
+        let compact = !self.drawer_maximized
+            && (self.settings.dock.drawer_height < 250.0
+                || self.last_window_viewport_size.height <= px(720.0));
         let tab = self.active_tab();
         let tools = tab.map(|t| t.tools.clone()).unwrap_or_default();
         let native_tools_count = tab.map_or(0, |t| t.native_tools.len());
@@ -15063,9 +15161,15 @@ impl Render for BrowserApp {
         let env_ready = self.env_ready;
 
         let is_new_tab = self.active_tab_is_new_tab();
+        let dock_width = DockLayout::fit_width(
+            self.settings.dock.width,
+            window.viewport_size().width.into(),
+        );
         let viewport_panel = div()
             .relative()
-            .size_full()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .bg(theme.background)
             .child(WebViewViewport::new(webview_host))
             .when(is_new_tab, |this| {
@@ -15241,19 +15345,31 @@ impl Render for BrowserApp {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(if self.inspector_open {
-                        h_resizable("main-browser-split")
-                            .child(resizable_panel().child(viewport_panel))
-                            .child(
-                                resizable_panel()
-                                    .size(px(460.0))
-                                    .size_range(px(320.0)..px(820.0))
-                                    .fixed()
-                                    .child(self.render_inspector_panel(cx)),
-                            )
-                            .into_any_element()
-                    } else {
-                        viewport_panel.into_any_element()
+                    .child(viewport_panel)
+                    .when(self.inspector_open, |row| {
+                        row.on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeDock>, _, cx| {
+                            this.settings.dock.width = DockLayout::fit_width(
+                                (event.bounds.right() - event.event.position.x).into(),
+                                event.bounds.size.width.into(),
+                            );
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .relative()
+                                .flex_none()
+                                .h_full()
+                                .w(px(dock_width))
+                                .child(self.render_inspector_panel(cx))
+                                .child(
+                                    resize_handle("dock-width", Axis::Horizontal)
+                                        .inside(HandleEdge::Leading)
+                                        .on_drag(ResizeDock, {
+                                            let browser = cx.weak_entity();
+                                            move |_, _, _, cx| Self::dock_drag_view(browser.clone(), cx)
+                                        }),
+                                ),
+                        )
                     }),
             )
             .child(self.render_status_bar(cx))

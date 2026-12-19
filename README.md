@@ -62,6 +62,8 @@ Fuzzy-search open tabs, bookmarks, browsing history, saved AI chats, WebMCP tool
 </table>
 
 ### Developer-Grade WebMCP Tools Inspector & Schema Form Runner
+Open **Page tools** with `Ctrl+Shift+I`. Drag the left edge of the right panel to change its width. Drag the divider above **Page tools** and **Trace** to give the drawer more room. Double-click the divider or use the maximize button to fill the panel, then repeat to restore chat. Each profile remembers the panel width, drawer height, selected tab and whether the drawer was open. Maximizing is temporary.
+
 Inspect imperative and declarative WebMCP tools on any site (or open the bundled test fixture via `Ctrl+K → Open Built-in WebMCP Test Fixture`), run tools via an auto-generated **Schema Form** or **Raw JSON**, highlight declarative `<form>` elements in-page, and export Markdown / JSON conformance reports.
 
 In **Tools → Form**, enter a value in each field. For a **JSON array** such as `partIds`, paste `["pump","candle"]`. For a **JSON object**, paste the object itself, for example `{"offset":[1,2],"enabled":false}`. Use **JSON** to inspect or edit the complete argument object. If a property has no matching form field, the editor keeps the original JSON and tells you which property needs attention.
