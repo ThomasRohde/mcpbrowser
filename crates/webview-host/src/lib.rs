@@ -5,6 +5,7 @@
 //! channel whose receiver can be `.await`ed directly inside GPUI's foreground
 //! executor.
 
+pub mod canvas;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -381,6 +382,7 @@ mod win {
         controller: ICoreWebView2Controller,
         webview: ICoreWebView2,
         in_private: bool,
+        canvas: bool,
         bridge_script: Rc<RefCell<BridgeScript>>,
     }
 
@@ -702,6 +704,21 @@ mod win {
         }
 
         pub fn navigate(&self, tab_id: TabId, url: &str) {
+            // Never reuse a controller across the boundary, even during startup.
+            let replace = {
+                let state = self.inner.borrow();
+                let previous = state.tabs.get(&tab_id).map(|t|(t.canvas,t.in_private))
+                    .or_else(||state.pending_tabs.iter().find(|t| t.tab_id == tab_id)
+                        .map(|t|(canvas::is_canvas(&t.initial_url.borrow()),t.in_private)));
+                previous.filter(|(was,_)| *was != canvas::is_canvas(url))
+                    .map(|(_,private)|(private,state.active_tab==Some(tab_id)))
+            };
+            if let Some((private,active)) = replace {
+                self.close_tab(tab_id);
+                self.create_tab_with_options(tab_id,url.into(),private);
+                if active {self.set_active_tab(tab_id);}
+                return;
+            }
             let guard = self.inner.borrow();
             if let Some(request) = guard.pending_tabs.iter().find(|t| t.tab_id == tab_id) {
                 request.initial_url.replace(url.to_string());
@@ -779,7 +796,7 @@ mod win {
 
         pub fn execute_script(&self, tab_id: TabId, script: &str) {
             let guard = self.inner.borrow();
-            if let Some(tab) = guard.tabs.get(&tab_id) {
+            if let Some(tab) = guard.tabs.get(&tab_id).filter(|tab| !tab.canvas) {
                 let h = HSTRING::from(script);
                 let handler = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
                 unsafe {
@@ -932,7 +949,7 @@ mod win {
         ) {
             let guard = self.inner.borrow();
             let tx = guard.event_tx.clone();
-            let Some(tab) = guard.tabs.get(&tab_id) else {
+            let Some(tab) = guard.tabs.get(&tab_id).filter(|tab| !tab.canvas) else {
                 let _ = tx.send(HostEvent::CdpResult {
                     tab_id,
                     request_id,
@@ -978,6 +995,13 @@ mod win {
                     });
                 }
             }
+        }
+
+        pub fn canvas_active(&self, id: TabId) -> bool {
+            let state = self.inner.borrow();
+            let Some(tab) = state.tabs.get(&id).filter(|t|t.canvas && !t.in_private) else {return false;};
+            let mut raw = PWSTR::null();
+            unsafe { tab.webview.Source(&mut raw).is_ok() && canvas::is_canvas(&take_pwstr(raw)) }
         }
 
         /// Send a structured `HostToBridgeMessage` to the injected JS WebMCP runtime.
@@ -1229,7 +1253,13 @@ mod win {
                 let download_folder = inner_cb.borrow().download_folder.clone();
                 apply_webview_download_folder(&webview, download_folder.as_deref());
                 attach_controller_events(inner_cb.clone(), tab_id, &controller);
-                attach_webview_events(inner_cb.clone(), tab_id, &webview, &env_for_menu);
+                let canvas = !in_private && canvas::is_canvas(&pending.initial_url.borrow());
+                if canvas && canvas::attach(&webview,&env_for_menu).is_err() {
+                    let _ = unsafe { controller.Close() };
+                    fail_tab_creation(&inner_cb,&pending,"Canvas unavailable. Open a regular tab.".into());
+                    return Ok(());
+                }
+                attach_webview_events(inner_cb.clone(), tab_id, &webview, &env_for_menu, canvas);
 
                 let bridge_script = Rc::new(RefCell::new(BridgeScript::default()));
                 let (is_active, bounds, config, event_tx, pending_cookies) = {
@@ -1249,6 +1279,7 @@ mod win {
                             controller: controller.clone(),
                             webview: webview.clone(),
                             in_private,
+                            canvas,
                             bridge_script: bridge_script.clone(),
                         },
                     );
@@ -1697,6 +1728,7 @@ mod win {
         tab_id: TabId,
         webview: &ICoreWebView2,
         env: &ICoreWebView2Environment,
+        canvas: bool,
     ) {
         let tx = inner.borrow().event_tx.clone();
 
@@ -1722,6 +1754,9 @@ mod win {
                             } else {
                                 String::new()
                             };
+                            if op.starts_with("canvas.") && (!canvas || !canvas::is_canvas(&source_url)) {
+                                return Ok(());
+                            }
                             let _ = tx.send(HostEvent::InternalRequest {
                                 tab_id,
                                 source_url,
@@ -1735,7 +1770,7 @@ mod win {
                         }
                         Err(err) => {
                             tracing::debug!(
-                                "Ignoring non-bridge WebMessage on {tab_id}: {err} (raw: {json})"
+                                "Ignoring non-bridge WebMessage on {tab_id}: {err}"
                             );
                         }
                     }
@@ -1760,7 +1795,13 @@ mod win {
                     let mut raw = PWSTR::null();
                     if unsafe { args.Uri(&mut raw) }.is_ok() {
                         let url = take_pwstr(raw);
+                        if canvas != canvas::is_canvas(&url) {
+                            unsafe { args.SetCancel(true)?; }
+                            return Ok(());
+                        }
                         let _ = tx.send(HostEvent::NavigationStarting { tab_id, url });
+                    } else if canvas {
+                        unsafe { args.SetCancel(true)?; }
                     }
                 }
                 Ok(())

@@ -3386,6 +3386,12 @@ impl BrowserApp {
     }
 
     fn resolve_url(&self, raw: &str) -> String {
+        if let Some(tail) = raw.trim().strip_prefix("ternlet://canvas") {
+            let hash = tail.strip_prefix('/').unwrap_or(tail);
+            if hash.is_empty() || hash.starts_with('#') {
+                return format!("{}{hash}", webview_host::canvas::CANVAS);
+            }
+        }
         if let Some(url) = favorites::resolve_alias(raw, &self.favorites_base_url)
             .or_else(|| playground_server::resolve_alias(raw, &self.playground_url))
             .or_else(|| storage::moved_canvas_url(raw))
@@ -3401,7 +3407,10 @@ impl BrowserApp {
 
     fn navigate_tab_to(&mut self, tab_id: TabId, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let visible = self.active_tab_id == tab_id;
-        let url = self.resolve_url(raw_url);
+        let mut url = self.resolve_url(raw_url);
+        if webview_host::canvas::is_canvas(&url) && tab_is_inprivate(&self.tabs,tab_id) != Some(false) {
+            url = NEW_TAB_URL.into();
+        }
         let is_nt = url == NEW_TAB_URL;
         if visible && is_nt {
             self.leave_tab_context(false, window, cx);
@@ -3514,7 +3523,8 @@ impl BrowserApp {
         self.save_runner_draft(window, cx);
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
-        let resolved = self.resolve_url(&url);
+        let mut resolved = self.resolve_url(&url);
+        if private && webview_host::canvas::is_canvas(&resolved) { resolved = NEW_TAB_URL.into(); }
         let is_nt = resolved == NEW_TAB_URL;
         let mut tab = TabState::new(tab_id, resolved.clone());
         tab.is_inprivate = private;
@@ -4270,9 +4280,9 @@ impl BrowserApp {
                     ));
                     return;
                 }
-                if self.is_favorites_tab(target_tab) {
+                if self.is_favorites_tab(target_tab) || webview_host::canvas::is_canvas(&target_tab.url) {
                     let _ = response_tx.send(Err(
-                        "CDP is not available on the Favorites page. Use its favorites tools."
+                        "CDP is not available on built-in Favorites or Canvas. Use their WebMCP tools."
                             .to_string(),
                     ));
                     return;
@@ -4456,9 +4466,9 @@ impl BrowserApp {
                     ));
                     return;
                 }
-                if self.is_favorites_tab(target_tab) {
+                if self.is_favorites_tab(target_tab) || webview_host::canvas::is_canvas(&target_tab.url) {
                     let _ = response_tx.send(Err(
-                        "Custom tools cannot be saved for the Favorites page. Use its favorites tools.".to_string(),
+                        "Custom tools cannot be saved for built-in Favorites or Canvas.".to_string(),
                     ));
                     return;
                 }
@@ -5022,12 +5032,12 @@ impl BrowserApp {
             }
             return;
         };
-        if tab.is_inprivate || self.is_favorites_tab(tab) {
+        if tab.is_inprivate || self.is_favorites_tab(tab) || webview_host::canvas::is_canvas(&tab.url) {
             if let Some(tx) = response_tx {
                 let _ = tx.send(Err(if tab.is_inprivate {
                     "Custom tools cannot execute in InPrivate tabs.".to_string()
                 } else {
-                    "Custom tools cannot run on the Favorites page.".to_string()
+                    "Custom tools cannot run on built-in Favorites or Canvas.".to_string()
                 }));
             }
             return;

@@ -33,6 +33,11 @@ examples use typography, useful rows and plots, with different visual rhythms.
 
 ## Acceptance
 
+The original model suite (40) and browser journeys (90) passed after the first
+polish pass. Discovery and preference tests passed in the Rust workspace (201
+passed, 3 ignored). A dedicated WebView2 smoke journey verified bundled
+assets, MCP registration, preference preview and rejection of the DOM probe.
+
 - [ ] 1. Author, install and restart a personal new tab
 - [ ] 2. Open, navigate, close and activate live tabs
 - [ ] 3. Observe real task state and return to its tab
