@@ -4,6 +4,7 @@ import { BLOCK_TYPES, DEFAULT_THEME, STYLE_DOC, blockSummary, newId, scopeCss } 
 import { prepare, treeIds } from "./commands.js";
 import { calculate, FORMULA_HELP } from "./calc.js";
 import { button, confirmAction, el, hint, icon } from "./ui.js";
+import { sources, states, actions } from "./live-view.js";
 
 const mixed = Symbol("mixed");
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -467,6 +468,15 @@ export function inspector(ui) {
   }
 
   function tableFields() {
+    if (p.live) return [
+      field(p,"caption","Title"),
+      pick(p.live,"view","Show as",["list","tiles","table",["source","Data only"]]),
+      toggle(p.live,"search","Search list"),
+      pick(p.live,"title","Row title",p.columns.map(k=>[k,k])),
+      pick(p.live,"detail","Details",[["","None"],...p.columns.map(k=>[k,k])]),
+      field(p.live,"empty","Empty message"),
+      cols(linked("chart"),linked("table")),
+    ];
     const source = p.source ? ui.model.tables[p.source]?.columns || [] : p.columns;
     const columns = [...source, ...p.computed.map(c => c.name)];
     return [
@@ -549,7 +559,7 @@ export function inspector(ui) {
       case "callout": return [name("title"), text(), pick(p, "tone", "Tone", ["info", "success", "warning", "danger"])];
       case "list": return [list(p, "items", "Items, one per line"), toggle(p, "ordered", "Numbered")];
       case "code": return [name("language"), field(p, "code", "Code", { rows: 8, class: "ip-code", spellcheck: false })];
-      case "button": return [name("label"), field(p, "href", "Link URL"), pick(p, "variant", "Button style", ["primary", "secondary"])];
+      case "button": return [name("label"), !p.run && field(p, "href", "Link URL"), pick(p, "variant", "Button style", ["primary", "secondary"])];
       case "embed": return [name("title"), field(p, "url", "Page URL"), number(p, "height", "Height (px)", 100, 1200)];
       case "image": return [
         p.src.startsWith("data:") ? fold("Embedded image", false, field(p, "src", "Image URL", { rows: 3, spellcheck: false }))
@@ -623,11 +633,21 @@ export function inspector(ui) {
         one && el("code", { text: one.id, title: "Element ID" }));
       body.append(top);
       if (one) {
+        if (p.live || p.run || p.preference) {
+          const last=ui.runtime?.results.get(one.id)?.updated ?? (p.live?.source!=="website" && ui.runtime?.updated);
+          const status=states[ui.runtime?.status(one.id)??"disconnected"];
+          body.append(fold("Browser connection",true,
+            el("strong",{text:p.live?sources[p.live.source]:p.run?actions[p.run.action]:p.preference}),
+            hint(status+(last?" · "+new Date(last).toLocaleTimeString():"")),
+            el("pre",{class:"ip-examples",text:JSON.stringify(p.live||p.run||p.preference,null,2)}),
+            button("connect","Review connections",()=>ui.command("connections"),"Review connections")));
+        }
         const error = ui.model.errors[one.id];
         if (error) body.append(el("p", { class: "ip-warning", text: error }));
         const fields = content();
         if (p.literal) fields.push(toggle(p, "literal", "Keep formulas as plain text"));
         if (fields.length) body.append(fold("Content", true, ...fields));
+        body.append(fold("Visibility",!!p.when,field(p,"when","Show when"),hint("Use a formula like =COUNT(work)>0 in Present and installed apps. Leave empty to always show.")));
         if (one.type === "group") {
           const children = base.blocks.filter(b => b.parent === one.id);
           if (children.length) body.append(fold("Inside section", false, links("Children", children.map(b => b.id))));

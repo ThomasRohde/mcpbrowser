@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import { APPS } from "../../site/canvas/js/examples/apps.js";
 
 // The harness origin hosts just the static assets. After export every check
 // runs against an actual file: URL, offline, with no editor or tool bridge.
@@ -36,6 +37,17 @@ async function reader(page, testInfo, source) {
     expect(errors).toEqual([]);
   } };
 }
+
+test("the disconnected reader keeps Browser Designer interactive without host actions",async({page},info)=>{
+  const {html,check}=await reader(page,info,APPS.find(a=>a.id==="browser-designer"));
+  await expect(page.locator("#reader-offline")).toContainText("Disconnected copy");
+  await expect(page.locator(".cv-offline")).toHaveCount(2);
+  expect(html).not.toContain("chrome.webview");
+  await page.getByLabel("Dark appearance").check();
+  await expect(page.locator('[data-id="summary"]')).toContainText("Dark appearance");
+  await expect(page.getByRole("button",{name:"Preview changes"})).toHaveCount(0);
+  check();
+});
 
 test("single file carries local fonts and licenses and recalculates through a drag without losing the thumb", async ({ page }, info) => {
   const { html, check } = await reader(page, info, "ferry");

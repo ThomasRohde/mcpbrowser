@@ -134,8 +134,16 @@ function external(p, image) {
 
 const sliderNumber = new Intl.NumberFormat("en-US", { maximumFractionDigits: 15 });
 function control({ id, props: p }, ctx) {
+  if (p.swatches) {
+    const buttons=p.options.map((value,i)=>{
+      const radio=el("input",{type:"radio",name:"swatch-"+id,value,checked:p.value===value});
+      radio.onchange=()=>ctx.onChange?.(id,{value});
+      return el("label",{},radio,el("span",{style:"background-color:"+p.swatches[i]}),p.labels?.[i]??value);
+    });
+    return el("fieldset",{class:"cv-swatches"},el("legend",{class:"cv-label",text:p.label||id}),buttons);
+  }
   const out = el("span", { class: "cv-output", "aria-hidden": true });
-  const input = p.kind === "select" ? el("select", {}, p.options.map(v => el("option", { value: v, text: v })))
+  const input = p.kind === "select" ? el("select", {}, p.options.map((v,i) => el("option", { value: v, text: p.labels?.[i]??v })))
     : el("input", { type: ({ slider: "range", toggle: "checkbox" })[p.kind] || p.kind, min: p.min, max: p.max, step: p.step });
   input.setAttribute("aria-label", p.label || id);
   input.value = p.value;
@@ -244,7 +252,8 @@ function table(block, ctx) {
     const cells = rows.slice(page * perPage, (page + 1) * perPage).map(({ cells, index }) =>
       el("tr", {}, cells.map((v, col) => {
         const td = el("td", { "data-row": index, "data-col": col, class: typeof v === "number" ? "numeric" : "" },
-          typeof v === "number" ? formatted(v, Object.hasOwn(p.formats, p.columns[col]) ? p.formats[p.columns[col]] : "auto") : inline(String(v ?? "")));
+          typeof v === "number" ? formatted(v, Object.hasOwn(p.formats, p.columns[col]) ? p.formats[p.columns[col]] : "auto")
+            : ctx.privateValues ? String(v ?? "") : inline(String(v ?? "")));
         td.onclick = () => ctx.onPoint?.(block, { row: index, column: p.columns[col], value: v });
         return td;
       })));
@@ -270,13 +279,27 @@ function table(block, ctx) {
   return container;
 }
 
-function body(block, ctx) {
+function body(block, ctx, original) {
   const { id, type, props: p } = block;
   const error = ctx.model.errors[id];
-  if (error) return el("div", { class: "cv-error" }, el("strong", { text: p.label || p.title || id }), el("span", { text: error }));
+  const warning = error && el("div", { class: "cv-error" }, el("strong", { text: p.label || p.title || id }), el("span", { text: error }));
   if (type === "group") return el("div", { class: "cv-section" },
+    warning,
     p.title && el("h2", { class: "cv-section-title", text: p.title }),
     el("div", { class: "cv-grid cv-" + p.layout, "data-group": id }));
+  if (warning) return warning;
+  if (p.live || p.run) {
+    if (ctx.connection) return ctx.connection(block,ctx,()=>table(block,ctx));
+    return el("div",{class:"cv-offline"},el("strong",{text:p.caption || p.label || "Browser data"}),
+      el("span",{text:"Disconnected · Requires Ternlet"}));
+  }
+  // Browser titles and website results must never turn into Markdown links.
+  if (ctx.privateValues && original.text !== p.text) {
+    if (type==="heading") return el("header",{class:"cv-heading"},p.eyebrow && el("div",{class:"cv-eyebrow",text:p.eyebrow}),el("h"+p.level,{text:p.text}));
+    if (type==="quote") return el("blockquote",{class:"cv-quote"},el("p",{text:p.text}),p.cite && el("cite",{text:p.cite}));
+    if (type==="callout") return el("aside",{class:"cv-callout "+p.tone},p.title && el("strong",{text:p.title}),el("div",{text:p.text}));
+    if (type==="text") return el("div",{class:"cv-text",text:p.text});
+  }
   if (type === "control") return control(block, ctx);
   if (type === "table") return table(block, ctx);
   if (["chart", "diagram", "timeline"].includes(type)) return visual(block, ctx);
@@ -337,7 +360,8 @@ export function renderDoc(page, styleEl, doc, options = {}) {
     let cursor = grid.firstElementChild;
     for (const b of children.get(parent) ?? []) {
       const props = model.resolved[b.id] ?? b.props;
-      const key = JSON.stringify([b.type, props, model.errors[b.id], controls.get(props.target), model.tables[b.id]?.indices]);
+      const key = JSON.stringify([b.type, props, model.errors[b.id], controls.get(props.target), model.tables[b.id]?.indices,
+        ctx.privateValues, (props.live || props.run) && ctx.connectionKey?.(b)]);
       const n = old.get(b.id) ?? el("section", { "data-id": b.id });
       nodes.set(b.id, n);
       const tableOwner = b.type === "table" ? ctx.tables : null;
@@ -346,10 +370,12 @@ export function renderDoc(page, styleEl, doc, options = {}) {
         n.dataset.type = b.type;
         n._tableOwner = tableOwner;
         n._bodyKey = key;
-        n.replaceChildren(body({ ...b, props }, ctx));
-        if (active) n.querySelector("input,select")?.focus({ preventScroll: true });
+        n.replaceChildren(body({ ...b, props }, ctx, b.props));
+        if (active) (n.querySelector("input[type=radio]:checked")??n.querySelector("input,select"))?.focus({ preventScroll: true });
       }
       styleBlock(n, b);
+      n.classList.toggle("cv-hidden",!ctx.editable && (model.hidden.has(b.id) ||
+        (props.live?.view==="source" && props.live.source!=="website" && ctx.privateValues && !model.errors[b.id])));
       if (ctx.editable) {
         n.tabIndex = -1;
         n.setAttribute("aria-label", b.type + " " + blockSummary({...b,props}));

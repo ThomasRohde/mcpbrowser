@@ -5,6 +5,11 @@ export const $ = (selector, root = document) => root.querySelector(selector);
 export const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 
 const icons = {
+  connect: "M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0ZM12 18v4",
+  install: "M3 4h18v16H3ZM3 9h18M12 12v5m-2.5-2.5h5",
+  pin: "m14 3 7 7-3 1-4 5-2 2-6-6 2-2 5-4Z M9 15l-6 6",
+  refresh: "M4 10a8 8 0 0 1 14-4l2 3m0-5v5h-5M20 14a8 8 0 0 1-14 4l-2-3m0 5v-5h5",
+  star: "m12 3 2.8 5.9 6.5 1-4.7 4.5 1.1 6.5-5.7-3-5.7 3 1.1-6.5-4.7-4.5 6.5-1Z",
   home: "M3 10 12 3l9 7v11h-7v-7h-4v7H3z",
   expand: "M6 18 18 6M6 6h12v12",
   import: "M12 3v12m-5-5 5 5 5-5M4 14v6h16v-6",

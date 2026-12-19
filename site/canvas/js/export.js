@@ -38,7 +38,7 @@ async function load(path) {
   return response;
 }
 
-const modules = ["render.js", "model.js", "calc.js", "visuals.js"];
+const modules = ["render.js", "model.js", "calc.js", "visuals.js", "connections.js"];
 const fonts = ["instrument-sans", "newsreader"];
 
 // data: modules don't have a directory. Map the shared modules to bare
@@ -92,6 +92,8 @@ function read(doc, renderDoc) {
     return result;
   }
   const { nodes } = draw();
+  if (doc.blocks.some(b=>b.props.preference || b.props.run || b.props.live))
+    byId("reader-offline").hidden=false;
   document.body.style.backgroundColor = getComputedStyle(page).backgroundColor;
   const roots = doc.blocks.filter(b => !b.parent);
   const frames = roots.filter(b => b.type === "group" && b.props.frame).map(b => nodes.get(b.id));
@@ -144,6 +146,7 @@ function read(doc, renderDoc) {
 const readerStyles = `
 body { margin: 0; font: 14px/1.4 "Instrument Sans", system-ui, sans-serif; }
 #reader-status { padding: 1em; background: #fcf1d0; color: #382f1a; text-align: center; }
+#reader-offline { padding: .8em; background: #edf2f8; color: #2e465d; text-align: center; }
 @media screen {
   .has-frames { padding-bottom: 82px; }
   #page.guided {
@@ -230,6 +233,7 @@ export async function exportHtml(doc) {
 </head>
 <body>
 <div id="reader-status" role="status">Open this interactive document in a current browser with JavaScript enabled.</div>
+<div id="reader-offline" hidden>Disconnected copy · Browser data and actions require Ternlet. Controls use saved defaults.</div>
 <main id="page"></main>
 <nav id="reader-nav" aria-label="Presentation" hidden>
 <button id="previous" title="Previous frame (←)" aria-label="Previous frame">${arrow("M11 4 6 9l5 5")}</button>

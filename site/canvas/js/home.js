@@ -5,6 +5,8 @@ import { fromExport } from "./model.js";
 import { calculate } from "./calc.js";
 import { gallery, pickFile } from "./library.js";
 import { GALLERY } from "./gallery.js";
+import { APPS } from "./examples/apps.js";
+import { native } from "./runtime.js";
 
 function introduction(ui) {
   const part = (title, text) => el("section", {}, el("h3",{text:title}),el("p",{text}));
@@ -79,11 +81,25 @@ export function home(ui) {
           button("plus","New canvas","new","New canvas","primary"),
           button("import","Import canvas JSON",()=>pickFile(ui,"canvas"),"Import JSON"))),
       liveExample(ui,featured)),
-    examples,
+    ...[native && browserApps(ui),examples,!native && browserApps(ui)].filter(Boolean),
     el("footer",{class:"home-browser"},
       el("img",{src:"mark.svg",alt:"",width:48,height:48}),
       el("div",{},el("h2",{text:"Ternlet for Windows"}),
         el("p",{text:"In v1.15.0, your agent can keep working on one tab while you browse another."})),
       el("a",{href:"https://github.com/ThomasRohde/ternlet/releases/latest",target:"_blank",rel:"noopener noreferrer"},
         "Windows downloads",icon("expand",16))));
+}
+
+function browserApps(ui) {
+  return el("section",{class:"home-apps","aria-labelledby":"app-collection"},
+    el("div",{class:"home-section-title"},
+      el("h2",{id:"app-collection",text:"Make Ternlet yours"}),
+      native ? button("install","Manage apps","manage","Manage apps") :
+        el("p",{text:"Explore editable designs. Live connections require Ternlet’s built-in Canvas."})),
+    el("div",{class:"app-collection"},APPS.map(app=>{
+      const card=button(null,app.title,()=>ui.s.create(null,app),"","app-example");
+      card.append(el("span",{class:"app-symbol",style:"color:"+app.theme.accent+";background:"+app.theme.background},icon(app.icon,23)),
+        el("span",{},el("strong",{text:app.title}),el("small",{text:app.description})));
+      return card;
+    })));
 }

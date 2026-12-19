@@ -31,7 +31,7 @@ function checkKeys(input, known, label) {
 function changeBlock(tx, a, cur) {
   const type = a.type ?? cur?.type;
   if (!Object.hasOwn(BLOCK_TYPES, type)) throw Error("Unknown type '" + type + "'. Call canvas_guide.");
-  checkKeys(a.props, { ...BLOCK_TYPES[type].props, literal: "" }, type);
+  checkKeys(a.props, { ...BLOCK_TYPES[type].props, literal: "", when:"" }, type);
   checkKeys(a.style ?? {}, STYLE_DOC, "style");
   if (a.span != null && (!Number.isInteger(a.span) || a.span < 1 || a.span > 12)) throw Error("Width span must be an integer from 1 to 12.");
   const props = a.replaceProps || type !== cur?.type ? { ...a.props } : { ...cur.props, ...a.props };
@@ -103,7 +103,7 @@ function run(tx, a, actor) {
     case "update": return changeBlock(tx, a, blockAt(doc, a.id));
     case "cells": {
       const current = blockAt(doc,a.id);
-      if (current.type !== "table" || current.props.source) throw Error("Edit a source table. Linked views and calculated columns are read-only.");
+      if (current.type !== "table" || current.props.source || current.props.live) throw Error("Edit a source table. Linked views and calculated columns are read-only.");
       if (!Array.isArray(a.cells) || !a.cells.length || a.cells.length>10000) throw Error("Send 1–10,000 cell edits.");
       const {columns} = current.props;
       const rows = clone(current.props.rows);

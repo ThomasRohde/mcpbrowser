@@ -1,9 +1,10 @@
 // Small public surface. Context and guide are intentionally cheap. Larger
 // results (data, layout, history diffs, full files) are requested explicitly.
 import { BLOCK_TYPES, STYLE_DOC, THEME_DOC, blockSummary, toExport } from "./model.js";
+import { CONNECTION_GUIDE } from "./connections.js";
 import { changeDiff, diffContent } from "./commands.js";
 import { FORMULA_HELP } from "./calc.js";
-import { GALLERY } from "./gallery.js";
+import { EXAMPLES as GALLERY } from "./gallery.js";
 
 const string = description => ({ type: "string", description });
 const choice = (...values) => ({ type: "string", enum: values });
@@ -38,6 +39,7 @@ const sample = [
 function guide({ types, topic = "start" }) {
   if (types?.length && topic !== "start") return { ...guide({topic}), ...guide({types}) };
   if (topic === "formulas") return FORMULA_HELP;
+  if (topic === "connections") return CONNECTION_GUIDE;
   if (topic === "layout") return {
     style: STYLE_DOC, theme: THEME_DOC,
     grid: "Blocks flow on 12 columns, collapse on narrow screens. Add a group and set parent on children. A top-level group with frame:true becomes a slide.",
@@ -46,7 +48,7 @@ function guide({ types, topic = "start" }) {
     example: [{action:"theme",value:{ accent:"#2856d4" }},{action:"add",type:"group",id:"scene",props:{layout:"board"}},{...sample[0],parent:"scene",box:{x:1,y:0,h:5}}],
   };
   if (topic === "examples") return { examples: GALLERY.map(({id,title,description}) => ({ id,title,description })) };
-  if (topic !== "start") throw Error("Choose start, formulas, layout or examples.");
+  if (topic !== "start") throw Error("Choose start, connections, formulas, layout or examples.");
   if (types?.length) return Object.fromEntries(types.map(k => {
     if (!Object.hasOwn(BLOCK_TYPES,k)) throw Error("Unknown type " + k);
     const {summary, props, example} = BLOCK_TYPES[k];
@@ -54,9 +56,9 @@ function guide({ types, topic = "start" }) {
   }));
   return {
     workflow: "Start with canvas_context. Inspect selected ids or nearby elements. Send canvas_edit with revision, mode and operations. Use validate for a dry run, propose for human review, apply for direct work. Read fresh context after conflicts.",
-    types: Object.keys(BLOCK_TYPES), topics: ["formulas","layout","examples"],
+    types: Object.keys(BLOCK_TYPES), topics: ["formulas","layout","examples","connections"],
     validation: "Use observe:[id,...] in validate mode to test inputs without writing. valid requires a valid batch and zero formula errors. Check structureValid, formulaErrorCount and errors. Invalid batches return up to 20 issues with zero-based operation and cell indices.",
-    navigation: "Use canvas_scroll with id, y or by to reveal content without selecting. Use canvas_select with ids for editor selection. Capture the visible area with the host's screenshot tool.",
+    navigation: "Use canvas_scroll with id, y or by to reveal content without selecting. Use canvas_select with ids for editor selection. The built-in Canvas blocks page capture. Use canvas_inspect for authored values.",
     proposals: "Keep the proposal id and private withdrawToken from canvas_edit to withdraw your pending proposal. Only the human can approve or reject it.",
     cells: "Patch a source table without resending rows, e.g. {action:'cells',id:'orders',cells:[{row:0,column:'Units',value:42}]}. Read original zero-based indices from inspect data.",
     history: "Use seq values returned for the open canvas. Numbers are shared and may have gaps. In a diff use row for a zero-based cells patch. The human label 'Row 3' means row:2.",
@@ -72,6 +74,7 @@ function bounds(node) {
 
 function viewport(ui) {
   const area = bounds(ui.stage);
+  if (ui.runtime?.active) return {...area,zoom:ui.mode==="present"?1:ui.zoom,privateLayout:true};
   const visible = [];
   for (const [id, n] of ui.nodes) {
     const b = bounds(n);
@@ -95,6 +98,7 @@ function scrollCanvas(ui, a) {
     if (!node) throw Error("Unknown element. Read canvas_inspect for ids.");
     if (align !== undefined && !["start","center","end","nearest"].includes(align))
       throw Error("Align to start, center, end or nearest.");
+    if (ui.runtime?.active && ui.mode!=="edit") throw Error("Return to the editor to navigate a connected document.");
     ui.revealFrame(node);
     if (!node.getClientRects().length) throw Error("That element is hidden.");
     const block = align ?? (node.getBoundingClientRect().height > ui.stage.clientHeight ? "start" : "center");
@@ -106,7 +110,7 @@ function scrollCanvas(ui, a) {
     const stage = ui.stage;
     stage.scrollTop = Math.max(0, Math.min(stage.scrollHeight, y ?? (stage.scrollTop + by)));
   }
-  return { revision:ui.s.revision, viewport:viewport(ui), ...(node && { id, bounds:bounds(node) }) };
+  return { revision:ui.s.revision, viewport:viewport(ui), ...(node && { id,...(!ui.runtime?.active && {bounds:bounds(node)}) }) };
 }
 
 function selectCanvas(ui, {ids, reveal = true, openEditor = false}) {
@@ -191,6 +195,7 @@ function inspect(ui, a) {
   const items = matches.slice(start, start + Math.max(1, Math.min(100,a.limit || 30))).map(b => {
     const entry = { id:b.id, type:b.type, parent:b.parent, span:b.span, box:b.box, summary:blockSummary(b) };
     if (m.errors[b.id]) entry.error = m.errors[b.id];
+    if (b.props.live || b.props.run || b.props.preference) entry.connection = ui.runtime?.status(b.id) ?? "disconnected";
     if (Object.hasOwn(m.values,b.id)) {
       const value = m.values[b.id];
       entry.value = !fields.has("model") && typeof value === "string" && value.length > 400 ? value.slice(0,399)+"…" : value;
@@ -216,7 +221,7 @@ function inspect(ui, a) {
       entry.usedBy = doc.blocks.filter(x => m.deps[x.id]?.includes(b.id)).map(x => x.id);
       if (b.props.target) entry.controls = b.props.target;
     }
-    if (fields.has("geometry")) entry.bounds = layout(ui,b);
+    if (fields.has("geometry") && !ui.runtime?.active) entry.bounds = layout(ui,b);
     if (fields.has("notes")) entry.notes = doc.threads.filter(t => t.target === b.id).map(withReplies);
     return entry;
   });
@@ -259,8 +264,8 @@ export function buildTools(ui, ready) {
   return [
     tool("canvas_context", "Start here. Read the current revision, selection, text highlight, chart point, board region, viewport, notes, proposals and recent work.", {}, [], true,
       () => s.run(async () => context(ui, await s.history(5)))),
-    tool("canvas_guide", "Discover block props and examples by types, formula functions, layout, or gallery examples. Omit arguments for a quick start.",
-      { types:strings("Block names, e.g. control and stat"), topic:choice("start","layout","formulas","examples") }, [], true, guide),
+    tool("canvas_guide", "Discover block props, formulas, layout, gallery examples and browser connections. Omit arguments for a quick start.",
+      { types:strings("Block names, e.g. control and stat"), topic:choice("start","layout","formulas","examples","connections") }, [], true, guide),
     tool("canvas_scroll", "Move the visible canvas to an element id (including its slide), absolute y or signed by offset in pixels. Returns the new viewport. Keeps selection and content intact.",
       { id:string("Element to reveal"), align:choice("start","center","end","nearest"), y:integer("Scroll position, 0 for top"),
         by:{type:"integer",description:"Pixel distance, negative for up"} }, [], false, a => s.run(() => scrollCanvas(ui,a))),
@@ -268,7 +273,7 @@ export function buildTools(ui, ready) {
       {ids:strings("Up to 50 distinct element ids"),reveal:{type:"boolean",description:"Scroll to the last element, default true"},
         openEditor:{type:"boolean",description:"Explicitly leave Present or Focus to select. Default false."}},
       ["ids"],false,a=>s.run(()=>selectCanvas(ui,a))),
-    tool("canvas_inspect", "Read a compact outline with current figure and control values, search content and notes, or filter by ids, type, parent or relationships. Include optional detail layers. Bounds in viewport pixels.",
+    tool("canvas_inspect", "Read authored values and connection status, search content and notes, or filter by ids, type, parent or relationships. Live results and runtime inputs stay private. Bounds, when available, are in viewport pixels.",
       { ids:strings("Focus on these ids"), query:string("All words, case insensitive"), type:string("Block type"), parent:string("Group id or empty root"), related:string("Element id for inputs, dependents and groups"),
         include:{type:"array",items:choice("props","data","model","notes","geometry")}, offset:integer("Element offset"),limit:integer("1–100 elements",1),row:integer("Visible table row offset for data, 50 at a time") },
       [], true, a => s.run(()=>inspect(ui,a))),

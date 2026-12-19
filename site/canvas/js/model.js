@@ -3,6 +3,7 @@
 // the page, so the renderer only ever sees clean, typed data.
 
 import { VISUAL_TYPES } from "./visuals.js";
+import { liveTable, normalizeRun, validateConnections, PREFERENCES, CHOICES } from "./connections.js";
 
 export const ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
 
@@ -118,10 +119,26 @@ export const BLOCK_TYPES = {
     normalize: (p) => {
       const kind = oneOf(p.kind, ["slider", "number", "select", "toggle", "date"], "slider", "kind");
       const out = { label: str(p.label), kind, unit: str(p.unit) };
+      if (p.preference) {
+        out.preference = oneOf(p.preference,PREFERENCES,"","preference");
+        const type = ["themePreset","searchEngine"].includes(p.preference) ? "select" : "toggle";
+        if (kind!==type) throw Error("Use a "+type+" for "+p.preference+".");
+      }
       if (kind === "select") {
         out.options = strArr(p.options, "options");
+        if (out.preference && out.options.some(v=>!CHOICES[out.preference].includes(v)))
+          throw Error("Use supported options for "+out.preference+".");
         out.value = str(p.value, out.options[0]);
         if (!out.options.length || !out.options.includes(out.value)) throw Error("Choose a value from the list of options.");
+        if (p.swatches) {
+          if (!Array.isArray(p.swatches) || p.swatches.length!==out.options.length || p.swatches.length>24)
+            throw Error("Supply one color per option for up to 24 choices.");
+          out.swatches=p.swatches.map(v=>color(required(v,"swatch"),"swatch"));
+        }
+        if (p.labels) {
+          out.labels=strArr(p.labels,"labels");
+          if (out.labels.length!==out.options.length) throw Error("Supply one display label per option.");
+        }
       } else if (kind === "toggle") {
         if (p.value != null && ![true, false, "true", "false"].includes(p.value)) throw Error("Toggle value must be boolean.");
         out.value = bool(p.value);
@@ -193,6 +210,7 @@ export const BLOCK_TYPES = {
         computed: (p.computed ?? []).map(c => ({ name: required(c.name, "name"), formula: required(c.formula, "formula") })),
         caption: str(p.caption),
         striped: bool(p.striped, true),
+        ...(p.live && liveTable(p)),
       };
     },
   },
@@ -266,12 +284,12 @@ export const BLOCK_TYPES = {
     normalize: (p) => ({ code: str(p.code), language: str(p.language) }),
   },
   button: {
-    summary: "Link styled as a button. Opens in a new tab.",
+    summary: "Link or Ternlet action. Use href or run.",
     props: { label: "string (required)", href: "https:// URL (required)", variant: "primary | secondary" },
     example: { label: "Read more", href: "https://example.com", variant: "primary" },
     normalize: (p) => ({
       label: required(p.label, "label"),
-      href: safeUrl(required(p.href, "href"), { name: "href" }),
+      ...(p.run ? {run:normalizeRun(p.run)} : {href:safeUrl(required(p.href, "href"), { name: "href" })}),
       variant: oneOf(p.variant, ["primary", "secondary"], "primary", "variant"),
     }),
   },
@@ -298,6 +316,12 @@ export const BLOCK_TYPES = {
     normalize: (p) => ({ height: int(p.height, 32, 8, 400, "height") }),
   },
 };
+
+BLOCK_TYPES.table.props.live = "Browser source and row actions. See canvas_guide topic connections.";
+BLOCK_TYPES.button.props.run = "Browser action instead of href. See canvas_guide topic connections.";
+BLOCK_TYPES.control.props.preference = PREFERENCES.join(" | ");
+BLOCK_TYPES.control.props.swatches = "Select only. One CSS color per option for up to 24 choices.";
+BLOCK_TYPES.control.props.labels = "Select only. Optional display labels, one per option.";
 
 export const STYLE_DOC = {
   size: "text size in px (10–120)", weight: "100–900", font: "sans | serif | mono | rounded",
@@ -341,7 +365,8 @@ export function normalizeBlock(input) {
     type: input.type,
     parent: str(input.parent),
     ...(input.box && { box: normalizeBox(input.box) }),
-    props: { ...def.normalize(props), ...(props.literal === true ? { literal: true } : {}) },
+    props: { ...def.normalize(props), ...(props.literal === true ? { literal: true } : {}),
+      ...(props.when ? {when:required(props.when,"when")} : {}) },
     span: int(input.span, 12, 1, 12, "span"),
     style: normalizeStyle(input.style),
   };
@@ -714,6 +739,7 @@ export function validateTree(doc, report = message => { throw Error(message); })
   if (doc.blocks.length > 2000) throw Error("Use up to 2,000 elements per document.");
   const byId = new Map(doc.blocks.map(b => [b.id, b]));
   if (byId.size !== doc.blocks.length) throw Error("Every element needs a unique id.");
+  validateConnections(doc,byId,report);
   if (new Set(doc.threads.map(t => t.id)).size !== doc.threads.length) throw Error("Duplicate note id.");
   let cells = 0;
   for (const block of doc.blocks) {

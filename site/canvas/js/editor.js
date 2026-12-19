@@ -101,6 +101,7 @@ function select(ui, ids, { reveal = false, focus = false, keepPoint = false } = 
 }
 
 function textSelection(ui) {
+  if (ui.runtime?.active) return null;
   if (ui.inline) {
     const { input, id, key } = ui.inline;
     if (input.value !== ui.inline.value) return null;
@@ -146,6 +147,7 @@ function beginInline(ui, cell, replaceText) {
   let original;
   if (cell && b.type === "table") {
     const row = Number(cell.dataset.row), col = Number(cell.dataset.col);
+    if (b.props.live) return ui.openPanel("inspect");
     if (b.props.source || col >= b.props.columns.length) return toast("Edit this cell in its source table or computed column.");
     original = b.props.rows[row][col];
     key = "rows";

@@ -8,10 +8,15 @@ import { bindEditing, positionTools } from "./editor.js";
 import { bindPanels } from "./panels.js";
 import { exportMenu, files, gallery, help, palette, pickFile, welcome } from "./library.js";
 import { buildTools, registerTools } from "./tools.js";
-import { GALLERY } from "./gallery.js";
+import { EXAMPLES } from "./gallery.js";
 import { home } from "./home.js";
+import { calculate } from "./calc.js";
+import { native, Runtime } from "./runtime.js";
+import { liveOptions } from "./live-view.js";
+import { connections, install, manage, runApp, notice } from "./placements.js";
 
-const s = new Session();
+const slot=native && new URLSearchParams(location.hash.slice(1)).get("app");
+const s = slot?null:new Session();
 const stage = $("#stage"), page = $("#page"), title = $("#title");
 const ui = {
   s, stage, page, nodes:new Map(), selection:new Set(), focused:null, mode:"edit",
@@ -19,6 +24,12 @@ const ui = {
   preview:null, tables:Object.create(null), host:null, tools:[], frame:0,
   formDrafts:new Map(), noteDrafts:new Map(),
 };
+if (s) ui.runtime=new Runtime(preserve=>{
+  if (!s.doc || ui.preview || s.atHome) return;
+  paint(s.doc,preserve);
+  if (ui.mode==="edit") ui.select([...ui.selection],{keepPoint:true});
+  sync();
+});
 
 function saveStatus() {
   const status = $("#save");
@@ -33,6 +44,8 @@ function setupChrome() {
     button("agent","Agent access","agent","WebMCP","host"),
     button("history","History and proposals","history"),
     button("note","Notes","notes"),
+    button("connect","Connections","connections"),
+    ...(native?[button("install","Install Canvas","install","Install")]:[]),
     sep(),button("present","Presentation (Ctrl+Enter)","present","Present"),
     button("export","Export","export","Export","primary"),button("more","More commands","palette"));
   $("#dock").append(
@@ -58,6 +71,8 @@ function sync() {
   btn.undo.disabled = !d.undo.length;
   btn.redo.disabled = !d.redo.length;
   btn.present.disabled = !d.blocks.length;
+  btn.connections.classList.toggle("connected",ui.runtime.connected);
+  btn.connections.title=ui.runtime.connected?"Connected to Ternlet":"Connections";
   for (const k of ["history","notes","agent","inspect","layers"]) btn[k].classList.toggle("active",ui.panel === k);
   const pending = s.pending.length;
   let review = $("#pending");
@@ -131,11 +146,13 @@ function renderPins() {
 }
 
 function trial(id, props) {
+  if (!ui.preview && ui.runtime.temporaryInputs) return ui.runtime.change(id,props.value,id);
   const doc = ui.preview?.draft || s.doc;
   const draft = { ...doc, blocks:doc.blocks.map(b=>b.id===id?{...b,props:{...b.props,...props}}:b) };
   paint(draft,id);
 }
 function inputChanged(id,props) {
+  if (!ui.preview && ui.runtime.temporaryInputs) return ui.runtime.change(id,props.value);
   if (ui.preview) {
     Object.assign(blockAt(ui.preview.draft,id).props,props);
     return paint(ui.preview.draft);
@@ -147,18 +164,23 @@ function inputChanged(id,props) {
   });
 }
 function paint(doc,preserve) {
-  const view = renderDoc(page,$("#custom"),doc,{
+  const runtime=ui.runtime;
+  const presented=ui.preview?doc:runtime.project(doc);
+  const view = renderDoc(page,$("#custom"),presented,{
+    ...(!ui.preview && liveOptions(runtime)),
     editable:ui.mode==="edit" && !ui.preview, tables:ui.preview?.tables ?? ui.tables, preserve:preserve || ui.inline?.id,
     onInput:trial, onChange:inputChanged, onError:toast,
     onPoint:(b,detail)=>{
-      if (ui.mode !== "edit" || ui.preview) return;
+      if (ui.mode !== "edit" || ui.preview || runtime.active) return;
       ui.select([b.id]);
       ui.point = { ...detail, id:b.id };
     },
   });
   ui.nodes = view.nodes;
-  ui.model = view.model;
-  if (doc === s.doc) ui.committed = view.model;
+  ui.model = presented===doc?view.model:calculate(doc);
+  if (doc === s.doc) ui.committed = ui.model;
+  if (ui.preview) $("#connectionNotice").hidden=true;
+  else notice(runtime,()=>connections(ui));
   if (ui.mode === "present") applyFrame();
 }
 
@@ -198,6 +220,8 @@ function render(event = {}) {
 }
 
 function onChange(event) {
+  ui.runtime.bind(s.doc);
+  if (ui.runtime.active) ui.point=ui.highlight=null;
   // An agent can turn the unsaved starting revision into a document with
   // a first edit, proposal or snapshot, without issuing canvas_create.
   const leavingHome = ui.mode === "home" && !s.atHome;
@@ -366,6 +390,7 @@ function command(k) {
     if (ui.preview && !["accept","reject","dismiss","proposals"].includes(k)) return toast("Close the preview to edit the page.");
     const actions = {
       ...ui.editActions,
+      connections:()=>connections(ui), install:()=>install(ui), manage:()=>native && manage(ui),
       insert:()=>{ui.append=false; palette(ui,true);}, append:()=>{ui.append=true; palette(ui,true);},
       palette:()=>palette(ui,false),new:()=>s.create(),files:()=>files(ui),gallery:()=>{
         const d = modal("Examples");
@@ -461,7 +486,8 @@ function wire() {
 
 async function openLink(initial) {
   const params = new URLSearchParams(location.hash.slice(1));
-  const example = GALLERY.find(g=>g.id === params.get("example"));
+  if (!initial && native && params.has("app")) return location.reload();
+  const example = EXAMPLES.find(g=>g.id === params.get("example"));
   const id = params.get("doc");
   if (!initial && !params.has("example") && !id && location.hash && location.hash !== "#home") return;
   if (!initial) await ui.finish();
@@ -469,7 +495,10 @@ async function openLink(initial) {
     if (example) await s.create(null,example);
     else if (params.has("example")) throw Error("Unknown example.");
     else if (id) await s.open(id);
-    else await s.start();
+    else {
+      await s.start();
+      if (native && params.has("manage")) await manage(ui);
+    }
   } catch (error) {
     if (!s.doc || s.atHome) await s.start();
     else history.replaceState(null,"","#doc="+encodeURIComponent(s.doc.id));
@@ -501,7 +530,7 @@ async function boot() {
   await ready;
 }
 
-boot().catch(err=>{
+(slot?runApp(slot):boot()).catch(err=>{
   console.error(err);
   $("#save").textContent = "Could not open";
   toast(err);

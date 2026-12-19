@@ -3,6 +3,7 @@ import { BLOCK_TYPES, toExport } from "./model.js";
 import { parseData } from "./calc.js";
 import { GALLERY } from "./gallery.js";
 import { download, exportHtml, fileName } from "./export.js";
+import { native } from "./runtime.js";
 
 export function gallery(ui, close = ()=>{}, examples = GALLERY) {
   return el("div", {class:"gallery"}, examples.map(g => {
@@ -47,7 +48,8 @@ export async function files(ui) {
     row(button("copy","Make a copy",async()=>{await ui.s.create(null,{...active,title:active.title+" copy"});d.close();},"Make a copy"),
       button("trash","Delete canvas",async()=>{
         const rev = active.id + ":" + active.updatedAt;
-        if (await confirmAction("Permanently remove “"+active.title+"”, its history, snapshots and proposals from this browser?","Delete canvas")) {
+        const note=native?" Installed copies and grants will remain in Canvas apps. Remove or revoke them separately.":"";
+        if (await confirmAction("Permanently remove “"+active.title+"”, its history, snapshots and proposals from this browser?"+note,"Delete canvas")) {
           await ui.s.remove(rev); d.close();
         }
       },"Delete canvas","danger")));
@@ -132,6 +134,8 @@ export function palette(ui, insert) {
     ...order.map(k=>[k==="stat"?"Metric · KPI":k==="group"?"Section · group":k[0].toUpperCase()+k.slice(1),()=>ui.insert(k),k,"",BLOCK_TYPES[k].summary]),
     ["Spatial board",()=>ui.insert("group",{props:{layout:"board",title:"Storyboard"}}),"board"],
     ...actions.filter(a=>!insert || ["image-file","data","draw"].includes(a[1])),
+    ...(!insert?[["Connections","connections","connect"]]:[]),
+    ...(!insert && ui.toolsButtons.install?[["Install Canvas","install","install"],["Manage Canvas apps","manage","gallery"]]:[]),
   ];
   let index = 0;
   let visible = [];

@@ -474,7 +474,7 @@ function interpolate(text, env) {
 export function calculate(doc) {
   const blocks = new Map(doc.blocks.map((b) => [b.id, b]));
   const [values, errors, deps, resolved, tables] = Array.from({ length: 5 }, () => Object.create(null));
-  const path = [], trends = [];
+  const path = [], trends = [], conditions = [];
   let budget = 4000000;
   function read(id) {
     const block = blocks.get(id);
@@ -528,6 +528,7 @@ export function calculate(doc) {
         props = { ...p, columns: table.columns, rows: table.rows, formats };
       } else if (type === "chart") props = chartData(p, env);
       else if (TEXT_TYPES.has(type) && !p.literal) props.text = interpolate(p.text, env);
+      if (p.when) conditions.push({id,env,when:p.when});
       resolved[id] = props;
     } catch (error) {
       errors[id] = String(error.message).slice(0, 320);
@@ -557,7 +558,16 @@ export function calculate(doc) {
     deps[id] = [...env.deps];
   }
   Object.assign(errors,trendErrors);
-  return { values, errors, deps, resolved, tables };
+  const hidden = new Set();
+  for (const {id,env,when} of conditions) {
+    try {
+      if (!when.startsWith("=")) fail("Visibility requires a formula starting with =.");
+      if (!formulaValue(when,env)) hidden.add(id);
+      env.deps.delete(id);
+      deps[id] = [...env.deps];
+    } catch (error) { errors[id] = ("Visibility: " + error.message).slice(0,320); }
+  }
+  return { values, errors, deps, resolved, tables, hidden };
 }
 
 
@@ -586,6 +596,12 @@ export function remapProps(type, props, idMap, sourceColumns = []) {
     return prefix + formula;
   }
   const value = (v) => typeof v === "string" && v.startsWith("=") ? rewrite(v) : v;
+  if (p.when) p.when=value(p.when);
+  for (const spec of [p.run,p.live,p.live?.run,p.live?.extra]) {
+    for (const binding of Object.values(spec?.params??{})) {
+      if (binding?.control) binding.control=rename(binding.control);
+    }
+  }
   if (type === "stat" && !p.literal) p.value = value(p.value);
   if (type === "stat" && p.trend) p.trend = value(p.trend);
   if (TEXT_TYPES.has(type) && !p.literal && p.text) p.text = p.text.replace(INLINE, (_, expr) => "{{" + rewrite(expr) + "}}");
