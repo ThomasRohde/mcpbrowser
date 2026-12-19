@@ -101,7 +101,7 @@ use crate::storage::{
     SavedSession, SavedTab, SiteSkillStore, SiteToolMode,
 };
 use crate::theme as app_theme;
-use crate::updater::{self, ReleaseInfo, UpdateEvent};
+use crate::updater::{self, ReleaseInfo, UpdateAction, UpdateEvent};
 use crate::url_suggest::{self, InlineCompletion, UrlSuggestion};
 use crate::webview_element::WebViewViewport;
 
@@ -858,6 +858,13 @@ fn interrupt_pending_cards(entries: &mut [ChatEntry]) -> bool {
     changed
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdatePlacement {
+    TitleBar,
+    Banner,
+    Settings,
+}
+
 pub struct BrowserApp {
     canvas: canvas::CanvasHost,
     playground_url: String,
@@ -1230,6 +1237,7 @@ impl BrowserApp {
                 InputEvent::PressEnter { .. } => {
                     let raw = state.read(cx).value().to_string();
                     let target = this.omnibox.submit_target(&raw);
+                    this.root_focus.focus(window, cx);
                     this.navigate_active_to(&target, window, cx);
                 }
                 InputEvent::Change => this.on_url_input_changed(window, cx),
@@ -1240,7 +1248,9 @@ impl BrowserApp {
                         this.reset_address_for_active_tab(window, cx);
                     }
                 }
-                InputEvent::Focus => {}
+                InputEvent::Focus => {
+                    state.update(cx, |input, cx| input.select_all(window, cx));
+                }
             }
         });
         let url_edits_sub = cx.subscribe_in(
@@ -1783,16 +1793,42 @@ impl BrowserApp {
         cx.notify();
     }
 
-    fn install_downloaded_update(&mut self, cx: &mut Context<Self>) {
-        let Some((rel, path, _)) = self.downloaded_update.clone() else {
+    fn update_action(&self, release: &ReleaseInfo) -> UpdateAction {
+        release.action(self.downloaded_update.as_ref(), self.update_downloading)
+    }
+
+    fn run_update_action(
+        &mut self,
+        tag: &str,
+        action: &UpdateAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A check or download may finish between drawing the button and clicking it.
+        // Never turn a click on Download into permission to run an installer.
+        let Some(release) = self.available_update.as_ref() else { return };
+        if release.tag_name != tag || self.update_action(release) != *action {
+            self.set_status_toast("The update changed. Review the current offer and try again.", true, cx);
             return;
-        };
-        match updater::launch_installer(&path) {
+        }
+        match action {
+            UpdateAction::Download => {
+                self.update_banner_dismissed = false;
+                self.start_update_download(release.clone(), cx);
+            }
+            UpdateAction::Downloading => {}
+            UpdateAction::ReleaseNotes => self.open_new_tab(release.html_url.clone(), window, cx),
+            UpdateAction::Install { path, .. } => self.install_downloaded_update(tag, path, cx),
+        }
+    }
+
+    fn install_downloaded_update(&mut self, tag: &str, path: &std::path::Path, cx: &mut Context<Self>) {
+        match updater::launch_installer(path) {
             Ok(()) => {
                 self.save_session();
                 self.save_settings();
                 self.set_status_toast(
-                    format!("Launching Ternlet {} installer...", rel.tag_name),
+                    format!("Launching Ternlet {tag} installer..."),
                     false,
                     cx,
                 );
@@ -1852,13 +1888,8 @@ impl BrowserApp {
                         false,
                         cx,
                     );
-                    let already_downloaded = self
-                        .downloaded_update
-                        .as_ref()
-                        .is_some_and(|(r, p, _)| r.tag_name == release.tag_name && p.exists());
                     if self.settings.auto_update.auto_download
-                        && release.installer_url.is_some()
-                        && !already_downloaded
+                        && self.update_action(&release) == UpdateAction::Download
                     {
                         self.start_update_download(release, cx);
                     }
@@ -2948,7 +2979,9 @@ impl BrowserApp {
     }
 
     fn leave_tab_context(&mut self, next_private: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.start_search_input.read(cx).focus_handle(cx).contains_focused(window, cx) {
+        if self.start_search_input.read(cx).focus_handle(cx).contains_focused(window, cx)
+            || self.url_input.read(cx).focus_handle(cx).contains_focused(window, cx)
+        {
             self.root_focus.focus(window, cx);
         }
         if self.find_bar_open {
@@ -6866,6 +6899,14 @@ impl BrowserApp {
                     }
                 }
             }
+            HostEvent::WebViewFocused => {
+                // Clear only the logical address-bar focus. Win32 keyboard focus stays
+                // in the page, and the next click on the bar emits InputEvent::Focus.
+                if self.url_input.read(cx).focus_handle(cx).contains_focused(window, cx) {
+                    self.root_focus.focus(window, cx);
+                }
+                return;
+            }
             HostEvent::AcceleratorShortcut(shortcut) => {
                 self.handle_shortcut(shortcut, window, cx);
                 return;
@@ -7707,19 +7748,62 @@ impl BrowserApp {
 
     // --- Redesigned Chrome & UI ---
 
+    fn update_button(
+        tag: String,
+        action: UpdateAction,
+        placement: UpdatePlacement,
+        cx: &Context<Self>,
+    ) -> Button {
+        let surface = match placement {
+            UpdatePlacement::TitleBar => "titlebar",
+            UpdatePlacement::Banner => "banner",
+            UpdatePlacement::Settings => "settings",
+        };
+        let (operation, label, tooltip) = match &action {
+            UpdateAction::Install { .. } => {
+                let label = match placement {
+                    UpdatePlacement::TitleBar => format!("Install {tag}"),
+                    UpdatePlacement::Banner => "Install & Restart".to_string(),
+                    UpdatePlacement::Settings => format!("Install {tag} & Restart"),
+                };
+                ("install", label, "Install the update and restart Ternlet")
+            }
+            UpdateAction::Download => {
+                let label = if placement == UpdatePlacement::TitleBar {
+                    format!("Download {tag}")
+                } else {
+                    "Download Update".to_string()
+                };
+                ("download", label, "Download and verify the update")
+            }
+            UpdateAction::Downloading => ("busy", "Downloading...".to_string(), "Downloading the update"),
+            UpdateAction::ReleaseNotes => ("notes", format!("Release {tag}"), "Open release notes on GitHub"),
+        };
+        // A new action must not inherit the previous button's pressed state or tooltip.
+        Button::new(SharedString::from(format!("update-{surface}-{operation}-{tag}")))
+            .xsmall()
+            .primary()
+            .when(placement != UpdatePlacement::Banner, |button| button.icon(IconName::Download))
+            .label(label)
+            .tooltip(tooltip)
+            .disabled(action == UpdateAction::Downloading)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.run_update_action(&tag, &action, window, cx);
+            }))
+    }
+
     fn render_title_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let is_dark = self.settings.dark_mode;
         let app_logo = self.title_icon.clone();
         let profile_name = self.profile_name.clone();
-        let update_badge_tag = self
+        let update_badge = self
             .available_update
             .as_ref()
             .filter(|r| {
                 self.settings.auto_update.skipped_version.as_deref() != Some(r.tag_name.as_str())
             })
-            .map(|r| r.tag_name.clone());
-        let update_ready_to_install = self.downloaded_update.is_some();
+            .map(|r| (r.tag_name.clone(), self.update_action(r)));
 
         // Reveal selection after tab changes or resize, without undoing a user's
         // horizontal scroll on unrelated redraws (e.g. while an agent streams).
@@ -7968,23 +8052,8 @@ impl BrowserApp {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .when_some(update_badge_tag, |row, tag| {
-                            row.child(
-                                Button::new("titlebar-update-pill")
-                                    .xsmall()
-                                    .primary()
-                                    .icon(IconName::Download)
-                                    .label(if update_ready_to_install {
-                                        format!("Install {tag}")
-                                    } else {
-                                        format!("Update {tag}")
-                                    })
-                                    .tooltip("New Ternlet release available on GitHub")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.update_banner_dismissed = false;
-                                        this.open_settings_section(SettingsSection::Updates, cx);
-                                    })),
-                            )
+                        .when_some(update_badge, |row, (tag, action)| {
+                            row.child(Self::update_button(tag, action, UpdatePlacement::TitleBar, cx))
                         })
                         .child(
                             Button::new("tab-actions-menu")
@@ -8903,21 +8972,14 @@ impl BrowserApp {
 
     fn render_update_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let Some(release) = self.available_update.clone() else {
+        let Some(release) = self.available_update.as_ref() else {
             return div().into_any_element();
         };
-        let downloaded = self
-            .downloaded_update
-            .as_ref()
-            .filter(|(r, p, _)| r.tag_name == release.tag_name && p.exists())
-            .cloned();
-        let downloading = self.update_downloading;
-        let rel_for_dl = release.clone();
+        let action = self.update_action(release);
         let rel_notes_url = release.html_url.clone();
         let skip_tag = release.tag_name.clone();
-        let has_installer = release.installer_url.is_some();
 
-        let headline = if let Some((_, _, verified)) = &downloaded {
+        let headline = if let UpdateAction::Install { verified, .. } = &action {
             if *verified {
                 format!(
                     "Ternlet {} downloaded & SHA-256 verified — ready to install",
@@ -8926,7 +8988,7 @@ impl BrowserApp {
             } else {
                 format!("Ternlet {} downloaded — ready to install", release.tag_name)
             }
-        } else if downloading {
+        } else if action == UpdateAction::Downloading {
             format!("Downloading & verifying Ternlet {}...", release.tag_name)
         } else {
             format!(
@@ -8971,31 +9033,8 @@ impl BrowserApp {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(if downloaded.is_some() {
-                        Button::new("update-bar-install")
-                            .xsmall()
-                            .primary()
-                            .label("Install & Restart")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.install_downloaded_update(cx);
-                            }))
-                            .into_any_element()
-                    } else if has_installer {
-                        Button::new("update-bar-download")
-                            .xsmall()
-                            .primary()
-                            .disabled(downloading)
-                            .label(if downloading {
-                                "Downloading..."
-                            } else {
-                                "Download Update"
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_update_download(rel_for_dl.clone(), cx);
-                            }))
-                            .into_any_element()
-                    } else {
-                        div().into_any_element()
+                    .when(action != UpdateAction::ReleaseNotes, |row| {
+                        row.child(Self::update_button(release.tag_name.clone(), action, UpdatePlacement::Banner, cx))
                     })
                     .child(
                         Button::new("update-bar-notes")
@@ -14582,7 +14621,6 @@ impl BrowserApp {
                 || {
                     let upd = self.settings.auto_update.clone();
                     let checking = self.update_checking;
-                    let downloading = self.update_downloading;
                     let status_line = self.update_status_text.clone().unwrap_or_else(|| {
                         format!("Running v{} · GitHub Releases", updater::current_version())
                     });
@@ -14590,8 +14628,9 @@ impl BrowserApp {
                         .last_checked_utc
                         .map(|ts| ts.format("%Y-%m-%d %H:%M UTC").to_string())
                         .unwrap_or_else(|| "Never".to_string());
-                    let avail_rel = self.available_update.clone();
-                    let ready_dl = self.downloaded_update.clone();
+                    let update = self.available_update.as_ref()
+                        .filter(|r| r.installer_url.is_some())
+                        .map(|r| (r.tag_name.clone(), self.update_action(r)));
                     let skipped = upd.skipped_version.clone();
                     let intervals = [(1u64, "1h"), (6, "6h"), (24, "24h"), (168, "7d")];
                     let interval_idx = intervals
@@ -14713,42 +14752,9 @@ impl BrowserApp {
                                             this.trigger_update_check(true, cx);
                                         })),
                                 )
-                                .when_some(ready_dl, |row, (rel, _, _)| {
-                                    row.child(
-                                        Button::new("btn-settings-install-update")
-                                            .xsmall()
-                                            .primary()
-                                            .icon(IconName::Download)
-                                            .label(format!("Install {} & Restart", rel.tag_name))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.install_downloaded_update(cx);
-                                            })),
-                                    )
+                                .when_some(update, |row, (tag, action)| {
+                                    row.child(Self::update_button(tag, action, UpdatePlacement::Settings, cx))
                                 })
-                                .when(
-                                    self.downloaded_update.is_none()
-                                        && avail_rel
-                                            .as_ref()
-                                            .is_some_and(|r| r.installer_url.is_some()),
-                                    |row| {
-                                        let rel = avail_rel.clone().unwrap();
-                                        row.child(
-                                            Button::new("btn-settings-download-update")
-                                                .xsmall()
-                                                .primary()
-                                                .icon(IconName::Download)
-                                                .disabled(downloading)
-                                                .label(if downloading {
-                                                    "Downloading..."
-                                                } else {
-                                                    "Download Update"
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.start_update_download(rel.clone(), cx);
-                                                })),
-                                        )
-                                    },
-                                )
                                 .child(
                                     Button::new("btn-open-github-releases")
                                         .xsmall()

@@ -27,6 +27,42 @@ pub struct ReleaseInfo {
     pub checksums_url: Option<String>,
 }
 
+/// The title bar, update banner and Settings must agree on what a click will do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateAction {
+    ReleaseNotes,
+    Download,
+    Downloading,
+    Install { path: PathBuf, verified: bool },
+}
+
+impl ReleaseInfo {
+    pub fn action(
+        &self,
+        downloaded: Option<&(ReleaseInfo, PathBuf, bool)>,
+        downloading: bool,
+    ) -> UpdateAction {
+        if self.installer_url.is_none() {
+            return UpdateAction::ReleaseNotes;
+        }
+        if downloading {
+            return UpdateAction::Downloading;
+        }
+        if let Some((release, path, verified)) = downloaded
+            && release.tag_name == self.tag_name
+            && release.installer_url == self.installer_url
+            && (*verified || self.checksums_url.is_none())
+            && path.is_file()
+        {
+            return UpdateAction::Install {
+                path: path.clone(),
+                verified: *verified,
+            };
+        }
+        UpdateAction::Download
+    }
+}
+
 /// Asynchronous events sent from background update tasks into the GPUI UI.
 #[derive(Debug, Clone)]
 pub enum UpdateEvent {
@@ -447,6 +483,52 @@ pub fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offer(tag: &str) -> ReleaseInfo {
+        ReleaseInfo {
+            tag_name: tag.into(),
+            version: tag.trim_start_matches('v').into(),
+            html_url: format!("{GITHUB_RELEASES_PAGE}/tag/{tag}"),
+            body: String::new(),
+            published_at: None,
+            prerelease: false,
+            installer_name: Some("setup.exe".into()),
+            installer_url: Some(format!("{ALLOWED_DOWNLOAD_PREFIX}{tag}/setup.exe")),
+            checksums_url: Some(format!("{ALLOWED_DOWNLOAD_PREFIX}{tag}/SHA256SUMS.txt")),
+        }
+    }
+
+    #[test]
+    fn update_button_tracks_the_offer_and_requires_a_separate_install_click() {
+        let mut release = offer("v2.1.0");
+        let path = std::env::current_exe().unwrap();
+        let ready = (release.clone(), path.clone(), true);
+        let first_click = release.action(None, false);
+        assert_eq!(first_click, UpdateAction::Download);
+        assert_eq!(release.action(None, true), UpdateAction::Downloading);
+        let after_download = release.action(Some(&ready), false);
+        assert_ne!(first_click, after_download);
+        assert_eq!(after_download, UpdateAction::Install { path, verified: true });
+
+        release.installer_url = None;
+        assert_eq!(release.action(Some(&ready), false), UpdateAction::ReleaseNotes);
+    }
+
+    #[test]
+    fn update_button_never_offers_a_stale_missing_or_unverified_installer() {
+        let release = offer("v2.1.0");
+        let path = std::env::current_exe().unwrap();
+        let mut different_asset = release.clone();
+        different_asset.installer_url = Some(format!("{ALLOWED_DOWNLOAD_PREFIX}v2.1.0/other.exe"));
+        for stale in [
+            (offer("v2.0.0"), path.clone(), true),
+            (different_asset, path.clone(), true),
+            (release.clone(), path.join("missing.exe"), true),
+            (release.clone(), path, false),
+        ] {
+            assert_eq!(release.action(Some(&stale), false), UpdateAction::Download);
+        }
+    }
 
     #[test]
     fn prefer_ternlet_setup_regardless_of_release_asset_order() {

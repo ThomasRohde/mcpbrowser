@@ -239,6 +239,8 @@ pub enum HostEvent {
         method: String,
         result: std::result::Result<String, String>,
     },
+    /// The native WebView2 child took keyboard focus from the browser controls.
+    WebViewFocused,
     AcceleratorShortcut(BrowserShortcut),
     /// A WebView2 process for this tab failed (crash, hang, or GPU reset).
     ProcessFailed {
@@ -280,7 +282,8 @@ mod win {
         CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, CustomItemSelectedEventHandler,
         DocumentTitleChangedEventHandler, DownloadStartingEventHandler,
-        ExecuteScriptCompletedHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
+        ExecuteScriptCompletedHandler, FaviconChangedEventHandler, FocusChangedEventHandler,
+        GetFaviconCompletedHandler,
         HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
         NavigationCompletedEventHandler, NavigationStartingEventHandler,
         NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
@@ -1635,6 +1638,19 @@ mod win {
         let mut token = 0i64;
         unsafe {
             let _ = controller.add_AcceleratorKeyPressed(&handler, &mut token);
+        }
+
+        // A child HWND receiving focus does not change GPUI's logical focus.
+        {
+            let tx = inner.borrow().event_tx.clone();
+            let handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+                let _ = tx.send(HostEvent::WebViewFocused);
+                Ok(())
+            }));
+            let mut token = 0i64;
+            unsafe {
+                let _ = controller.add_GotFocus(&handler, &mut token);
+            }
         }
 
         // ZoomFactorChanged

@@ -85,7 +85,7 @@ export function home(ui) {
     el("footer",{class:"home-browser"},
       el("img",{src:"mark.svg",alt:"",width:48,height:48}),
       el("div",{},el("h2",{text:"Ternlet for Windows"}),
-        el("p",{text:"In v1.16.0, install a canvas as your new tab, a pinned dashboard or a sidebar."})),
+        el("p",{text:"In v1.16.1, install a canvas as your new tab, a pinned dashboard or a sidebar."})),
       el("a",{href:"https://github.com/ThomasRohde/ternlet/releases/latest",target:"_blank",rel:"noopener noreferrer"},
         "Windows downloads",icon("expand",16))));
 }

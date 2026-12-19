@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-19
+
+### Fixed
+- The address bar selects its contents when it gains focus. Click again to position the caret.
+- The title-bar update button downloads the offered version or starts **Install & Restart** when its installer is ready. A missing or outdated installer now offers a fresh download.
+
 ## [1.16.0] - 2026-12-19
 
 ### Added
