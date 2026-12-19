@@ -571,10 +571,8 @@ impl SavedSession {
         }
     }
 
-    pub fn save(&self, path: &Path) {
-        if let Err(error) = save_json(path, self) {
-            tracing::warn!(%error, file = ?path.file_name(), "Unable to save profile data");
-        }
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        save_json(path, self)
     }
 }
 

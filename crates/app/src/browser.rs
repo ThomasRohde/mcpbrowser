@@ -898,7 +898,7 @@ pub struct BrowserApp {
     settings_path: PathBuf,
     settings_save_failed: bool,
     history_path: PathBuf,
-    session_path: PathBuf,
+    session: chrome::SessionWriter,
     chats_path: PathBuf,
     skill_path: PathBuf,
     settings: AppSettings,
@@ -1426,7 +1426,7 @@ impl BrowserApp {
             settings_path,
             settings_save_failed: false,
             history_path,
-            session_path,
+            session: chrome::SessionWriter::new(session_path, cx),
             chats_path,
             skill_path,
             settings,
@@ -1489,6 +1489,7 @@ impl BrowserApp {
                 // Chat saves are debounced; write any pending entries before exit.
                 cx.on_app_quit(|this, _cx| {
                     this.flush_chat_history();
+                    this.session.finish();
                     async {}
                 }),
                 cx.on_release(|this, _cx| this.flush_chat_history()),
@@ -2592,7 +2593,7 @@ impl BrowserApp {
                 .collect(),
             active_index,
         };
-        session.save(&self.session_path);
+        self.session.save(session);
     }
 
     fn reset_address_for_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -14654,6 +14655,8 @@ impl BrowserApp {
             Some(("Can't read settings.json. Original kept. Repair the file and restart.".to_string(), true))
         } else if self.settings_save_failed {
             Some(("Settings not saved. Check profile permissions and free space.".to_string(), true))
+        } else if self.session.failed {
+            Some(("Tabs could not be saved for restart. Check profile access and free space.".into(), true))
         } else if let Some((_, msg, is_err)) = self.status_toast.as_ref()
             .filter(|(id, _, _)| *id == self.active_tab_id)
         {

@@ -8,6 +8,8 @@ pub(super) mod drag;
 mod editor;
 mod ole;
 mod picker;
+mod session;
+pub(super) use session::SessionWriter;
 mod site;
 pub(super) use site::Evidence;
 
