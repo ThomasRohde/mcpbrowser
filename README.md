@@ -98,7 +98,9 @@ Switching browser tabs keeps an unfinished Form or JSON draft in memory for its 
 
 [Open Ternlet Canvas](https://thomasrohde.github.io/ternlet/) or [run this branch locally](docs/canvas/README.md). GitHub Pages serves Canvas directly. Both the **/canvas/** and **/playground/** paths under the new site open Canvas. The WebMCP Playground remains available inside Ternlet through **Ctrl+K** or Settings.
 
-On a fresh start Ternlet selects **Search** in the first tab and loads **Canvas** in the second. This also happens when session restore is off or the previous session contains only a single New Tab. If there are pages to restore, Ternlet keeps their order and the active tab. **Ctrl+T** still opens just one Search tab.
+In this build, open **Canvas** from **Ctrl+K** or enter `ternlet://canvas`. With no session or installations, Ternlet opens Search and the built-in editor. An existing public Canvas bookmark keeps its original storage. Move an editable document between the two with Canvas JSON.
+
+Try **Build a personal start page** in the Agent panel. Review the proposal and its connections, then install a copy for new tabs, a pinned dashboard or a resizable sidebar. **Ctrl+T** opens your chosen page. Private tabs always skip these placements. [Try the isolated local build](docs/canvas/living.md) · [See the five working examples](docs/canvas/walkthrough.md) · [Understand permissions](docs/canvas/connections.md)
 
 The Canvas start page lets you try a live example, create a page, import JSON or choose **Your canvases**. The welcome page keeps your last document closed. Links with `#doc=` still open that specific document in the browser where you saved it.
 

@@ -1,5 +1,7 @@
 # Verifying Ternlet Canvas
 
+See the [local build and acceptance report](living-checklist.md) for connected documents, installation, browser settings and WebMCP website composition. Use the [isolated launcher](living.md) to try the compiled Windows application. The earlier web journeys below remain useful regression tests.
+
 The original verification used a local copy of the [Canvas website](https://thomasrohde.github.io/ternlet/canvas/). The Ternlet rebrand was checked separately against the local site with a fresh WebView2 profile, including the ferry handoff, board review, dispatch and offline export.
 
 ## Reproduce the checks

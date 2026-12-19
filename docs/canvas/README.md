@@ -2,6 +2,12 @@
 
 Make a page with live numbers, a spatial board or a story. A human and a connected agent can take turns on the same document, inspect the same calculation and leave each other specific questions. The page has no account, backend, model or API key. The browser supplies any agent integration.
 
+## Make Ternlet yours
+
+The built-in editor at `ternlet://canvas` can turn an editable page into a working part of the browser. Ask for a personal start page, follow agent activity in a dashboard, group your tabs, try a browser theme or pair a website with a sidebar. Each example uses the same blocks available to you and your agent.
+
+[Start with the local playground](living.md) · [Visual walkthrough](walkthrough.md) · [Connections and permissions](connections.md) · [Verification report](living-checklist.md)
+
 ## Run locally
 
 From the repository root with Node 24 or newer, run `node tests/canvas/server.mjs` and open [Canvas on loopback](http://127.0.0.1:4178/canvas/). The server exposes just the public site. Any static server can serve `site/` without a build or package install. Use HTTPS or loopback. Opening the editor directly as a file will not work.
@@ -16,7 +22,7 @@ Choose **New canvas** to write, sketch or import data. **Import JSON** opens a c
 
 ## Open a link
 
-Canvas opens links to examples and saved documents in **Present**. Press **Esc** or choose **Exit** to return to the same document with its editing toolbar. Use **Present** or **Ctrl+Enter** to present again. Input changes save to the document as usual.
+Canvas opens links to examples and saved documents in **Present**. Press **Esc** or use the upper-right exit control to return to the same document with its editing toolbar. Use **Present** or **Ctrl+Enter** to present again. Input changes save in ordinary documents. Installed apps and connected documents in the native editor keep runtime inputs separate from authored defaults.
 
 ![The ferry budget fills Present, with the exit control in the top right margin](screenshots/link-presentation.png)
 
@@ -74,7 +80,7 @@ Clear the region filter and try changing the third order’s quantity. The callo
 
 ![A selected metric with its formula and connections](screenshots/inspector.png)
 
-## Six working examples
+## Six standalone examples
 
 The examples use fictional, simulated or synthetic material. All illustrations are embedded SVG images and all behavior lives in ordinary blocks.
 
@@ -95,6 +101,8 @@ The examples use fictional, simulated or synthetic material. All illustrations a
 | Interactive HTML | One file with the runtime, fonts, charts, controls and presentation navigation. Interactions change the open copy in memory. Comments, pending proposals, local history and the editor stay behind. External media still require consent and a network connection. |
 | CSV | Select a table first. Exports all rows matching its filter, including computed columns. Formula-like text gets a protective apostrophe. |
 | Print or PDF | Current printable layout. Tables show their current page. Use the HTML reader’s overview for a whole story. |
+
+For connected documents, JSON and HTML carry the design and authored data. They exclude grants, browser rows, website responses and temporary inputs. CSV uses the authored calculation model. Printing captures the **visible page**, which can include private results. Check the preview before printing or sharing.
 
 Local persistence is per origin and browser profile. A link to a saved ID only works in the profile that owns it. Clearing site data removes those records. Export backups before moving browsers or clearing storage. Review the data in any file before sharing it, including source rows behind filters.
 
