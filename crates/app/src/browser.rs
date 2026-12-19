@@ -1,4 +1,5 @@
 mod canvas;
+mod chrome;
 mod task;
 use task::{AgentTask, PromptTargets};
 use std::collections::{HashMap, HashSet};
@@ -137,6 +138,9 @@ gpui_kit::actions!(
         OpenToolsInspector,
         ToggleSideDock,
         ToggleBookmarksBar,
+        AddFavorite,
+        ManageFavorites,
+        FocusFavorites,
         OpenDevTools,
         EscapePressed,
     ]
@@ -176,6 +180,9 @@ pub fn bind_browser_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-i", OpenToolsInspector, None),
         KeyBinding::new("ctrl-b", ToggleSideDock, None),
         KeyBinding::new("ctrl-shift-b", ToggleBookmarksBar, None),
+        KeyBinding::new("ctrl-d", AddFavorite, None),
+        KeyBinding::new("ctrl-shift-o", ManageFavorites, None),
+        KeyBinding::new("alt-shift-b", FocusFavorites, None),
         KeyBinding::new("f12", OpenDevTools, None),
         KeyBinding::new("escape", EscapePressed, Some("Browser")),
     ]);
@@ -911,6 +918,7 @@ pub struct BrowserApp {
     tabs: Vec<TabState>,
     active_tab_id: TabId,
     next_tab_id: u64,
+    chrome: chrome::Chrome,
     tab_strip_scroll: ScrollHandle,
     last_tab_layout: Option<(usize, usize, Pixels)>,
 
@@ -964,7 +972,7 @@ pub struct BrowserApp {
     /// busy until the late reply arrives or the tab navigates. Maps request id to tab.
     expired_custom_execs: HashMap<String, TabId>,
     pending_approvals: Vec<PendingApproval>,
-    /// Snapshots of the favorites before each change from the Favorites page (newest last).
+    /// Snapshots from all favorite surfaces, most recent last.
     favorites_undo: Vec<Vec<Bookmark>>,
     attached_tab_ids: Vec<TabId>,
     copied_notice: Option<String>,
@@ -1434,6 +1442,7 @@ impl BrowserApp {
             tabs: initial_tabs,
             active_tab_id,
             next_tab_id,
+            chrome: chrome::Chrome::new(window, cx),
             tab_strip_scroll: ScrollHandle::new(),
             last_tab_layout: None,
             url_input,
@@ -2530,6 +2539,7 @@ impl BrowserApp {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.status_toast = None;
+                this.clear_bar_notice();
                 cx.notify();
             });
         }));
@@ -2543,39 +2553,6 @@ impl BrowserApp {
 
     fn can_bookmark(&self, tab: &TabState) -> bool {
         !matches!(tab.url.trim(), "" | "about:blank" | NEW_TAB_URL) && !self.is_favorites_tab(tab)
-    }
-
-    fn toggle_bookmark_active(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab().filter(|tab| self.can_bookmark(tab)).cloned() else {
-            return;
-        };
-        let url = playground_server::persistent_url(tab.url.trim(), &self.playground_url).to_string();
-        if let Some(pos) = self.settings.bookmarks.iter().position(|b| b.url == url) {
-            let removed = self.settings.bookmarks.remove(pos);
-            if !self.save_settings() {
-                self.settings.bookmarks.insert(pos, removed);
-                cx.notify();
-                return;
-            }
-            self.favorites_changed_elsewhere(cx);
-            self.set_status_toast(format!("Removed bookmark · {}", removed.title), false, cx);
-        } else {
-            let title = if tab.title.trim().is_empty() || tab.title == "New Tab" {
-                url.clone()
-            } else {
-                tab.title.clone()
-            };
-            self.settings
-                .bookmarks
-                .push(Bookmark::new(title.clone(), url, None, true));
-            if !self.save_settings() {
-                self.settings.bookmarks.pop();
-                cx.notify();
-                return;
-            }
-            self.favorites_changed_elsewhere(cx);
-            self.set_status_toast(format!("Bookmarked · {title}"), false, cx);
-        }
     }
 
     fn active_tab_is_new_tab(&self) -> bool {
@@ -2742,7 +2719,7 @@ impl BrowserApp {
                 self.save_settings();
                 cx.notify();
             }
-            PaletteAction::ToggleBookmark => self.toggle_bookmark_active(cx),
+            PaletteAction::ToggleBookmark => self.favorite_tab(self.active_tab_id, window, cx),
             PaletteAction::OpenFavorites => self.open_favorites_page(window, cx),
             PaletteAction::Canvas(place) => self.open_canvas(place,window,cx),
             PaletteAction::NewTab => {
@@ -2795,6 +2772,7 @@ impl BrowserApp {
     }
 
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dismiss_panel(window, cx) { return; }
         if self.command_palette_open {
             self.close_command_palette(window, cx);
             return;
@@ -2826,7 +2804,11 @@ impl BrowserApp {
         cx: &mut Context<Self>,
     ) {
         let active_id = self.active_tab_id;
+        self.dismiss_panel(window, cx);
         match shortcut {
+            BrowserShortcut::AddFavorite => self.favorite_tab(active_id, window, cx),
+            BrowserShortcut::ManageFavorites => self.open_favorites_page(window, cx),
+            BrowserShortcut::FocusFavorites => self.focus_favorites(window, cx),
             BrowserShortcut::CommandPalette => {
                 self.toggle_command_palette(window, cx);
             }
@@ -2988,6 +2970,7 @@ impl BrowserApp {
     }
 
     fn leave_tab_context(&mut self, next_private: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_panel(window, cx);
         if self.start_search_input.read(cx).focus_handle(cx).contains_focused(window, cx)
             || self.url_input.read(cx).focus_handle(cx).contains_focused(window, cx)
         {
@@ -3564,21 +3547,7 @@ impl BrowserApp {
     ) {
         if let Some(private) = tab_is_inprivate(&self.tabs, source) {
             if source != self.active_tab_id {
-                // A background page opening a popup must not select it.
-                let id = TabId(self.next_tab_id);
-                self.next_tab_id += 1;
-                let mut tab = TabState::new(id, self.resolve_url(&url));
-                tab.is_inprivate = private;
-                if !tab.is_new_tab() {
-                    if let Some(host) = &self.webview_host {
-                        host.create_tab_with_options(id, tab.url.clone(), private);
-                        tab.webview_created = true;
-                    }
-                }
-                self.tabs.push(tab);
-                self.save_session();
-                self.sync_mcp_hub();
-                cx.notify();
+                self.open_background(&url, private, cx);
             } else {
                 self.open_tab(url, private, window, cx);
             }
@@ -4068,27 +4037,12 @@ impl BrowserApp {
         // 1. Bookmarks (only top-level Favorites bar entries go onto the bar; folders stay in the All Favorites menu)
         match edge_import::import_edge_bookmarks(&profile.path) {
             Ok(bms) => {
-                let mut added = 0usize;
-                let mut bar_count = 0usize;
-                for bm in bms {
-                    if bm.on_bar {
-                        bar_count += 1;
-                    }
-                    if let Some(existing) =
-                        self.settings.bookmarks.iter_mut().find(|b| b.url == bm.url)
-                    {
-                        existing.folder = bm.folder;
-                        existing.on_bar = bm.on_bar;
-                    } else {
-                        let mut new_bm = Bookmark::new(bm.title, bm.url, bm.folder, bm.on_bar);
-                        new_bm.added_at = None;
-                        self.settings.bookmarks.push(new_bm);
-                        added += 1;
-                    }
+                match self.apply_favorites_import("Microsoft Edge", bms, cx) {
+                    Ok(counts) => summary_parts.push(format!(
+                        "{} new bookmarks ({} on bar)", counts["added"], counts["addedToBar"]
+                    )),
+                    Err(err) => summary_parts.push(format!("bookmarks skipped ({err})")),
                 }
-                self.save_settings();
-                self.favorites_changed_elsewhere(cx);
-                summary_parts.push(format!("{added} new bookmarks ({bar_count} on bar)"));
             }
             Err(err) => {
                 summary_parts.push(format!("bookmarks skipped ({err})"));
@@ -6925,6 +6879,7 @@ impl BrowserApp {
                 }
             }
             HostEvent::WebViewFocused => {
+                self.dismiss_panel(window, cx);
                 // Clear only the logical address-bar focus. Win32 keyboard focus stays
                 // in the page, and the next click on the bar emits InputEvent::Focus.
                 if self.url_input.read(cx).focus_handle(cx).contains_focused(window, cx) {
@@ -7017,15 +6972,9 @@ impl BrowserApp {
         }
     }
 
-    /// Favorites changed outside the Favorites page (star button, Edge import). Older undo
-    /// snapshots would drop that change, so they are cleared.
-    fn favorites_changed_elsewhere(&mut self, cx: &mut Context<Self>) {
-        self.favorites_undo.clear();
-        self.notify_favorites_changed(cx);
-    }
-
     /// Tell every open Favorites page to reload its list, and redraw the Favorites bar.
     fn notify_favorites_changed(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_bar();
         // Even an identical preview count could now refer to different bookmarks.
         if cancel_stale_favorites_previews(&mut self.pending_approvals) {
             self.sync_taskbar_attention(false);
@@ -7184,58 +7133,32 @@ impl BrowserApp {
                     ),
                 }
             }
-            "undo" => {
-                let result = match self.favorites_undo.pop() {
-                    Some(previous) => {
-                        let current = std::mem::replace(&mut self.settings.bookmarks, previous);
-                        if !self.save_settings() {
-                            self.favorites_undo.push(std::mem::replace(&mut self.settings.bookmarks, current));
-                            self.reply_internal(tab_id, request_id, Err("Could not save favorites. Try again.".into()));
-                            cx.notify();
-                            return;
-                        }
-                        self.notify_favorites_changed(cx);
-                        Ok(serde_json::json!({
-                            "undone": true,
-                            "total": self.settings.bookmarks.len(),
-                            "moreUndoSteps": self.favorites_undo.len(),
-                        }))
-                    }
-                    None => Err("Nothing to undo.".to_string()),
+            _ => {
+                let result = if op == "undo" {
+                    self.undo_favorites(cx)
+                } else {
+                    self.favorites_op(op, &args, cx)
                 };
                 self.reply_internal(tab_id, request_id, result);
-            }
-            _ => {
-                let before = self.settings.bookmarks.clone();
-                let result = favorites::execute(
-                    op,
-                    &args,
-                    &mut self.settings.bookmarks,
-                    &self.history.entries,
-                    chrono::Utc::now(),
-                );
-                if matches!(&result, Ok(out) if out.changed) {
-                    if let Err(error) = self.commit_favorites(before, cx) {
-                        self.reply_internal(tab_id, request_id, Err(error));
-                        return;
-                    }
-                }
-                self.reply_internal(tab_id, request_id, result.map(|o| o.result));
             }
         }
     }
 
+    /// Save, publish and record a change as one reversible operation.
     fn commit_favorites(&mut self, before: Vec<Bookmark>, cx: &mut Context<Self>) -> Result<(), String> {
         if !self.save_settings() {
             self.settings.bookmarks = before;
             cx.notify();
             return Err("Could not save favorites. Check profile permissions and free space.".into());
         }
+        let was_on_bar: HashSet<_> = before.iter().filter(|b| b.on_bar).map(|b| b.id.as_str()).collect();
+        let added = self.settings.bookmarks.iter().find(|b| b.on_bar && !was_on_bar.contains(b.id.as_str())).map(|b| b.id.clone());
         self.favorites_undo.push(before);
         if self.favorites_undo.len() > FAVORITES_UNDO_LIMIT {
             self.favorites_undo.remove(0);
         }
         self.notify_favorites_changed(cx);
+        self.note_bar_addition(added, cx);
         Ok(())
     }
 
@@ -7674,104 +7597,6 @@ impl BrowserApp {
                     }
                 }
                 _ => {}
-            }
-        });
-    }
-
-    fn open_all_favorites_menu(
-        &self,
-        click_pos: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut grouped: Vec<(String, Vec<Bookmark>)> = Vec::new();
-        for bm in &self.settings.bookmarks {
-            let folder = bm
-                .folder
-                .clone()
-                .unwrap_or_else(|| "Bookmarks".to_string());
-            if let Some((_, list)) = grouped.iter_mut().find(|(name, _)| *name == folder) {
-                list.push(bm.clone());
-            } else {
-                grouped.push((folder, vec![bm.clone()]));
-            }
-        }
-
-        let mut urls: Vec<String> = Vec::new();
-        let mut items: Vec<NativeMenuItem> = Vec::new();
-
-        if grouped.len() == 1 && grouped[0].1.len() <= 25 {
-            let (folder_name, bms) = &grouped[0];
-            items.push(NativeMenuItem::Header(folder_name.clone()));
-            for bm in bms {
-                let id = 100 + urls.len() as u32;
-                urls.push(bm.url.clone());
-                items.push(NativeMenuItem::Action {
-                    id,
-                    label: truncate_str(&bm.title, 48),
-                    checked: false,
-                    enabled: true,
-                });
-            }
-        } else {
-            for (folder_name, bms) in grouped {
-                let total_in_folder = bms.len();
-                let mut sub_items = Vec::new();
-                for bm in bms.into_iter().take(60) {
-                    let id = 100 + urls.len() as u32;
-                    urls.push(bm.url.clone());
-                    sub_items.push(NativeMenuItem::Action {
-                        id,
-                        label: truncate_str(&bm.title, 48),
-                        checked: false,
-                        enabled: true,
-                    });
-                }
-                if total_in_folder > 60 {
-                    sub_items.push(NativeMenuItem::Separator);
-                    sub_items.push(NativeMenuItem::Header(format!(
-                        "...and {} more",
-                        total_in_folder - 60
-                    )));
-                }
-                items.push(NativeMenuItem::Submenu {
-                    label: format!("{folder_name} ({total_in_folder})"),
-                    items: sub_items,
-                });
-            }
-        }
-
-        if !items.is_empty() {
-            items.push(NativeMenuItem::Separator);
-        }
-        items.push(NativeMenuItem::Action {
-            id: 2,
-            label: "Manage favorites".to_string(),
-            checked: false,
-            enabled: true,
-        });
-        items.push(NativeMenuItem::Action {
-            id: 1,
-            label: if self.settings.show_bookmarks_bar {
-                "Hide Favorites Bar\tCtrl+Shift+B".to_string()
-            } else {
-                "Show Favorites Bar\tCtrl+Shift+B".to_string()
-            },
-            checked: false,
-            enabled: true,
-        });
-
-        self.show_native_menu(click_pos, true, items, window, cx, move |this, cmd, window, cx| {
-            if cmd == 1 {
-                this.settings.show_bookmarks_bar = !this.settings.show_bookmarks_bar;
-                this.save_settings();
-                cx.notify();
-            } else if cmd == 2 {
-                this.open_favorites_page(window, cx);
-            } else if cmd >= 100 {
-                if let Some(url) = urls.get((cmd - 100) as usize) {
-                    this.navigate_active_to(url, window, cx);
-                }
             }
         });
     }
@@ -8793,15 +8618,15 @@ impl BrowserApp {
                                 }),
                             )
                             .tooltip(if is_bookmarked {
-                                "Remove Bookmark"
+                                "Edit favorite (Ctrl+D)"
                             } else {
-                                "Bookmark Page"
+                                "Add favorite (Ctrl+D)"
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_bookmark_active(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.favorite_tab(this.active_tab_id, window, cx);
                             })),
                     )
-                    .when(!self.settings.bookmarks.is_empty(), |d| {
+                    .when(!self.settings.show_bookmarks_bar, |d| {
                         let total_bms = self.settings.bookmarks.len();
                         d.child(
                             Button::new("btn-nav-bookmarks-menu")
@@ -13566,10 +13391,11 @@ impl BrowserApp {
                                                 .ghost()
                                                 .label("Clear Bookmarks")
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.favorites_undo
-                                                        .push(std::mem::take(&mut this.settings.bookmarks));
-                                                    this.save_settings();
-                                                    this.notify_favorites_changed(cx);
+                                                    let before = std::mem::take(&mut this.settings.bookmarks);
+                                                    if let Err(e) = this.commit_favorites(before, cx) {
+                                                        this.set_status_toast(e, true, cx);
+                                                        return;
+                                                    }
                                                     this.set_status_toast(
                                                         "Cleared all saved bookmarks",
                                                         false,
@@ -14819,82 +14645,6 @@ impl BrowserApp {
             ))
     }
 
-    fn render_bookmarks_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let bar_items: Vec<Bookmark> = self
-            .settings
-            .bookmarks
-            .iter()
-            .filter(|b| b.on_bar)
-            .take(10)
-            .cloned()
-            .collect();
-        let total_count = self.settings.bookmarks.len();
-
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .h(px(28.0))
-            .px_3()
-            .gap_2()
-            .bg(theme.background)
-            .border_b_1()
-            .border_color(theme.border)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .children(bar_items.into_iter().enumerate().map(|(ix, bm)| {
-                        let url_nav = bm.url.clone();
-                        let label = truncate_str(&bm.title, 22);
-                        let icon = self.favicons.image_for_url(&bm.url);
-
-                        div()
-                            .id(SharedString::from(format!("bm-chip-{ix}")))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .hover(|s| s.bg(theme.secondary).text_color(theme.foreground))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.navigate_active_to(&url_nav, window, cx);
-                            }))
-                            .child(match icon {
-                                Some(icon) => img(icon)
-                                    .size(px(14.0))
-                                    .flex_shrink_0()
-                                    .into_any_element(),
-                                None => Icon::new(IconName::Star)
-                                    .size(px(11.0))
-                                    .text_color(theme.warning)
-                                    .into_any_element(),
-                            })
-                            .child(label)
-                    })),
-            )
-            .child(
-                Button::new("btn-all-bookmarks-menu")
-                    .xsmall()
-                    .ghost()
-                    .dropdown_caret(true)
-                    .icon(IconName::FolderOpen)
-                    .label(format!("Favorites ({total_count})"))
-                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                        this.open_all_favorites_menu(event.position(), window, cx);
-                    })),
-            )
-    }
-
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let tab = self.active_tab();
@@ -15357,7 +15107,7 @@ impl BrowserApp {
                     PaletteAction::NavigateUrl(self.playground_url.clone()),
                 ),
                 (
-                    "Toggle Bookmark for Current Page".to_string(),
+                    "Add or edit favorite (Ctrl+D)".to_string(),
                     IconName::Star,
                     vec!["bookmark", "star", "favorite"],
                     PaletteAction::ToggleBookmark,
@@ -15581,11 +15331,22 @@ impl Render for BrowserApp {
             });
 
         div()
+            .id("browser-root").role(Role::Group).aria_label("Ternlet")
             .key_context("Browser")
             .track_focus(&self.root_focus)
+            .on_action(cx.listener(|this, _: &AddFavorite, window, cx| {
+                this.handle_shortcut(BrowserShortcut::AddFavorite, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ManageFavorites, window, cx| {
+                this.handle_shortcut(BrowserShortcut::ManageFavorites, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusFavorites, window, cx| {
+                this.handle_shortcut(BrowserShortcut::FocusFavorites, window, cx);
+            }))
             // Capture-phase hook: fires BEFORE Textarea/Input/TextView can stop propagation,
             // guaranteeing Win32 keyboard focus returns from WebView2 to GPUI on every GPUI click.
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.clear_hint(cx);
                 if let Some(host) = &this.webview_host {
                     host.focus_host_window();
                 }
@@ -15692,9 +15453,8 @@ impl Render for BrowserApp {
             .child(self.render_title_bar(cx))
             .child(self.render_nav_bar(cx))
             .when(
-                self.settings.show_bookmarks_bar
-                    && self.settings.bookmarks.iter().any(|b| b.on_bar),
-                |d| d.child(self.render_bookmarks_bar(cx)),
+                self.settings.show_bookmarks_bar,
+                |d| d.child(self.render_bookmarks_bar(window, cx)),
             )
             .when(
                 self.available_update.is_some() && !self.update_banner_dismissed,
@@ -15743,6 +15503,7 @@ impl Render for BrowserApp {
                     }),
             )
             .child(self.render_status_bar(cx))
+            .children(self.chrome_overlay(window, cx))
             .when(self.command_palette_open, |d| {
                 d.child(self.render_command_palette_overlay(cx))
             })

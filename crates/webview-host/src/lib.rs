@@ -6,6 +6,10 @@
 //! executor.
 
 pub mod canvas;
+#[cfg(windows)]
+mod viewport;
+#[cfg(windows)]
+pub use viewport::Cutout;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -50,6 +54,9 @@ pub enum BrowserShortcut {
     OpenTools,
     ToggleDock,
     ToggleBookmarksBar,
+    AddFavorite,
+    ManageFavorites,
+    FocusFavorites,
     OpenDevTools,
 }
 
@@ -442,6 +449,9 @@ mod win {
 
     struct HostInner {
         parent_hwnd: HWND,
+        page_plane: viewport::Viewport,
+        companion_plane: viewport::Viewport,
+        popup: Option<Cutout>,
         config: BridgeConfig,
         dark_mode: bool,
         native_webmcp_flag_active: bool,
@@ -486,6 +496,12 @@ mod win {
     }
 
     impl HostInner {
+        fn arrange_planes(&self) {
+            let page = self.viewport_visible && self.active_tab.is_some_and(|id| self.tabs.contains_key(&id));
+            self.page_plane.arrange(page.then_some(self.last_bounds), self.popup);
+            self.companion_plane.arrange(self.companion_bounds.filter(|_| self.tabs.contains_key(&TabId(0))), self.popup);
+        }
+
         fn layout_tab(&self, id: TabId) {
             let Some(tab) = self.tabs.get(&id) else { return };
             let companion = id == TabId(0) && tab.canvas;
@@ -529,6 +545,9 @@ mod win {
 
             let inner = Rc::new(RefCell::new(HostInner {
                 parent_hwnd,
+                page_plane: viewport::Viewport::new(parent_hwnd)?,
+                companion_plane: viewport::Viewport::new(parent_hwnd)?,
+                popup: None,
                 config: config.clone(),
                 dark_mode: true,
                 native_webmcp_flag_active: config.enable_native_webmcp_flag,
@@ -636,6 +655,7 @@ mod win {
         pub fn set_active_tab(&self, tab_id: TabId) {
             let mut guard = self.inner.borrow_mut();
             guard.active_tab = Some(tab_id);
+            guard.arrange_planes();
             for &id in guard.tabs.keys() {
                 guard.layout_tab(id);
             }
@@ -650,6 +670,7 @@ mod win {
                 guard.active_tab = None;
             }
             // Close can itself trigger callbacks.
+            guard.arrange_planes();
             drop(guard);
             if let Some(tab) = tab {
                 unsafe {
@@ -664,6 +685,7 @@ mod win {
             let mut state = self.inner.borrow_mut();
             if state.companion_bounds != bounds {
                 state.companion_bounds = bounds;
+                state.arrange_planes();
                 state.layout_tab(TabId(0));
             }
         }
@@ -675,6 +697,7 @@ mod win {
                 return;
             }
             guard.last_bounds = bounds;
+            guard.arrange_planes();
             if let Some(active) = guard.active_tab {
                 guard.layout_tab(active);
             }
@@ -714,6 +737,15 @@ mod win {
             }
         }
 
+        /// Position a GPUI surface above the page without hiding the page.
+        pub fn set_chrome_popup(&self, popup: Option<Cutout>) {
+            let mut state = self.inner.borrow_mut();
+            if state.popup != popup {
+                state.popup = popup;
+                state.arrange_planes();
+            }
+        }
+
         /// Temporarily hide/show the active WebView2 controller (e.g., if a modal opens).
         pub fn set_viewport_visible(&self, visible: bool) {
             let mut guard = self.inner.borrow_mut();
@@ -721,6 +753,7 @@ mod win {
                 return;
             }
             guard.viewport_visible = visible;
+            guard.arrange_planes();
             for &id in guard.tabs.keys() {
                 guard.layout_tab(id);
             }
@@ -1261,7 +1294,11 @@ mod win {
         let tab_id = request.tab_id;
         let in_private = request.in_private;
         let pending = request.clone();
-        let parent_hwnd = inner.borrow().parent_hwnd;
+        let parent_hwnd = if tab_id == TabId(0) {
+            inner.borrow().companion_plane.hwnd
+        } else {
+            inner.borrow().page_plane.hwnd
+        };
         let inner_cb = inner.clone();
         let env_for_menu = env.clone();
 
@@ -1345,6 +1382,7 @@ mod win {
                     let _ = controller.NotifyParentWindowPositionChanged();
                 }
 
+                inner_cb.borrow().arrange_planes();
                 if tab_id == TabId(0) { inner_cb.borrow().layout_tab(tab_id); }
                 // Inject the WebMCP JS bridge BEFORE navigating to the initial URL.
                 let init_script = webmcp_bridge_js::build_init_script(&config);
@@ -1650,6 +1688,9 @@ mod win {
                     sc,
                     BrowserShortcut::CommandPalette
                         | BrowserShortcut::FocusUrlBar
+                        | BrowserShortcut::AddFavorite
+                        | BrowserShortcut::FocusFavorites
+                        | BrowserShortcut::ManageFavorites
                         | BrowserShortcut::FindInPage
                         | BrowserShortcut::Downloads
                         | BrowserShortcut::FocusAgent
@@ -1721,6 +1762,9 @@ mod win {
             }
         }
 
+        if alt && !ctrl && shift && vkey == b'B' as u32 {
+            return Some(BrowserShortcut::FocusFavorites);
+        }
         // Alt navigation shortcuts
         if alt && !ctrl && !shift {
             if vkey == VK_LEFT.0 as u32 {
@@ -1747,6 +1791,8 @@ mod win {
                 return Some(BrowserShortcut::SelectTab((vkey - b'1' as u32) as usize));
             }
             match (vkey, shift) {
+                (k, false) if k == b'D' as u32 => return Some(BrowserShortcut::AddFavorite),
+                (k, true) if k == b'O' as u32 => return Some(BrowserShortcut::ManageFavorites),
                 (k, false) if k == b'K' as u32 => return Some(BrowserShortcut::CommandPalette),
                 (k, false) if k == b'L' as u32 => return Some(BrowserShortcut::FocusUrlBar),
                 (k, false) if k == b'T' as u32 => return Some(BrowserShortcut::NewTab),

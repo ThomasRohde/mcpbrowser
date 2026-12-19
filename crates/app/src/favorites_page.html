@@ -112,7 +112,8 @@
     <label for="f-url">URL</label><input type="url" id="f-url" placeholder="https://example.com" required>
     <label for="f-folder">Folder (empty for none)</label><input type="text" id="f-folder" list="folder-list">
     <datalist id="folder-list"></datalist>
-    <label><input type="checkbox" id="f-bar"> Show on the Favorites bar</label>
+    <label><input type="checkbox" id="f-bar"> Show on the favorites bar</label>
+    <div class="meta">You can show a favorite on the bar in any folder.</div>
     <div role="alert"></div>
     <div class="buttons"><button type="button" class="cancel">Cancel</button><button type="submit" class="primary">Save</button></div>
   </form>
@@ -193,7 +194,10 @@
     clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 2600);
   }
 
+  // A later notification supersedes earlier, possibly paginated reads.
+  let refreshRevision = 0;
   async function refresh() {
+    const revision = ++refreshRevision;
     try {
       const [list, folders] = await Promise.all([host("list", { limit: 1000 }), host("folders")]);
       let items = list.items;
@@ -202,6 +206,9 @@
           items = items.concat((await host("list", { limit: 1000, offset: off })).items);
         }
       }
+      if (revision !== refreshRevision) return;
+      const dups = state.dupIds.size ? await host("find_duplicates") : null;
+      if (revision !== refreshRevision) return;
       state.all = items;
       state.folders = folders.folders;
       const ids = new Set(items.map((b) => b.id));
@@ -210,14 +217,14 @@
       const urlById = new Map(items.map((b) => [b.id, b.url]));
       for (const [id, st] of [...state.linkStatus]) if (urlById.get(id) !== st.url) state.linkStatus.delete(id);
       // Duplicate marks go stale when favorites change, so ask again.
-      if (state.dupIds.size) {
-        const dups = await host("find_duplicates");
+      if (dups) {
         state.dupIds = new Set(dups.groups.flatMap((g) => g.favorites.map((f) => f.id)));
         if (!state.dupIds.size && state.filter.kind === "dups") state.filter = { kind: "all" };
       }
+      if (state.filter.kind === "folder" && !state.folders.some(f => f.name === state.filter.name)) state.filter = { kind: "all" };
       render();
       loadIcons();
-    } catch (e) { toast(e.message); }
+    } catch (e) { if (revision === refreshRevision) toast(e.message); }
   }
 
   // Favicons the browser has seen (or found in other browsers), by host. Each host is
@@ -388,6 +395,12 @@
   }
   bindSaveDialog($("edit-dialog"), () => {
     const args = { title: $("f-title").value, url: $("f-url").value, folder: $("f-folder").value, onBar: $("f-bar").checked };
+    if (editing) {
+      const current = state.all.find(b => b.id === editing.id);
+      if (!current || Object.keys(args).some(key => current[key] !== editing[key])) {
+        throw new Error("This favorite changed elsewhere. Reopen it to edit.");
+      }
+    }
     return editing ? ["update", { id: editing.id, ...args }, "Saved"] : ["add", args, "Added"];
   });
   $("btn-add").onclick = () => openEditor(null);
