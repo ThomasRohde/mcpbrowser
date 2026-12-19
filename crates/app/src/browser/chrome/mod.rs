@@ -1,6 +1,7 @@
 //! Browser chrome. Mutable operations resolve the tab or favorite ID again
 //! at dispatch. The page, picker, bar and shortcuts share BrowserApp's state.
 use super::*;
+use gpui_kit::component::FocusTrapElement as _;
 
 mod address;
 mod bar;
@@ -201,6 +202,11 @@ impl BrowserApp {
         let mods = ev.keystroke.modifiers;
         if key == "escape" && self.cancel_chrome_drag(window, cx) {
             cx.stop_propagation();
+            return;
+        }
+        // Let the browser-level bindings win, even when a panel uses the
+        // same unmodified keys for moving between results or controls.
+        if mods.control && matches!(key, "tab" | "pageup" | "pagedown" | "f10") {
             return;
         }
         let handled = match &self.chrome.panel {

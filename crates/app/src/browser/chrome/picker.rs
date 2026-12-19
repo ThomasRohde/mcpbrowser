@@ -268,7 +268,6 @@ impl BrowserApp {
             return key == "enter";
         }
         match key {
-            "tab" if mods.control => return false,
             "tab" if mods.shift => p.selected = (p.selected + count - 1) % count,
             "up" => p.selected = (p.selected + count - 1) % count,
             "delete"

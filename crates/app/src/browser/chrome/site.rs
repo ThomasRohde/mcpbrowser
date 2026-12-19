@@ -308,6 +308,7 @@ enum Permissions {
 }
 pub(super) struct SitePanel {
     id: TabId,
+    focus: FocusHandle,
     document: u64,
     request: u64,
     permissions: Permissions,
@@ -417,8 +418,11 @@ impl BrowserApp {
         } else {
             Permissions::Unavailable
         };
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         self.chrome.panel = Some(Panel::Site(SitePanel {
             id,
+            focus,
             document,
             request,
             permissions,
@@ -536,6 +540,10 @@ impl BrowserApp {
         let muted = theme.muted_foreground;
         let body = div()
             .id("site-info-body")
+            .role(Role::Dialog)
+            .aria_label(format!("Site information · {}", loc.origin))
+            .tab_group()
+            .tab_stop(false)
             .flex()
             .flex_col()
             .w_full()
@@ -619,6 +627,9 @@ impl BrowserApp {
                                 .cursor_pointer()
                                 .role(Role::Button)
                                 .aria_label("Certificate details")
+                                .aria_expanded(details)
+                                .tab_index(0)
+                                .focus_visible(|d| d.bg(theme.primary.opacity(0.13)))
                                 .hover(|d| d.bg(theme.secondary))
                                 .child(
                                     Icon::new(if details {
@@ -739,7 +750,8 @@ impl BrowserApp {
                         .child(div().text_color(muted).child(self.agent_permission(tab))),
                 )
             });
-        body.into_any_element()
+        body.focus_trap("site-info-body", &panel.focus)
+            .into_any_element()
     }
 }
 

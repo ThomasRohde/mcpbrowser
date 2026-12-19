@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 pub(super) struct FavoriteEditor {
     pub right: f32,
+    focus: FocusHandle,
     original: Option<Bookmark>,
     fields: [Entity<InputState>; 3],
     on_bar: bool,
@@ -169,6 +170,7 @@ impl BrowserApp {
         let right = (f32::from(window.viewport_size().width) - 234.).max(400.);
         self.chrome.panel = Some(Panel::Favorite(FavoriteEditor {
             right,
+            focus: cx.focus_handle(),
             original,
             fields,
             on_bar,
@@ -194,16 +196,26 @@ impl BrowserApp {
         let Some(Panel::Favorite(editor)) = &self.chrome.panel else {
             return false;
         };
+        let Some(current) = editor
+            .fields
+            .iter()
+            .position(|f| f.read(cx).focus_handle(cx).contains_focused(window, cx))
+        else {
+            // Enter and Space on a button or switch belong to that control.
+            return false;
+        };
         match key {
             "enter" => self.save_favorite_editor(window, cx),
             "tab" => {
-                let current = editor
-                    .fields
-                    .iter()
-                    .position(|f| f.read(cx).focus_handle(cx).contains_focused(window, cx))
-                    .unwrap_or(0);
-                let next = (current + if mods.shift { 2 } else { 1 }) % 3;
-                editor.fields[next].update(cx, |s, cx| {
+                // Select text when moving directly between inputs. Let GPUI
+                // handle the rest of the tab order inside the editor.
+                let Some(next) = current
+                    .checked_add_signed(if mods.shift { -1 } else { 1 })
+                    .and_then(|i| editor.fields.get(i))
+                else {
+                    return false;
+                };
+                next.update(cx, |s, cx| {
                     s.focus(window, cx);
                     s.select_all(window, cx);
                 });
@@ -333,6 +345,11 @@ impl BrowserApp {
             "Add favorite"
         };
         let mut body = div()
+            .id("favorite-editor")
+            .role(Role::Dialog)
+            .aria_label(title)
+            .tab_group()
+            .tab_stop(false)
             .size_full()
             .flex()
             .flex_col()
@@ -483,6 +500,7 @@ impl BrowserApp {
                         ),
                 ),
         )
+        .focus_trap("favorite-editor", &e.focus)
         .into_any_element()
     }
 
