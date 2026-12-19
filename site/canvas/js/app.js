@@ -167,7 +167,7 @@ function paint(doc,preserve) {
   const runtime=ui.runtime;
   const presented=ui.preview?doc:runtime.project(doc);
   const view = renderDoc(page,$("#custom"),presented,{
-    ...(!ui.preview && liveOptions(runtime)),
+    ...(ui.preview ? {previewConnections:true} : liveOptions(runtime)),
     editable:ui.mode==="edit" && !ui.preview, tables:ui.preview?.tables ?? ui.tables, preserve:preserve || ui.inline?.id,
     onInput:trial, onChange:inputChanged, onError:toast,
     onPoint:(b,detail)=>{

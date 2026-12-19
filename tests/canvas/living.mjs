@@ -50,7 +50,7 @@ async function connect(p,actions=true) {
   await click(p,"Review access");
   if(actions) await p.getByLabel("Allow these actions").check({timeout:4000});
   await shot(p,"grant");
-  await click(p,"Save access");
+  await click(p,"Connect");
   await expect(p.locator("#actions .connected")).toBeVisible();
 }
 async function place(p,slot) {
@@ -110,7 +110,13 @@ async function conversation() {
   await click(p,"Review agent proposals");
   await click(p,"Preview proposal");
   await expect(p.locator("#review")).toBeVisible();
+  await expect(block(p,"saved")).toContainText("Preview · Live data is off");
+  await expect(block(p,"saved")).not.toContainText("Coast archive");
   await shot(p,"proposal");
+  if (run.preview>0) {
+    console.log("Reviewing the proposal without live browser data");
+    await p.waitForTimeout(run.preview*1000);
+  }
   await click(p,"Accept proposal");
   await expect(block(p,"work")).toContainText("Waiting for access");
   await connect(p);
@@ -259,6 +265,25 @@ async function trust() {
   await expect(saved).toContainText("Waiting for access");
   await expect(saved).not.toContainText("Coast archive");
   console.log("Default denial, read-only access, blocked CDP, private exports, import isolation, revocation and edited definition invalidation passed");
+  // The same HTML and the same JSON on the public editor's loopback origin
+  // run inside a real WebView2 with WebMCP, without the built-in capability.
+  const web=(await workspace()).find(t=>t.domain==="127.0.0.1" && t.title!=="Harbor Books");
+  expect(web).toBeTruthy();
+  await switchTab(web.id);
+  const info=await invoke("browser_get_page_info",{waitForReady:true,waitForTool:"canvas_context",timeoutMs:10000});
+  expect(JSON.stringify(info)).toContain("http://127.0.0.1:4178/canvas/");
+  const ordinary=pages().find(t=>t.url().startsWith("http://127.0.0.1:4178/canvas/"));
+  const imported=await invoke("canvas_create",{json:file});
+  expect(imported.id).toBeTruthy();
+  expect(imported.id).not.toBe(original);
+  expect((await byId("saved")).connection).toBe("disconnected");
+  await expect(block(ordinary,"saved")).toContainText("Disconnected");
+  await expect(ordinary.locator("#page")).not.toContainText("Coast archive");
+  await expect(block(ordinary,"search").getByRole("searchbox")).toBeDisabled();
+  await click(ordinary,"Learn more");
+  await expect(ordinary.getByRole("dialog")).toContainText("built-in Canvas");
+  await expect(ordinary.getByRole("button",{name:/^(Connect|Save access)$/})).toHaveCount(0);
+  console.log("Ordinary WebView2 accepted the portable document through WebMCP and remained disconnected in the same profile.");
 }
 async function update() {
   await smoke();

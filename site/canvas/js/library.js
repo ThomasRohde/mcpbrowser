@@ -101,7 +101,9 @@ export function exportMenu(ui) {
   }
   item("present","Interactive HTML","Single offline file with live charts and controls. Excludes comments.",async()=>download(fileName(doc,"html"),await exportHtml(doc),"text/html"));
   item("files","Canvas JSON","Editable copy with embedded data, formulas and notes.",()=>download(fileName(doc,"json"),JSON.stringify(toExport(doc),null,2),"application/json"));
-  item("text","Print or save PDF","Print the current view using your browser. Tables show the current page.",()=>{d.close(); window.print();});
+  const printNote=ui.runtime?.connected?"Prints the visible page, including live browser data. Check the preview before sharing.":
+    "Print the current view using your browser. Tables show the current page.";
+  item("text","Print or save PDF",printNote,()=>{d.close(); window.print();});
   const table = ui.model.tables[ui.focused];
   if (table) item("table","Visible data as CSV","All rows after filtering, with calculated columns.",()=>{
     const quote = value => {

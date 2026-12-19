@@ -80,7 +80,8 @@ export function connections(ui,after) {
       const allow=el("input",{type:"checkbox",checked:rt.data.actions});
       if (writes.size) d.append(el("label",{class:"allow-actions"},allow,"Allow these actions"));
       d.append(hint("Only this document in this profile. Applies to installed copies with matching definitions. Changes to connections require a new review."));
-      const grant=button("connect","Save access",trusted(async()=>{
+      const grantLabel=rt.connected?"Save access":"Connect";
+      const grant=button("connect",grantLabel,trusted(async()=>{
         saved(ui,doc,revision);
         grant.disabled=true;
         try {
@@ -90,7 +91,7 @@ export function connections(ui,after) {
           if (rt.connected && after) await after();
           else toast("Access saved");
         } catch(e) {grant.disabled=false;throw e;}
-      }),rt.connected?"Save access":"Connect","primary");
+      }),grantLabel,"primary");
       const revoke=button("close","Revoke access",trusted(async()=>{
         await request("revoke",{doc});
         d.close();
@@ -110,8 +111,9 @@ export function notice(runtime,onReview) {
   bar.hidden=!runtime.active || status==="connected" || status==="paused" || status==="loading";
   if (bar.hidden || bar.dataset.status===status) return;
   bar.dataset.status=status;
+  const label=native?"Review access":"Learn more";
   bar.replaceChildren(icon("connect",17),el("span",{text:status==="unauthorized"?"Browser data is off":states[status]}),
-    button(null,"Review access",trusted(onReview),native?"Review access":"Learn more"));
+    button(null,label,trusted(onReview),label));
 }
 
 export async function install(ui) {

@@ -291,7 +291,7 @@ function body(block, ctx, original) {
   if (p.live || p.run) {
     if (ctx.connection) return ctx.connection(block,ctx,()=>table(block,ctx));
     return el("div",{class:"cv-offline"},el("strong",{text:p.caption || p.label || "Browser data"}),
-      el("span",{text:"Disconnected · Requires Ternlet"}));
+      el("span",{text:ctx.previewConnections?"Preview · Live data is off":"Disconnected · Requires Ternlet"}));
   }
   // Browser titles and website results must never turn into Markdown links.
   if (ctx.privateValues && original.text !== p.text) {
@@ -361,7 +361,7 @@ export function renderDoc(page, styleEl, doc, options = {}) {
     for (const b of children.get(parent) ?? []) {
       const props = model.resolved[b.id] ?? b.props;
       const key = JSON.stringify([b.type, props, model.errors[b.id], controls.get(props.target), model.tables[b.id]?.indices,
-        ctx.privateValues, (props.live || props.run) && ctx.connectionKey?.(b)]);
+        ctx.privateValues, ctx.previewConnections, (props.live || props.run) && ctx.connectionKey?.(b)]);
       const n = old.get(b.id) ?? el("section", { "data-id": b.id });
       nodes.set(b.id, n);
       const tableOwner = b.type === "table" ? ctx.tables : null;

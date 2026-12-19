@@ -19,7 +19,7 @@ test("ordinary Canvas offers five disconnected designs and manual source authori
   await page.locator('#actions [data-action="connections"]').click();
   await expect(page.getByRole("dialog")).toContainText("Providers, task progress");
   await expect(page.getByRole("dialog")).toContainText("Go to tab");
-  await expect(page.getByRole("button",{name:"Save access"})).toHaveCount(0);
+  await expect(page.getByRole("button",{name:/^(Connect|Save access)$/})).toHaveCount(0);
   await page.getByRole("dialog").getByRole("button",{name:"Close",exact:true}).click();
   await page.reload();
   await expect(table).toContainText("Disconnected");
@@ -36,6 +36,7 @@ test("a web page cannot opt into the bundled channel with a fragment or a WebVie
   await expect(page.locator("#page .cv-omnibox input")).toBeDisabled();
   await expect(page.locator("#appOptions")).toHaveCount(0);
   await expect(page.locator("#connectionNotice")).toContainText("Disconnected");
+  await expect(page.getByRole("button",{name:"Learn more",exact:true})).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.locator("#top")).toBeVisible();
   expect(await page.evaluate(()=>window.sent)).toEqual([]);
