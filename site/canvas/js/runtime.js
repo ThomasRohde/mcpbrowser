@@ -1,16 +1,24 @@
-// Only the compiled editor gets this channel. WebView2 checks the controller
-// identity, message source, current origin and profile again on the Rust side.
+// Addresses select a probe, never a permission. Only a positive reply from
+// the dedicated controller enables native operations. The published page has
+// three messages of its own and cannot use the editor's channel.
 import { manifest } from "./connections.js";
 import { el, button, row, modal, hint, toast, icon } from "./ui.js";
 
-const bridge=globalThis.location?.origin==="https://canvas.ternlet.invalid" && location.pathname==="/" && window===window.top && window.chrome?.webview;
-export const native=!!bridge;
+const topLevel=typeof window!=="undefined" && window===window.top;
+const webview=topLevel && window.chrome?.webview;
+const bundled=webview && location.origin==="https://canvas.ternlet.invalid" && location.pathname==="/" && !location.search;
+const site=topLevel && location.origin==="https://thomasrohde.github.io" && ["/ternlet/canvas/","/ternlet/canvas/index.html"].includes(location.pathname);
+const ternlet=!!(webview && window.__TERNLET_BRIDGE_INSTALLED__);
+const bridge=(bundled || (site && ternlet)) && webview;
 const pending=new Map();
 const changed=new EventTarget();
 let foreground=true;
+let gesture;
 if (bridge) bridge.addEventListener("message",e=>{
   const msg=e.data;
   if (msg?.type!=="internalResponse") return;
+  if (msg.requestId==="canvas.gesture") return gesture?.(msg);
+  if (!bundled) return pending.get(msg.requestId)?.(msg);
   if (msg.requestId==="canvas.changed") return changed.dispatchEvent(new CustomEvent("change",{detail:msg.result}));
   if (msg.requestId==="canvas.visibility") {
     foreground=msg.result===true;
@@ -19,7 +27,7 @@ if (bridge) bridge.addEventListener("message",e=>{
   pending.get(msg.requestId)?.(msg);
 });
 
-export function request(op,args={},signal) {
+function exchange(op,args={},signal,timeout=5000) {
   return new Promise((resolve,reject)=>{
     if (!bridge) return reject(Error("Open the built-in Canvas in Ternlet."));
     signal?.throwIfAborted();
@@ -30,7 +38,7 @@ export function request(op,args={},signal) {
       }
       finish({error:"Request cancelled."});
     };
-    const timer=setTimeout(()=>finish({error:"Request timed out. Check the browser before retrying."}),op==="website"?18000:5000);
+    const timer=setTimeout(()=>finish({error:"Request timed out. Check the browser before retrying."}),timeout);
     function finish(msg) {
       clearTimeout(timer);
       signal?.removeEventListener("abort",abort);
@@ -43,6 +51,45 @@ export function request(op,args={},signal) {
     try {bridge.postMessage({type:"internalRequest",op:"canvas."+op,requestId,args});}
     catch {finish({error:"Cannot reach Ternlet."});}
   });
+}
+
+const probe=bridge && await exchange(bundled?"environment":"handoff.probe",{},null,bundled?5000:1200).catch(()=>null);
+export const native=!!(bundled && probe?.protocol===1 && ["built_in","installed"].includes(probe.editor));
+export const handoffAvailable=!!(site && probe?.protocol===1 && probe.status==="available");
+export const client={
+  editor:native?probe.editor:"published",ternlet,native,handoffAvailable,
+  restricted:!topLevel || probe?.status==="restricted" || (!!bundled && !native),
+  older:!!(site && ternlet && !probe),
+};
+
+export function request(op,args={},signal) {
+  if (!native) return Promise.reject(Error("Open the built-in Canvas in Ternlet."));
+  return exchange(op,args,signal,op==="website"?18000:5000);
+}
+
+// Called synchronously in the button handler. Ternlet intercepts this fixed
+// target, verifies the top frame and the user gesture, and issues a challenge.
+// No document, ticket, identity or permission is encoded in the target.
+export function beginTransfer(event) {
+  return new Promise((resolve,reject)=>{
+    if (!handoffAvailable || !event.isTrusted || gesture) return reject(Error("Use Open in Ternlet Canvas in this tab."));
+    const timer=setTimeout(()=>finish({error:"Ternlet didn’t respond. Try again or save a JSON copy."}),4500);
+    function finish(msg) {
+      clearTimeout(timer);
+      gesture=null;
+      if (msg.ok && msg.result?.ticket) resolve(msg.result.ticket);
+      else reject(Error(msg.error || "Could not start the transfer."));
+    }
+    gesture=finish;
+    try {window.open("https://canvas.ternlet.invalid/#open-from-web","_blank","noopener");}
+    catch {finish({error:"Ternlet could not open a new tab."});}
+  });
+}
+
+export function sendTransfer(ticket,copy) {
+  if (!handoffAvailable) return Promise.reject(Error("Transfer unavailable."));
+  if (!copy) return exchange("handoff.cancel",{ticket}).catch(()=>{});
+  return exchange("handoff.send",{ticket,...copy},null,32000);
 }
 
 // The dialog and its controls live outside the document's CSS scope.
@@ -116,6 +163,7 @@ export class Runtime {
     this.queries=new Map();
     this.siteChoices=new Map();
     this.data={status:native?"loading":"disconnected"};
+    this.opening=!!probe?.opening;
     this.defs=[];
     this.active=false;
     this.generation=0;
@@ -171,12 +219,35 @@ export class Runtime {
   get connected() {return this.data.status==="connected";}
   get temporaryInputs() {return native && this.active;}
   status(id) {
-    if (this.results.get(id)?.error) return "error";
+    if (!this.connected) return this.data.status;
+    const live=this.defs.find(item=>item.id===id)?.live;
+    if (live?.source==="website") {
+      const tools=this.data.tools?.filter(t=>t.name===live.tool && t.readOnly)??[];
+      if (!tools.length) return "source_unavailable";
+      if (!tools.some(t=>t.status==="Available")) return "restricted";
+      const result=this.results.get(id);
+      if (result?.error) return "source_unavailable";
+      if (!result?.rows) return "awaiting_read";
+    }
     return this.data.status;
   }
 
+  // WebView2 can still report #receive as the sender for the first message
+  // after replaceState. Keep reads paused until the host sees the editor.
+  async enteredEditor() {
+    if (!this.opening) return;
+    try {
+      for (const delay of [0,16,32,64,128,256,512]) {
+        if (delay) await new Promise(resolve=>setTimeout(resolve,delay));
+        if (!(await request("environment")).opening) break;
+      }
+    } catch { /* refresh handles an unavailable host and retries */ }
+    this.opening=false;
+    await this.refresh();
+  }
+
   async refresh() {
-    if (!native || !this.active || document.hidden || !foreground) return;
+    if (!native || !this.active || this.opening || document.hidden || !foreground || location.hash==="#receive") return;
     if (this.reading) return this.reading;
     const generation=this.generation;
     clearTimeout(this.timer);

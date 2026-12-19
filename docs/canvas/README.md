@@ -6,7 +6,9 @@ Make a page with live numbers, a spatial board or a story. A human and a connect
 
 The built-in editor at `ternlet://canvas` can turn an editable page into a working part of the browser. Ask for a personal start page, follow agent activity in a dashboard, group your tabs, try a browser theme or pair a website with a sidebar. Each example uses the same blocks available to you and your agent.
 
-[Get started in Ternlet](living.md) · [Visual walkthrough](walkthrough.md) · [Connections and permissions](connections.md) · [Verification report](living-checklist.md)
+To connect a dashboard you made on the website, open it in a regular Ternlet tab and choose **Open in Ternlet Canvas**. Choose **Connect** in the new tab when you're ready. Your web original stays in **Your canvases** on the website.
+
+[Open a saved web canvas](handoff.md) · [Get started in Ternlet](living.md) · [Visual walkthrough](walkthrough.md) · [Connections and permissions](connections.md) · [Verification report](living-checklist.md)
 
 ## Run locally
 

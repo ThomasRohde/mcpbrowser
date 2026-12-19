@@ -1,6 +1,43 @@
 # Agent interface
 
-The page registers fourteen tools when the host exposes WebMCP. Start with `canvas_context`. Use the host’s own tool names if it adds a suffix. Some hosts return a JSON string and some decode the object. Wait for page registration on navigation and discover again. The page cannot initiate a chat, determine which model is connected or coordinate two agents outside the current document.
+The editor registers fourteen authoring tools when the host exposes WebMCP. A compatible web tab also registers `canvas_request_handoff`. Start with `canvas_context`. Use the host’s own names if it adds a suffix. Some hosts return a JSON string and some decode the object. Discover tools again after navigation. Installed views and standalone exports have no editing tools.
+
+## Check the editor before building
+
+Read `canvas_context.environment` before planning a connected page or installation. `canvas_guide` includes the same information for the start and connections topics. Ternlet's `browser_get_page_info.canvas` and `ternlet_describe` (Canvas topic, `environment` field) give a host-level hint. The current document’s context determines what to do next. Browser tools alone tell you nothing about a particular document’s access.
+
+For example, a connected design on the website in a compatible regular tab reports these fields.
+
+```json
+{
+  "editor": "published",
+  "host": "ternlet",
+  "nativeConnections": false,
+  "handoffAvailable": true,
+  "installationAvailable": false,
+  "capability": "through_handoff",
+  "permission": "unsupported",
+  "actionsAllowed": false,
+  "connection": "disconnected_preview",
+  "recommendedAction": "open_in_ternlet_canvas"
+}
+```
+
+| What the editor reports | How to respond |
+| --- | --- |
+| `open_in_ternlet_canvas` | Offer a copy before substantial connected work. Call `canvas_request_handoff` with `{"revision":"<current revision>"}`. From Home the same invitation opens the built-in home without creating a document. |
+| `finish_edits`, `review_proposals` or `finish_review` | Let the user finish their edits or review first. A proposal preview has no live access. |
+| `await_user`, `wait` or `continue_in_builtin_tab` | End the turn. Leave the web original alone. Never infer success from an invitation. |
+| Unsupported or restricted | Follow the returned `guidance`. Update an older Ternlet, use a regular tab or save Canvas JSON for import. A generic WebMCP host may expose editing without any browser connection. |
+| `built_in` | Author here. With no definitions, permission starts at `not_requested`. For `required`, `revoked` or `changed` leave the decision to the user. Respect a refusal. |
+| `granted` | Read access and `actionsAllowed` are independent. `actionsRequested` only describes authored intent. Never invoke a button or infer permission to act. |
+| `paused`, `loading`, `unavailable` or `source_unavailable` | Follow the guidance to activate, wait or check a source. Avoid recreating the document or asking for another grant. |
+| Website `restricted` or `awaiting_read` | Document access can coexist with a locked website or a pending user choice. The user controls website permissions, tab selection and each Read. |
+| Installed app | Ask the user to select **App options → Edit original**, then discover the editor tools. |
+
+An invitation returns `status: "awaiting_user"`. Ask the user to select **Open in Ternlet Canvas**. Only they can confirm, choose **Connect**, allow actions or install. The built-in tab can offer **Continue with agent**. Sending that draft starts a new turn associated with the destination. External clients may require the user to select the destination themselves.
+
+In the new turn, wait for `browser_get_page_info` with `{"waitForReady":true,"waitForTool":"canvas_context","timeoutMs":10000}` where available. Confirm `editor: "built_in"` and read a fresh ID and revision. Inspect the transferred work and propose changes against that revision. Discard old tool handles, IDs and revisions. Use `canvas_create` only if a new document is wanted. See the [handoff guide](handoff.md).
 
 ## Build a connected page
 
@@ -16,8 +53,8 @@ Ternlet's MCP hub provides `ternlet_describe` independently of the page. Omit ar
 
 For workspace, tools and tasks, use `offset` and `limit` (default 15, maximum 50), and follow `nextOffset` until null. Narrow to a numeric `tabId` when appropriate. Respect tab exposure and private-tab exclusions. An inaccessible target can return `unauthorized`. Do not retry with a different identity.
 
-1. Use `ternlet_describe` with `{"topic":"canvas"}`. Ask to open the built-in editor or use `browser_navigate` with `{"url":"ternlet://canvas"}` in a suitable tab. Discover `canvas_context` after the page is ready.
-2. Read `canvas_guide` with `{"topic":"connections"}`. Create an editable copy using `canvas_create` and `{"example":"my-ternlet"}`. Other IDs are `mission-control`, `tab-gardener`, `browser-designer` and `site-companion`.
+1. Use `ternlet_describe` with `{"topic":"canvas"}`. For an existing page, follow the environment guidance above. For a fresh start, open `ternlet://canvas` in a free regular tab and discover `canvas_context` after the page is ready.
+2. Read `canvas_guide` with `{"topic":"connections"}`. For a new design, create an editable copy using `canvas_create` and `{"example":"my-ternlet"}`. Other IDs are `mission-control`, `tab-gardener`, `browser-designer` and `site-companion`.
 3. Inspect `{"ids":["heading","work"],"include":["props"]}` with `canvas_inspect`. Save the returned revision. This tool reports the authored defaults and connection status. Live rows, temporary inputs, computed private values and connected block bounds stay in the renderer.
 4. Substitute the current revision in this `canvas_edit` request.
 

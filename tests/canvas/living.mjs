@@ -4,7 +4,7 @@ import { chromium, expect } from "@playwright/test";
 import { readFile,writeFile } from "node:fs/promises";
 import { APPS } from "../../site/canvas/js/examples/apps.js";
 import { join } from "node:path";
-const run=JSON.parse((await readFile(new URL("output/living.json",import.meta.url),"utf8")).replace(/^\uFEFF/,""));
+const run=JSON.parse((await readFile(process.argv[3]??new URL("output/living.json",import.meta.url),"utf8")).replace(/^\uFEFF/,""));
 const client=new Client({name:"living-canvas-integration",version:"1"});
 const transport=new StdioClientTransport({command:run.exe,args:["--mcp-stdio-bridge","127.0.0.1:"+run.port]});
 async function invoke(name,args={}) {
@@ -84,6 +84,9 @@ async function install() {
   await writeFile(join(run.directory,"personal.json"),JSON.stringify(file,null,2));
   const installed=await place(p,"newTab");
   await expect(block(installed,"saved")).toContainText("Coast archive");
+  expect((await invoke("browser_get_page_info")).canvas).toMatchObject({
+    editor:"installed",nativeConnections:true,installationAvailable:false,handoffAvailable:false
+  });
   await expect(installed.locator("#top")).toBeHidden();
   await shot(installed,"new-tab");
   await writeFile(join(run.directory,"installed.json"),JSON.stringify({id}));
@@ -253,6 +256,7 @@ async function trust() {
   await click(p,"Connections");
   await click(p,"Revoke access");
   await expect(saved).toContainText("Waiting for access");
+  expect((await invoke("canvas_context")).environment).toMatchObject({permission:"revoked",actionsAllowed:false});
   await expect(saved).not.toContainText("Coast archive");
   await invoke("canvas_open",{id:original});
   await expect(saved).toContainText("Coast archive");
@@ -263,6 +267,7 @@ async function trust() {
   ]});
   expect(modified.changed,modified.error).toBe(true);
   await expect(saved).toContainText("Waiting for access");
+  expect((await invoke("canvas_context")).environment).toMatchObject({permission:"changed",actionsAllowed:false});
   await expect(saved).not.toContainText("Coast archive");
   console.log("Default denial, read-only access, blocked CDP, private exports, import isolation, revocation and edited definition invalidation passed");
   // The same HTML and the same JSON on the public editor's loopback origin
@@ -281,7 +286,10 @@ async function trust() {
   await expect(ordinary.locator("#page")).not.toContainText("Coast archive");
   await expect(block(ordinary,"search").getByRole("searchbox")).toBeDisabled();
   await click(ordinary,"Learn more");
-  await expect(ordinary.getByRole("dialog")).toContainText("built-in Canvas");
+  await expect(ordinary.getByRole("dialog")).toContainText("Open Canvas → Import JSON");
+  expect((await invoke("canvas_context")).environment).toMatchObject({
+    editor:"published",nativeConnections:false,handoffAvailable:false,recommendedAction:"import_json_in_ternlet"
+  });
   await expect(ordinary.getByRole("button",{name:/^(Connect|Save access)$/})).toHaveCount(0);
   console.log("Ordinary WebView2 accepted the portable document through WebMCP and remained disconnected in the same profile.");
 }
@@ -373,6 +381,7 @@ async function designer() {
 async function site() {
   await smoke();
   const p=pages().find(p=>p.url().startsWith(origin));
+  const editor=(await workspace()).find(t=>t.active).id;
   const source=await tabByTitle("Harbor Books");
   expect(source).toBeTruthy();
   await author("site-companion");
@@ -412,9 +421,18 @@ async function site() {
   await expect(panel.locator("#page")).toContainText("changed or closed",{timeout:6500});
   await expect(panel.locator("#page")).not.toContainText("Field Notes");
   await shot(panel,"lost-site");
+  await switchTab(editor);
+  await expect.poll(async()=>(await invoke("canvas_context")).environment,{timeout:8000}).toMatchObject({
+    permission:"granted",connection:"source_unavailable",recommendedAction:"retry_source"
+  });
+  await switchTab(source);
   await books.getByText("Back to the catalog").click();
   await read("Fiction","The Last Ferry");
   await shot(panel,"reconnected");
+  await switchTab(editor);
+  await expect.poll(async()=>(await invoke("canvas_context")).environment,{timeout:8000}).toMatchObject({
+    permission:"granted",connection:"awaiting_read",recommendedAction:"choose_website"
+  });
   console.log("Real website discovery, bound read, cancelled write, approved write, invalidation and reconnection passed");
 }
 async function smoke() {
@@ -451,6 +469,10 @@ async function siteErrors(locked) {
   const source=await tabByTitle("Harbor Books");
   await author("site-companion");
   await connect(p);
+  await expect.poll(async()=>(await invoke("canvas_context")).environment).toMatchObject({
+    permission:"granted",connection:locked?"restricted":"awaiting_read",
+    recommendedAction:locked?"review_site_permission":"choose_website"
+  });
   const panel=await place(p,"sidebar");
   await switchTab(source);
   const books=pages().find(p=>p.url()===run.local+"/books");
@@ -526,10 +548,11 @@ try {
   else if(phase==="dashboard") await dashboard();
   else if(phase==="trust") await trust();
   else if(phase==="update") await update();
+  else if(phase.startsWith("handoff")) await (await import("./handoff.mjs")).journey(phase,{run,host,invoke,pages,shot,settled,click,block,workspace,switchTab,visit});
   else throw Error("Unknown journey "+phase);
 } catch(e) {
   for (const [i,p] of pages().entries()) {
-    if (!p.url().startsWith(origin)) continue;
+    if (!p.url().startsWith(origin) && !p.url().startsWith("https://thomasrohde.github.io/ternlet/canvas/")) continue;
     await shot(p,"failure-"+i).catch(()=>{});
     console.log("View",p.url(),(await p.locator("#toast").textContent({timeout:1000}).catch(()=>"")));
   }

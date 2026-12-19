@@ -291,7 +291,7 @@ function body(block, ctx, original) {
   if (p.live || p.run) {
     if (ctx.connection) return ctx.connection(block,ctx,()=>table(block,ctx));
     return el("div",{class:"cv-offline"},el("strong",{text:p.caption || p.label || "Browser data"}),
-      el("span",{text:ctx.previewConnections?"Preview · Live data is off":"Disconnected · Requires Ternlet"}));
+      el("span",{text:ctx.previewConnections?"Preview · Live data is off":"Live data is off in this copy"}));
   }
   // Browser titles and website results must never turn into Markdown links.
   if (ctx.privateValues && original.text !== p.text) {
@@ -340,11 +340,28 @@ export function themeStyle(page, t) {
   })) if (v) page.style.setProperty("--" + k, v);
 }
 
+// An empty projection is not a measurement of zero. Use the existing
+// calculation graph to mark live metrics in the view only. Keep authored
+// formulas, local data, the inspector and validation results intact.
+function missingInputs(doc,model,ctx) {
+  const missing=new Set(doc.blocks.filter(b=>b.props.live &&
+    (!ctx.privateValues || ctx.waitingForResult?.(b))).map(b=>b.id));
+  if (!missing.size) return missing;
+  const users=new Map();
+  for (const [id,deps] of Object.entries(model.deps)) for (const dep of deps) {
+    if (!users.has(dep)) users.set(dep,[]);
+    users.get(dep).push(id);
+  }
+  for (const id of missing) for (const linked of users.get(id)??[]) missing.add(linked);
+  return missing;
+}
+
 // Reconcile keyed nodes. An agent editing another part of the page must
 // never destroy the current selection, slider capture or inline draft.
 export function renderDoc(page, styleEl, doc, options = {}) {
   const model = options.model ?? calculate(doc);
   const ctx = { tables: Object.create(null), ...options, model, doc };
+  const missing=missingInputs(doc,model,ctx);
   themeStyle(page, doc.theme);
   styleEl.textContent = scopeCss(doc.css);
   const old = new Map(Array.from(page.querySelectorAll(".cv-block"), n => [n.dataset.id, n]));
@@ -359,7 +376,9 @@ export function renderDoc(page, styleEl, doc, options = {}) {
   function draw(grid, parent) {
     let cursor = grid.firstElementChild;
     for (const b of children.get(parent) ?? []) {
-      const props = model.resolved[b.id] ?? b.props;
+      let props = model.resolved[b.id] ?? b.props;
+      if (b.type==="stat" && missing.has(b.id) && !b.props.literal && String(b.props.value).startsWith("="))
+        props={...props,value:"—",trend:"",delta:""};
       const key = JSON.stringify([b.type, props, model.errors[b.id], controls.get(props.target), model.tables[b.id]?.indices,
         ctx.privateValues, ctx.previewConnections, (props.live || props.run) && ctx.connectionKey?.(b)]);
       const n = old.get(b.id) ?? el("section", { "data-id": b.id });

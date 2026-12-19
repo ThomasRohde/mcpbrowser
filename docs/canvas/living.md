@@ -11,7 +11,7 @@ Try an editable start page, a dashboard that stays pinned or a panel beside the 
 3. Choose **Review access**, check the data sources and optional actions, then choose **Connect**. Use **Install → Preview** to try the layout and **Esc** to return.
 4. Choose **Install → New tab → Install here**. Press **Ctrl+T** to see your page. You can remove it or revoke access from **Ctrl+K → Manage Canvas apps and connections**.
 
-The [public editor](https://thomasrohde.github.io/ternlet/canvas/) keeps its own library. To bring a design into Ternlet, export **Canvas JSON**, then use **Import JSON** in the built-in editor and review access there.
+The [public editor](https://thomasrohde.github.io/ternlet/canvas/) keeps its own library. From the built-in editor choose **Your canvases → Open web library** to find a design saved on the website in this profile. Choose **Open in Ternlet Canvas** on the web document, review the requests in the new tab and choose **Connect**. Leave **Allow these actions** off for read-only access. If the button is missing, see [compatible versions and manual transfer](handoff.md).
 
 ## Launch the local playground
 

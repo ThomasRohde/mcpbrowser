@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-19
+
+### Added
+- [Open in Ternlet Canvas](docs/canvas/handoff.md) opens an editable copy of a saved web canvas in a new built-in tab. The original, its history and snapshots stay in the web library. The copy starts without access. Reopening the same revision keeps your built-in edits.
+- Agents can check the current editor, transfer support and connection status. On a compatible website they can invite you to open the document in Ternlet. You decide whether to move, connect and continue the conversation.
+
+### Changed
+- Connections puts the next step first, labels requested and granted access separately and keeps actions optional. Older versions, other browsers and private tabs get instructions for saving a copy. The built-in library links to your saved web canvases.
+
 ## [1.16.1] - 2026-12-19
 
 ### Fixed

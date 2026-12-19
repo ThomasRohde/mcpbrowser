@@ -6,11 +6,43 @@ use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 use webmcp_protocol::ToolDescriptor;
 
+/// Host capabilities for this tab. The editor separately reports per-document
+/// permissions and previews, which can change without navigation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanvasEnvironment {
+    Published { handoff: bool },
+    BuiltIn,
+    Installed,
+    Opening,
+    Restricted,
+}
+
+impl CanvasEnvironment {
+    pub fn describe(self) -> Value {
+        let (editor, action) = match self {
+            Self::Published { handoff: true } => ("published", "open_in_ternlet_canvas"),
+            Self::Published { handoff: false } => ("published", "check_transfer_options"),
+            Self::BuiltIn => ("built_in", "check_canvas_context"),
+            Self::Installed => ("installed", "edit_original"),
+            Self::Opening => ("opening", "wait"),
+            Self::Restricted => ("restricted", "use_regular_tab"),
+        };
+        json!({
+            "editor":editor,"host":"ternlet",
+            "nativeConnections":matches!(self, Self::BuiltIn | Self::Installed),
+            "installationAvailable":self == Self::BuiltIn,
+            "handoffAvailable":matches!(self, Self::Published { handoff:true }),
+            "recommendedAction":action,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ToolDiscovery {
     pub loading: bool,
     pub has_site_tools_control: bool,
     pub native_count: usize,
+    pub canvas: Option<CanvasEnvironment>,
 }
 
 impl ToolDiscovery {
@@ -133,6 +165,7 @@ fn describe(snap: &BrowserSnapshot, exposed: bool, timed_out: bool) -> Value {
         "exposurePolicy": snap.exposure_policy,
         "toolMode": if custom { "custom" } else { "native" },
         "hasSiteSkill": exposed && snap.active_has_site_skill,
+        "canvas": discovery.canvas.map(CanvasEnvironment::describe),
         "loading": discovery.loading,
         "waitTimedOut": timed_out,
         "hasSiteToolsControl": discovery.has_site_tools_control,
@@ -231,16 +264,47 @@ mod tests {
     }
 
     #[test]
+    fn canvas_capabilities_follow_the_target_controller() {
+        let mut snap = page();
+        for (host, native, handoff, install) in [
+            (
+                CanvasEnvironment::Published { handoff: true },
+                false,
+                true,
+                false,
+            ),
+            (
+                CanvasEnvironment::Published { handoff: false },
+                false,
+                false,
+                false,
+            ),
+            (CanvasEnvironment::Opening, false, false, false),
+            (CanvasEnvironment::BuiltIn, true, false, true),
+            (CanvasEnvironment::Installed, true, false, false),
+            (CanvasEnvironment::Restricted, false, false, false),
+        ] {
+            snap.discovery.canvas = Some(host);
+            let info = describe(&snap, true, false);
+            assert_eq!(info["canvas"]["nativeConnections"], native);
+            assert_eq!(info["canvas"]["handoffAvailable"], handoff);
+            assert_eq!(info["canvas"]["installationAvailable"], install);
+        }
+    }
+
+    #[test]
     fn private_tabs_hide_even_the_discovery_hint() {
         let mut snap = page();
         snap.discovery = ToolDiscovery {
             loading: true,
             has_site_tools_control: true,
             native_count: 38,
+            canvas: Some(CanvasEnvironment::BuiltIn),
         };
         snap.active_tools = vec![descriptor("customCached")];
         let info = describe(&snap, false, false);
         assert_eq!(info["webmcpTools"], json!([]));
+        assert!(info["canvas"].is_null());
         assert_eq!(info["hasSiteToolsControl"], false);
         assert_eq!(info["nativeToolCount"], 0);
         assert_eq!(info["loading"], false);

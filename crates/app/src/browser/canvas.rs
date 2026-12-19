@@ -1,5 +1,6 @@
 //! Native boundary for the built-in Canvas. Discovery is intentionally a projection,
 //! never a serialization of AppSettings, messages or agent configuration.
+mod handoff;
 mod library;
 mod runtime;
 mod surfaces;
@@ -8,6 +9,7 @@ use super::{
     storage,
 };
 use crate::{omnibox::SearchEngine, settings::Preferences};
+use mcp_hub::{CanvasEnvironment, ToolDiscovery};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -15,6 +17,7 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct CanvasHost {
     library: library::Library,
+    handoff: Option<handoff::Transfer>,
     pub(super) sidebar: bool,
     companion_created: bool,
     foreground: Option<TabId>,
@@ -147,6 +150,38 @@ impl BrowserApp {
         }).collect()
     }
 
+    // Neither a matching URL nor a site's tool names confer native access.
+    // Only the dedicated controller can be a built-in editor or installed app.
+    fn canvas_environment(&self, tab: &TabState) -> Option<CanvasEnvironment> {
+        use webview_host::canvas::{CANVAS, RECEIVE, is_canvas, is_published};
+        if tab.is_inprivate {
+            return None;
+        }
+        let host = self.webview_host.as_ref();
+        if is_canvas(&tab.url) {
+            return Some(if tab.url == RECEIVE || tab.loading {
+                CanvasEnvironment::Opening
+            } else if !host.is_some_and(|h| h.canvas_active(tab.id)) {
+                CanvasEnvironment::Restricted
+            } else if tab.url.strip_prefix(CANVAS).is_some_and(|s| s.starts_with("#app=")) {
+                CanvasEnvironment::Installed
+            } else {
+                CanvasEnvironment::BuiltIn
+            });
+        }
+        if is_published(&tab.url) {
+            let handoff = !tab.loading
+                && tab.native_tools.iter().any(|t| t.name == "canvas_request_handoff")
+                && host.is_some_and(|h| h.canvas_source(tab.id, &tab.url).is_some());
+            return Some(CanvasEnvironment::Published { handoff });
+        }
+        None
+    }
+
+    pub(super) fn discovery_for(&self, tab: &TabState) -> ToolDiscovery {
+        ToolDiscovery { canvas: self.canvas_environment(tab), ..tab.discovery() }
+    }
+
     pub(super) fn describe_ternlet(&self, args: Value, embedded: bool) -> Result<Value, String> {
         let q: Query = serde_json::from_value(args).map_err(|_| "Invalid discovery query")?;
         let topic = q.topic.as_deref().unwrap_or("overview");
@@ -171,13 +206,26 @@ impl BrowserApp {
         if q.tab_id.is_some() && tabs.is_empty() {
             return Ok(json!({"status":"unauthorized","reason":"Tab unavailable in this context"}));
         }
+        let target = q.tab_id.map(TabId).unwrap_or(active);
+        let environment = if matches!(topic, "overview" | "canvas") {
+            if target != active && !embedded && policy != TabExposurePolicy::AllTabsNamespaced {
+                return Ok(json!({"status":"unauthorized","reason":"Select the tab first"}));
+            }
+            match tabs.iter().find(|t| t.id == target) {
+                Some(tab) => self.canvas_environment(tab),
+                None => Some(CanvasEnvironment::Restricted),
+            }
+        } else {
+            None
+        };
         let prefs = Preferences::read(&self.settings);
         Ok(match topic {
             "overview" => json!({
                 "product":"Ternlet", "version":env!("CARGO_PKG_VERSION"),
                 "topics":["settings","workspace","agents","tasks","tools","canvas"],
                 "workspace":{"tabs":tabs.len(), "exposure":policy.label(),"private":"unavailable"},
-                "canvas":{"status":"supported","open":"ternlet://canvas","surfaces":["newTab","dashboard","sidebar"]},
+                "canvas":{"status":"supported","open":"ternlet://canvas","environment":environment.map(CanvasEnvironment::describe),
+                    "surfaces":["newTab","dashboard","sidebar"]},
                 "next":"Use topic canvas to build a live document. Use topic settings with preview for a read-only comparison. Never request credentials."
             }),
             "settings" => json!({
@@ -236,17 +284,22 @@ impl BrowserApp {
                 page(&q, tools)
             }
             "canvas" => json!({
-                "open":{"tool":"browser_navigate","url":"ternlet://canvas"},
+                "environment":environment.map(CanvasEnvironment::describe),
+                "first":"Check this tab and canvas_context.environment before building. Browser tools do not enable native bindings. Preserve the web original. Never navigate it away.",
+                "open":"For a fresh start use Ctrl+K → Open Canvas in Ternlet. Existing web documents stay in the web library.",
+                "transfer":"If handoffAvailable, offer canvas_request_handoff with the current revision, then end this turn. The user opens a new tab. There, rediscover browser_get_page_info with waitForTool canvas_context and read the new id and revision. If unsupported, follow canvas_context guidance.",
                 "author":["canvas_context","canvas_guide","canvas_create","canvas_edit","canvas_inspect"],
                 "sources":["tabs","favorites","tasks","preferences","tools","website"],
                 "actions":["activate","openFavorite","open","pin","surface","refresh","preferences","restore","invoke"],
                 "surfaces":["newTab","dashboard","sidebar"],
                 "examples":["my-ternlet","mission-control","tab-gardener","browser-designer","site-companion"],
-                "start":{"tool":"canvas_create","arguments":{"example":"my-ternlet"}},
+                "start":if environment==Some(CanvasEnvironment::BuiltIn) {
+                    json!({"tool":"canvas_create","arguments":{"example":"my-ternlet"}})
+                } else {Value::Null},
                 "permissions":{"standalone":"disconnected","private":"disabled","grant":"user only, per profile and document",
                     "website":"user chooses a live registration and approves the arguments"},
                 "favorites":"Use the favorites tools on ternlet://favorites, or bind favorites for the user. No history or cookies in feeds.",
-                "example":"Open the built-in Canvas. Use canvas_guide with topic connections, canvas_create and canvas_edit (validate then propose). Ask the user to review access and install. Use App options > Edit original to update an installed copy."
+                "example":"In the built-in editor use canvas_guide with topic connections and canvas_edit (validate then propose). Create only for a new document. Only the user reviews connections, enables actions or installs. Use App options → Edit original for an installed app."
             }),
             _ => return Err("Unknown topic. Start with ternlet_describe({})".into()),
         })

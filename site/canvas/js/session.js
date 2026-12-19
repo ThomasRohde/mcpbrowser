@@ -2,7 +2,7 @@
 // increasing timestamp. Compare it before planning and again inside IndexedDB.
 import * as store from "./store.js";
 import {
-  Tx, clone, contentOf, fromExport, migrate, migrateChange, newDoc, newId, rebaseInverse,
+  Tx, clone, contentOf, fromExport, migrate, migrateChange, newDoc, newId, rebaseInverse, toExport, EXPORT_FORMAT,
   summarize, touchedIds, validateTree,
 } from "./model.js";
 import { changeDiff, prepare, revision } from "./commands.js";
@@ -12,6 +12,15 @@ import { discussion, moveAnchors, patchThreads, previewProposal, proposalData, p
 const conflict = () => Object.assign(Error("The canvas changed. Read the current context and retry against its revision."), { code: "stale" });
 const summary = tx => summarize(tx.ops).slice(0, 180);
 const stackLimit = 200;
+
+// Unlike a user-selected legacy file, a handoff must be lossless. Fail
+// closed if normalization would drop, truncate or rewrite authored fields.
+function sameContent(a,b) {
+  if (a===b) return true;
+  if (!a || !b || typeof a!=="object" || typeof b!=="object" || Array.isArray(a)!==Array.isArray(b)) return false;
+  const keys=Object.keys(a);
+  return keys.length===Object.keys(b).length && keys.every(k=>Object.hasOwn(b,k) && sameContent(a[k],b[k]));
+}
 
 // Keep dry runs small, even when a draft links many charts to a large table.
 // The full committed series and source row mappings remain in inspect.data.
@@ -144,6 +153,36 @@ export class Session {
 
   create(title, content) { return this.run(() => this.createNow(title, content)); }
 
+  transfer(id) {
+    return this.run(()=>this.guard(async()=>{
+      if (this.doc.id!==id || this.editing()) throw conflict();
+      if (this.atHome) return {start:true};
+      if (this.pending.length) throw Error("Review all pending proposals before opening a copy.");
+      await store.checkTransfer(this.doc);
+      const {format,version,canvas}=toExport(this.doc);
+      validateTree(canvas);
+      return {format,version,doc:id,revision:this.doc.updatedAt,content:JSON.stringify(canvas)};
+    }));
+  }
+
+  receive(copy) {
+    return this.run(async()=>{
+      if (copy.start) return this.startNow();
+      if (copy.format!==EXPORT_FORMAT || copy.version!==2 || typeof copy.content!=="string")
+        throw Error("Unsupported transfer format.");
+      const canvas=JSON.parse(copy.content);
+      const content=fromExport({format:copy.format,version:copy.version,canvas});
+      if (!sameContent(canvas,JSON.parse(JSON.stringify(content)))) throw Error("The new editor cannot preserve this version.");
+      const bytes=new TextEncoder().encode(JSON.stringify([copy.source,copy.revision,copy.content]));
+      const key=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),v=>v.toString(16).padStart(2,"0")).join("");
+      const doc={...newDoc(),...content,id:"c_"+crypto.randomUUID().replaceAll("-","")};
+      const saved=await store.receiveDoc(doc,key);
+      if (!saved.existing) this.announce(saved.id);
+      await this.openNow(saved.id);
+      return saved;
+    });
+  }
+
   remove(expected) {
     return this.run(() => this.guard(async () => {
       this.check(expected);
@@ -208,6 +247,8 @@ export class Session {
       const label = String(options.summary || summary(tx)).slice(0, 180);
       const meta = { actor, tool: options.tool || "edit", summary: label, signal };
       const result = { ids: tx.ids, revision: this.revision };
+      if (actor==="agent" && tx.doc.blocks.some(({props:p})=>p.live || p.run || p.preference))
+        result.hasConnections=true;
       if (actor === "agent" || mode !== "apply") {
         const model = calculate(tx.doc);
         result.errors = model.errors;

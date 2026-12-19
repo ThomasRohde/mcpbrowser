@@ -190,6 +190,17 @@ impl BrowserApp {
         let application = source
             .strip_prefix(CANVAS)
             .and_then(|s| s.strip_prefix("#app="));
+        if op == "environment" {
+            let editor = if application.is_some() { "installed" } else { "built_in" };
+            self.reply_internal(id, request, Ok(json!({
+                "protocol":1,"editor":editor,"opening":source == webview_host::canvas::RECEIVE
+            })));
+            return;
+        }
+        if source == webview_host::canvas::RECEIVE {
+            self.reply_internal(id, request, Err("Finish opening this canvas first.".into()));
+            return;
+        }
         let result = if op == "bootstrap" {
             let slot = args["slot"].as_str().unwrap_or("");
             if source == super::slot_url(slot) {
@@ -213,6 +224,21 @@ impl BrowserApp {
             Ok(json!({"status":"paused"}))
         } else if !self.canvas_visible(id) {
             Err("Canvas is in the background".into())
+        } else if op == "continue" {
+            // Only a foreground trusted editor can offer this fixed draft.
+            // Never copy website text into chat, submit it or rebind a turn.
+            if self.agent_busy {
+                Err("Finish the current agent turn before continuing here.".into())
+            } else {
+                if self.prompt_input.read(cx).value().is_empty() {
+                    let draft = "Continue our Canvas work in this built-in tab. Review the current canvas and propose the next changes here.";
+                    self.prompt_input.update(cx, |input, cx| {
+                        input.set_value(draft.to_string(), window, cx)
+                    });
+                }
+                self.focus_agent_chat(window, cx);
+                Ok(Value::Null)
+            }
         } else if op == "website" {
             match self.call_website(id, &request, &args, window, cx) {
                 Ok(()) => return,
@@ -279,7 +305,7 @@ impl BrowserApp {
             }
             "read" => {
                 let Some(grant) = lib.access(doc, defs) else {
-                    return Ok(json!({"status":"unauthorized"}));
+                    return Ok(json!({"status":"unauthorized","permission":lib.missing_access(doc)}));
                 };
                 let actions = grant.actions;
                 return Ok(self.canvas_data(defs, actions));

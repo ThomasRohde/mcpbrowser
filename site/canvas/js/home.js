@@ -6,7 +6,8 @@ import { calculate } from "./calc.js";
 import { gallery, pickFile } from "./library.js";
 import { GALLERY } from "./gallery.js";
 import { APPS } from "./examples/apps.js";
-import { native } from "./runtime.js";
+import { native, handoffAvailable } from "./runtime.js";
+import { openButton } from "./handoff.js";
 
 function introduction(ui) {
   const part = (title, text) => el("section", {}, el("h3",{text:title}),el("p",{text}));
@@ -81,11 +82,11 @@ export function home(ui) {
           button("plus","New canvas","new","New canvas","primary"),
           button("import","Import canvas JSON",()=>pickFile(ui,"canvas"),"Import JSON"))),
       liveExample(ui,featured)),
-    ...[native && browserApps(ui),examples,!native && browserApps(ui)].filter(Boolean),
+    ...[(native || handoffAvailable) && browserApps(ui),examples,!native && !handoffAvailable && browserApps(ui)].filter(Boolean),
     el("footer",{class:"home-browser"},
       el("img",{src:"mark.svg",alt:"",width:48,height:48}),
       el("div",{},el("h2",{text:"Ternlet for Windows"}),
-        el("p",{text:"In v1.16.1, install a canvas as your new tab, a pinned dashboard or a sidebar."})),
+        el("p",{text:"With Ternlet v1.17.0 or later, open a web canvas in the built-in editor and connect it to your browser data."})),
       el("a",{href:"https://github.com/ThomasRohde/ternlet/releases/latest",target:"_blank",rel:"noopener noreferrer"},
         "Windows downloads",icon("expand",16))));
 }
@@ -95,7 +96,8 @@ function browserApps(ui) {
     el("div",{class:"home-section-title"},
       el("h2",{id:"app-collection",text:"Make Ternlet yours"}),
       native ? button("install","Manage apps","manage","Manage apps") :
-        el("p",{text:"Explore editable designs. Live connections require Ternlet’s built-in Canvas."})),
+        handoffAvailable ? openButton(ui) : el("p",{text:"Explore editable designs. Live connections require Ternlet’s built-in Canvas."})),
+    handoffAvailable && el("p",{class:"web-library-help",text:"Preview these designs here or start in the built-in editor for live data. Find saved web documents in Your canvases."}),
     el("div",{class:"app-collection"},APPS.map(app=>{
       const card=button(null,app.title,()=>ui.s.create(null,app),"","app-example");
       card.append(el("span",{class:"app-symbol",style:"color:"+app.theme.accent+";background:"+app.theme.background},icon(app.icon,23)),

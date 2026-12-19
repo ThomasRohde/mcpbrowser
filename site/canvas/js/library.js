@@ -3,7 +3,8 @@ import { BLOCK_TYPES, toExport } from "./model.js";
 import { parseData } from "./calc.js";
 import { GALLERY } from "./gallery.js";
 import { download, exportHtml, fileName } from "./export.js";
-import { native } from "./runtime.js";
+import { native, handoffAvailable } from "./runtime.js";
+import { openLabel } from "./handoff.js";
 
 export function gallery(ui, close = ()=>{}, examples = GALLERY) {
   return el("div", {class:"gallery"}, examples.map(g => {
@@ -43,7 +44,12 @@ export async function files(ui) {
         button("gallery","Example gallery",()=>{d.close();ui.command("gallery");},"Examples"),
         !ui.s.atHome && button("home","Canvas home",()=>{d.close();location.hash="home";},"Home")),
     items,
-    hint("Saved on this device in this browser. Export JSON to move a canvas or keep a backup."));
+    hint(native?"These are your built-in canvases. Documents created on the web stay in your separate web library.":
+      handoffAvailable?"These are your web canvases. Open a document, then choose Connections → Open in Ternlet Canvas to make a built-in copy.":
+      "Saved on this device in this browser. Export JSON to move a canvas or keep a backup."));
+  if (native) d.append(button("expand","Open web library",e=>{
+    if (e.isTrusted) window.open("https://thomasrohde.github.io/ternlet/canvas/#library","_blank","noopener");
+  },"Open web library"));
   if (!ui.s.atHome) d.append(
     row(button("copy","Make a copy",async()=>{await ui.s.create(null,{...active,title:active.title+" copy"});d.close();},"Make a copy"),
       button("trash","Delete canvas",async()=>{
@@ -137,6 +143,7 @@ export function palette(ui, insert) {
     ["Spatial board",()=>ui.insert("group",{props:{layout:"board",title:"Storyboard"}}),"board"],
     ...actions.filter(a=>!insert || ["image-file","data","draw"].includes(a[1])),
     ...(!insert?[["Connections","connections","connect"]]:[]),
+    ...(!insert && handoffAvailable?[[openLabel,"handoff","expand"]]:[]),
     ...(!insert && ui.toolsButtons.install?[["Install Canvas","install","install"],["Manage Canvas apps","manage","gallery"]]:[]),
   ];
   let index = 0;

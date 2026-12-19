@@ -12,7 +12,7 @@ export const actions={
 };
 export const states={
   loading:"Connecting…",unavailable:"Browser unavailable",paused:"Paused",error:"Check connection",
-  disconnected:"Disconnected · Requires Ternlet",unauthorized:"Waiting for access",connected:"Connected",
+  disconnected:"Disconnected preview",unauthorized:"Waiting for access",connected:"Connected",
 };
 
 function prompt(runtime,id,p) {
@@ -168,6 +168,7 @@ function connection(runtime,block,ctx,table) {
 export function liveOptions(runtime) {
   return {
     privateValues:runtime.connected,
+    waitingForResult:b=>b.props.live.source==="website" && !runtime.results.get(b.id)?.rows,
     connectionKey:({id,props:p})=>[runtime.data.status,runtime.data.actions,
       p.run?.action==="restore" && !!runtime.data.restore,
       p.live?.source==="website" && [runtime.data.tools,runtime.results.get(id),runtime.busy,!!runtime.siteRequest],

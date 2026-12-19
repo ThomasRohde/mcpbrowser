@@ -64,6 +64,41 @@ export async function putDoc(doc) {
   await run(["docs"], "readwrite", (tx) => tx.objectStore("docs").add(doc));
 }
 
+// Check the revision and pending proposals together, after queued edits have
+// settled. A second tab may have changed either without our notification yet.
+export async function checkTransfer(doc) {
+  const db = await open();
+  const tx = db.transaction(["docs", "proposals"]);
+  const [saved,pending] = await Promise.all([
+    result(tx.objectStore("docs").get(doc.id)),
+    result(tx.objectStore("proposals").index("docId").count(doc.id)),
+  ]);
+  if (!saved || saved.updatedAt !== doc.updatedAt) throw new StaleError();
+  if (pending) throw Error("Accept or reject the pending proposals before opening this canvas in Ternlet.");
+}
+
+// Keep the receipt on the private doc record, outside portable content. One
+// read/write transaction serializes concurrent imports and survives a lost
+// acknowledgement. A retry reopens the existing copy without overwriting it.
+// No schema upgrade, no extra database, no receipt left behind on deletion.
+export async function receiveDoc(doc,key) {
+  let accepted;
+  await run(["docs"],"readwrite",tx=>{
+    const docs=tx.objectStore("docs");
+    const cursor=docs.openCursor();
+    cursor.onsuccess=()=>{
+      const current=cursor.result;
+      if (!current) {
+        docs.add({...doc,transferKey:key});
+        accepted={id:doc.id,existing:false};
+      } else if (current.value.transferKey===key) {
+        accepted={id:current.key,existing:true};
+      } else current.continue();
+    };
+  });
+  return accepted;
+}
+
 export async function listDocs() {
   const db = await open();
   const all = await result(db.transaction("docs").objectStore("docs").getAll());

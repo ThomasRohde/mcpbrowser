@@ -14,6 +14,7 @@ import { calculate } from "./calc.js";
 import { native, Runtime } from "./runtime.js";
 import { liveOptions } from "./live-view.js";
 import { connections, install, manage, runApp, notice } from "./placements.js";
+import { offer, receive } from "./handoff.js";
 
 const slot=native && new URLSearchParams(location.hash.slice(1)).get("app");
 const s = slot?null:new Session();
@@ -36,7 +37,7 @@ function saveStatus() {
   if (s.atHome) { status.textContent = ""; return; }
   const draft = ui.inline?.dirty || ui.formDrafts.size || ui.noteDrafts.size || (document.activeElement===title && title.value!==s.doc?.title);
   status.toggleAttribute("data-draft",!!draft);
-  status.textContent = draft ? (ui.inline?.backedUp ? "Draft in this tab" : "Unsaved draft") : "Saved locally";
+  status.textContent = ui.savingTitle ? "Saving…" : draft ? (ui.inline?.backedUp ? "Draft in this tab" : "Unsaved draft") : "Saved locally";
 }
 
 function setupChrome() {
@@ -96,7 +97,7 @@ function sync() {
   document.body.classList.toggle("previewing",!!ui.preview);
   saveStatus();
   if (document.activeElement !== title) title.value = d.title;
-  document.title = s.atHome ? "Ternlet Canvas" : d.title + " · Ternlet Canvas";
+  if (!ui.receiving) document.title = s.atHome ? "Ternlet Canvas" : d.title + " · Ternlet Canvas";
   requestAnimationFrame(()=>{positionTools(ui); renderPins();});
 }
 
@@ -180,7 +181,7 @@ function paint(doc,preserve) {
   ui.model = presented===doc?view.model:calculate(doc);
   if (doc === s.doc) ui.committed = ui.model;
   if (ui.preview) $("#connectionNotice").hidden=true;
-  else notice(runtime,()=>connections(ui));
+  else notice(runtime,()=>connections(ui),ui);
   if (ui.mode === "present") applyFrame();
 }
 
@@ -226,12 +227,13 @@ function onChange(event) {
   // a first edit, proposal or snapshot, without issuing canvas_create.
   const leavingHome = ui.mode === "home" && !s.atHome;
   if (event.opened || leavingHome) {
+    $("#continueAgent")?.remove();
     $("#toast").hidden = true;
     $("#top .space").textContent = "";
     if (s.atHome) {
-      if (location.hash) history.replaceState(null,"",location.pathname+location.search);
+      if (!ui.receiving && location.hash) history.replaceState(null,"",location.pathname+location.search);
       home(ui);
-    } else {
+    } else if (!ui.receiving) {
       const link = "#doc="+encodeURIComponent(s.doc.id);
       if (leavingHome && !location.hash) history.pushState(null,"",link);
       else history.replaceState(null,"",link);
@@ -391,6 +393,7 @@ function command(k) {
     const actions = {
       ...ui.editActions,
       connections:()=>connections(ui), install:()=>install(ui), manage:()=>native && manage(ui),
+      handoff:()=>offer(ui,s.revision),
       insert:()=>{ui.append=false; palette(ui,true);}, append:()=>{ui.append=true; palette(ui,true);},
       palette:()=>palette(ui,false),new:()=>s.create(),files:()=>files(ui),gallery:()=>{
         const d = modal("Examples");
@@ -443,6 +446,8 @@ function wire() {
     const next = title.value.trim();
     try {
       if (next && next !== s.doc.title && next !== titleBase?.title && !ui.preview) {
+        ui.savingTitle=true;
+        saveStatus();
         if (s.doc.id!==titleBase?.id || s.doc.title!==titleBase.title) throw Error("The title changed while you were editing it.");
         await s.edit([{action:"title",value:next}],{revision:s.revision});
       }
@@ -450,7 +455,7 @@ function wire() {
       const field = el("input",{class:"field","aria-label":"Your unsaved title",value:next});
       modal("Unsaved title",el("p",{text:error.message+" Copy your draft to keep it."}),field);
       field.select();
-    } finally { title.value=s.doc.title; saveStatus(); }
+    } finally { ui.savingTitle=false; title.value=s.doc.title; saveStatus(); }
   });
   title.oninput = saveStatus;
   title.onblur = ()=>queueMicrotask(saveStatus);
@@ -458,7 +463,8 @@ function wire() {
     ui.formDrafts.size ? [...ui.formDrafts.values()][0].ids[0] || "$page" : ui.noteDrafts.size ? "$note" : null);
   s.editingIds = ()=>new Set([ui.inline?.id,...[...ui.formDrafts.values()].flatMap(d=>d.ids)].filter(Boolean));
   window.addEventListener("beforeunload",e=>{
-    if ((ui.inline?.dirty && !ui.inline.backedUp) || [...(ui.savedDrafts?.values() || [])].some(d=>d.formDrafts.size || d.noteDrafts.size)) {
+    if (ui.savingTitle || (document.activeElement===title && title.value!==s.doc?.title) ||
+      (ui.inline?.dirty && !ui.inline.backedUp) || [...(ui.savedDrafts?.values() || [])].some(d=>d.formDrafts.size || d.noteDrafts.size)) {
       e.preventDefault();
       e.returnValue = true;
     }
@@ -498,6 +504,7 @@ async function openLink(initial) {
     else {
       await s.start();
       if (native && params.has("manage")) await manage(ui);
+      if (!native && params.has("library")) await files(ui);
     }
   } catch (error) {
     if (!s.doc || s.atHome) await s.start();
@@ -518,7 +525,10 @@ async function boot() {
   bindPanels(ui);
   bindEditing(ui);
   wire();
-  const ready = openLink(true);
+  const arriving=native && location.hash==="#receive";
+  const ready = arriving ? receive(ui,message=>connections(ui,null,message)) : openLink(true);
+  // The host exposes the destination as a normal tab only after persistence.
+  if (arriving) await ready;
   ui.tools = buildTools(ui,ready);
   const register = async () => {
     if (ui.host) return;

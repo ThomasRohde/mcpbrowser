@@ -220,6 +220,11 @@ pub enum HostEvent {
         source_tab_id: TabId,
         url: String,
     },
+    CanvasGesture {
+        tab_id: TabId,
+        source_url: String,
+        document: u64,
+    },
     BridgeMessage {
         tab_id: TabId,
         message: BridgeToHostMessage,
@@ -386,6 +391,7 @@ mod win {
         webview: ICoreWebView2,
         in_private: bool,
         canvas: bool,
+        published: Rc<RefCell<canvas::PublishedNavigation>>,
         bridge_script: Rc<RefCell<BridgeScript>>,
     }
 
@@ -1021,6 +1027,28 @@ mod win {
             unsafe { tab.webview.Source(&mut raw).is_ok() && canvas::is_canvas(&take_pwstr(raw)) }
         }
 
+        /// Recheck the live controller at dispatch time, after queued events.
+        pub fn canvas_source(&self, id: TabId, expected: &str) -> Option<u64> {
+            let state = self.inner.borrow();
+            let tab = state.tabs.get(&id)?;
+            if tab.canvas || tab.in_private || !canvas::is_published(expected)
+                || tab.webview.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_20>().is_err()
+            {
+                return None;
+            }
+            let mut raw = PWSTR::null();
+            unsafe { tab.webview.Source(&mut raw) }.ok()?;
+            if take_pwstr(raw) != expected { return None; }
+            tab.published.borrow().document
+        }
+
+        pub fn canvas_destination(&self, id: TabId) -> bool {
+            let state = self.inner.borrow();
+            let Some(tab) = state.tabs.get(&id).filter(|t| t.canvas && !t.in_private) else {return false;};
+            let mut raw = PWSTR::null();
+            unsafe { tab.webview.Source(&mut raw).is_ok() && take_pwstr(raw) == canvas::RECEIVE }
+        }
+
         /// Send a structured `HostToBridgeMessage` to the injected JS WebMCP runtime.
         pub fn send_bridge_message(&self, tab_id: TabId, msg: &HostToBridgeMessage) -> Result<()> {
             let json = serde_json::to_string(msg)?;
@@ -1276,7 +1304,8 @@ mod win {
                     fail_tab_creation(&inner_cb,&pending,"Canvas unavailable. Open a regular tab.".into());
                     return Ok(());
                 }
-                attach_webview_events(inner_cb.clone(), tab_id, &webview, &env_for_menu, canvas);
+                let published = Rc::new(RefCell::new(canvas::PublishedNavigation::default()));
+                attach_webview_events(inner_cb.clone(), tab_id, &webview, &env_for_menu, canvas, published.clone());
 
                 let bridge_script = Rc::new(RefCell::new(BridgeScript::default()));
                 let (is_active, bounds, config, event_tx, pending_cookies) = {
@@ -1297,6 +1326,7 @@ mod win {
                             webview: webview.clone(),
                             in_private,
                             canvas,
+                            published,
                             bridge_script: bridge_script.clone(),
                         },
                     );
@@ -1760,6 +1790,7 @@ mod win {
         webview: &ICoreWebView2,
         env: &ICoreWebView2Environment,
         canvas: bool,
+        published: Rc<RefCell<canvas::PublishedNavigation>>,
     ) {
         let tx = inner.borrow().event_tx.clone();
 
@@ -1785,7 +1816,11 @@ mod win {
                             } else {
                                 String::new()
                             };
-                            if op.starts_with("canvas.") && (!canvas || !canvas::is_canvas(&source_url)) {
+                            if canvas::public_operation(&op) {
+                                if canvas || !canvas::is_published(&source_url) || request_id.len() > 80 {
+                                    return Ok(());
+                                }
+                            } else if op.starts_with("canvas.") && (!canvas || !canvas::is_canvas(&source_url)) {
                                 return Ok(());
                             }
                             let _ = tx.send(HostEvent::InternalRequest {
@@ -1799,11 +1834,8 @@ mod win {
                         Ok(message) => {
                             let _ = tx.send(HostEvent::BridgeMessage { tab_id, message });
                         }
-                        Err(err) => {
-                            tracing::debug!(
-                                "Ignoring non-bridge WebMessage on {tab_id}: {err}"
-                            );
-                        }
+                        // Parse errors may quote untrusted document content.
+                        Err(_) => tracing::debug!("Ignoring non-bridge WebMessage on {tab_id}"),
                     }
                 }
                 Ok(())
@@ -1819,6 +1851,7 @@ mod win {
         {
             let tx = tx.clone();
             let latest = latest_navigation.clone();
+            let published = published.clone();
             let handler = NavigationStartingEventHandler::create(Box::new(move |_wv, args| {
                 if let Some(args) = args {
                     let mut id = 0;
@@ -1830,6 +1863,7 @@ mod win {
                             unsafe { args.SetCancel(true)?; }
                             return Ok(());
                         }
+                        published.borrow_mut().start(latest.get(), &url);
                         let _ = tx.send(HostEvent::NavigationStarting { tab_id, url });
                     } else if canvas {
                         unsafe { args.SetCancel(true)?; }
@@ -1845,7 +1879,17 @@ mod win {
 
         {
             let tx = tx.clone();
-            let handler = ContentLoadingEventHandler::create(Box::new(move |_, _| {
+            let published = published.clone();
+            let handler = ContentLoadingEventHandler::create(Box::new(move |view, args| {
+                let mut id = 0;
+                let mut raw = PWSTR::null();
+                let mut error_page = windows_core::BOOL::from(true);
+                let committed = args.and_then(|a| unsafe {
+                    a.IsErrorPage(&mut error_page).ok()?;
+                    a.NavigationId(&mut id).ok().filter(|_| !error_page.as_bool()).map(|_| id)
+                });
+                let url = view.and_then(|v| unsafe { v.Source(&mut raw) }.ok().map(|_| take_pwstr(raw)));
+                published.borrow_mut().commit(committed, url.as_deref().unwrap_or(""));
                 let _ = tx.send(HostEvent::ContentLoading { tab_id });
                 Ok(())
             }));
@@ -1964,12 +2008,20 @@ mod win {
         // 7. NewWindowRequested -> redirect to our browser tab manager
         {
             let tx = tx.clone();
-            let handler = NewWindowRequestedEventHandler::create(Box::new(move |_wv, args| {
+            let handler = NewWindowRequestedEventHandler::create(Box::new(move |wv, args| {
                 if let Some(args) = args {
                     let mut raw = PWSTR::null();
                     if unsafe { args.Uri(&mut raw) }.is_ok() {
                         let url = take_pwstr(raw);
                         let _ = unsafe { args.SetHandled(true) };
+                        if url == canvas::OPEN {
+                            if let Some(document) = published.borrow().document {
+                                if let Some(source_url) = wv.and_then(|view| canvas::gesture(&view, &args).ok().flatten()) {
+                                    let _ = tx.send(HostEvent::CanvasGesture {tab_id, source_url, document});
+                                }
+                            }
+                            return Ok(());
+                        }
                         let _ = tx.send(HostEvent::NewWindowRequested {
                             source_tab_id: tab_id,
                             url,

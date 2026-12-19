@@ -4,6 +4,7 @@ param(
     [string[]]$Phases = @('smoke'),
     [int]$HoldSeconds = 0,
     [int]$HoldPreview = 0,
+    [string]$PreviousExe,
     [switch]$Interactive
 )
 $ErrorActionPreference = 'Stop'
@@ -24,6 +25,12 @@ while (!(Test-Path -LiteralPath $ready)) {
 $local="http://127.0.0.1:$([int](Get-Content -LiteralPath $ready -Raw))"
 $locked = $Phases -contains 'locked'
 $approved = @($canvas.TrimEnd('/'),$origin)
+$handoff = @($Phases | Where-Object { $_ -like 'handoff*' }).Count -gt 0
+if ($handoff) { $approved += 'https://thomasrohde.github.io' }
+$demo=$Phases -contains 'handoffPreview'
+# The demo needs no other server. The published URL is fulfilled locally by
+# the fixture, which attaches before any of these sample bookmarks are used.
+if ($demo) { $origin='https://thomasrohde.github.io/ternlet' }
 if (!$locked) { $approved += $local }
 @{
     edgeImportDismissed=$true; restoreSession=$true; darkMode=$false
@@ -38,15 +45,28 @@ if (!$locked) { $approved += $local }
         @{id='signals';title='Signal lab';url="$origin/canvas/#example=waves";folder='Studio';onBar=$true}
     )
 } | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 -LiteralPath (Join-Path $profile 'settings.json')
-@{
+$initial=@{
     tabs=@(
-        @{url=$canvas;title='Ternlet Canvas'},
+        @{url=$(if ($handoff) {"$local/visit"} else {$canvas});title='Ternlet Canvas'},
         @{url="$local/books";title='Harbor Books'},
-        @{url="$origin/canvas/#example=ferry";title='The island line'}
+        @{url=$(if ($demo) {"$local/visit"} else {"$origin/canvas/#example=ferry"});title='The island line'}
     )
     activeIndex=0
-} | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 -LiteralPath (Join-Path $profile 'session.json')
+} | ConvertTo-Json -Depth 4
+$initial | Set-Content -Encoding utf8 -LiteralPath (Join-Path $profile 'session.json')
 foreach ($phase in $Phases) {
+    $currentExe=$Exe
+    if ($phase -eq 'handoffLegacySave') {
+        $currentExe=(Resolve-Path -LiteralPath $PreviousExe).Path
+        $archive=Join-Path $out 'previous.zip'
+        git -C (Join-Path $PSScriptRoot '..\..') archive --format=zip --output=$archive v1.16.0 -- site/canvas
+        if ($LASTEXITCODE) {throw 'The comparison needs the local v1.16.0 tag.'}
+        Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $out 'previous')
+    }
+    if ($phase -eq 'handoffLegacyResume') {
+        # Never restore the real website before interception is attached.
+        $initial | Set-Content -Encoding utf8 -LiteralPath (Join-Path $profile 'session.json')
+    }
     $listener=$null
     $renderer=$null
     $log = Join-Path $out "$phase.log"
@@ -59,8 +79,12 @@ foreach ($phase in $Phases) {
         $env:RUST_LOG='info'
         $env:WEBVIEW2_USER_DATA_FOLDER=$null
         $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=0 --remote-debugging-address=127.0.0.1'
+        if ($handoff) {
+            # Keep even the InPrivate start page and unhandled asset requests local.
+            $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS+=' --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"'
+        }
         $style=if ($Interactive) {'Normal'} else {'Hidden'}
-        $app=Start-Process -FilePath $Exe -WorkingDirectory $out -WindowStyle $style -RedirectStandardOutput $log -RedirectStandardError $errLog -PassThru
+        $app=Start-Process -FilePath $currentExe -WorkingDirectory $out -WindowStyle $style -RedirectStandardOutput $log -RedirectStandardError $errLog -PassThru
     } finally {
         foreach ($item in $old.GetEnumerator()) { [Environment]::SetEnvironmentVariable($item.Key,$item.Value) }
     }
@@ -83,9 +107,10 @@ foreach ($phase in $Phases) {
             throw "Test endpoints must belong to this isolated process (app $($app.Id), hub $($hub.OwningProcess), renderer parent $($child.ParentProcessId))"
         }
         $renderer=Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue
-        @{exe=$Exe;pid=$app.Id;directory=$out;port=$port;uiPort=$uiPort;local=$local;preview=$HoldPreview} | ConvertTo-Json | Set-Content -Encoding utf8 -LiteralPath (Join-Path $PSScriptRoot 'output\living.json')
+        $runFile=Join-Path $out 'living.json'
+        @{exe=$currentExe;pid=$app.Id;directory=$out;port=$port;uiPort=$uiPort;local=$local;preview=$HoldPreview} | ConvertTo-Json | Set-Content -Encoding utf8 -LiteralPath $runFile
         Write-Output "$out $phase PID $($app.Id)"
-        node (Join-Path $PSScriptRoot 'living.mjs') $phase
+        node (Join-Path $PSScriptRoot 'living.mjs') $phase $runFile
         if ($LASTEXITCODE) {throw "Failed $phase. See $out"}
         if ($HoldSeconds) { $null=$app.WaitForExit($HoldSeconds*1000) }
     } finally {

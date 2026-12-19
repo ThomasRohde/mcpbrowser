@@ -6,7 +6,7 @@ mod output;
 mod turn;
 pub use turn::{AgentChannel, TurnStamp};
 
-pub use discovery::ToolDiscovery;
+pub use discovery::{CanvasEnvironment, ToolDiscovery};
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -919,10 +919,10 @@ impl ServerHandler for McpHubHandler {
         cfg.capabilities = capabilities;
         cfg.server_info = info;
         cfg.instructions = Some(if self.shared.agent.is_some() {
-            "The active tab is the working tab for this turn. It stays selected for your calls while the user browses. Use browser_get_page_info for current registrations, permissions and site skill availability. Use browser_list_tabs and explicit tabId or tabN__tool for other authorized tabs. Never assume a different tab is available.".into()
+            "The active tab is the working tab for this turn. It stays selected for your calls while the user browses. Use browser_get_page_info for registrations, permissions, Canvas environment and site skills. Use browser_list_tabs and explicit tabId or tabN__tool for other authorized tabs. Never assume a different tab is available. For live Canvas work read canvas_context.environment first. After offering handoff end this turn and continue only on a fresh turn in the built-in tab.".into()
         } else {
             "Connected to Ternlet (Microsoft Edge WebView2). \
-             Use `browser_get_page_info` to see the active webpage, toolHint, active native or custom WebMCP tools and hasSiteSkill. Check site permissions before proposing custom tools. Use \
+             Use `browser_get_page_info` to see the active webpage, toolHint, active native or custom WebMCP tools and hasSiteSkill. Check site permissions before proposing custom tools. For connected Canvas work check canvas_context.environment first. Browser tools do not imply native bindings. After handoff rediscover tools and read fresh context in the built-in tab. Use \
              `browser_get_site_skill` to read site-specific workflows/tips for the active site, \
              `browser_read_page` / `browser_inspect_dom` / `browser_get_selection` / `browser_extract_links` / `browser_capture_screenshot` to read and inspect ANY webpage, \
              `browser_list_tabs` / `browser_switch_tab` / `browser_navigate` to manage tabs, \
@@ -1619,7 +1619,7 @@ fn builtin_browser_tools() -> Vec<Tool> {
     let mut describe = Tool::default();
     describe.name = Cow::Borrowed("ternlet_describe");
     describe.description = Some(Cow::Borrowed(
-        "Discover Ternlet, its Canvas surfaces, preferences, agent activity and allowed tools. Start without arguments. Preview preferences without writing. Use canvas_guide and canvas_edit on the built-in Canvas to propose a working interface. Only the user can connect, install or apply.",
+        "Discover Ternlet, preferences, activity and allowed tools. For browser dashboards check topic canvas and canvas_context.environment before authoring. Browser tools do not imply native Canvas access. Only the user can transfer, connect, install or apply.",
     ));
     describe.input_schema = Arc::new(value_to_json_object(serde_json::json!({
         "type":"object", "additionalProperties":false,
@@ -1641,7 +1641,7 @@ fn builtin_browser_tools() -> Vec<Tool> {
     let mut page_info = Tool::default();
     page_info.name = Cow::Borrowed("browser_get_page_info");
     page_info.description = Some(Cow::Borrowed(
-        "Inspect the active tab and current WebMCP registrations. Check toolHint for site permissions or saved custom tools hiding native tools. Optionally wait for page load or a named tool. Recheck after a grant, navigation or tool save.",
+        "Inspect this tab's WebMCP registrations, Canvas capabilities and toolHint for permissions or custom tools. Optionally wait for page load or a named tool. Recheck after transfer, grant, navigation or tool save.",
     ));
     page_info.input_schema = Arc::new(value_to_json_object(serde_json::json!({
         "type": "object",

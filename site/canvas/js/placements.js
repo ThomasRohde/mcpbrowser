@@ -1,7 +1,8 @@
 import { $, el, button, row, hint, guard, toast, modal, icon } from "./ui.js";
 import { contentOf, fromExport } from "./model.js";
 import { renderDoc } from "./render.js";
-import { native, Runtime, request, review, preferenceLabels } from "./runtime.js";
+import { native, client, handoffAvailable, Runtime, request, review, preferenceLabels } from "./runtime.js";
+import { openButton, manualCopy, manualAdvice, copyNote, isOriginal, resumeButton } from "./handoff.js";
 import { sources, actions, states, liveOptions } from "./live-view.js";
 
 const slots={newTab:"New tab",dashboard:"Pinned dashboard",sidebar:"Sidebar"};
@@ -22,6 +23,13 @@ const capabilities={
   tools:"Website names, origins and available tools",
   website:"Website tools and results you choose to read",
 };
+const symbols={tabs:"layers",tasks:"agent",favorites:"star",preferences:"control",tools:"code",website:"embed"};
+const names={tabs:"tabs",favorites:"favorites",tasks:"agent activity",tools:"tools",preferences:"preferences",website:"website results"};
+function requestedData(defs) {
+  const keys=new Set(defs.map(d=>d.live?.source).filter(Boolean));
+  if (defs.some(d=>d.preference || ["preferences","restore"].includes(d.run?.action))) keys.add("preferences");
+  return new Intl.ListFormat("en").format([...keys].map(k=>names[k]));
+}
 function describeAction(run) {
   if (run.surface) return "Open "+(slots[run.surface]??run.surface);
   if (run.action==="open") return run.url?"Open "+run.url:"Search or navigate from typed input";
@@ -30,7 +38,7 @@ function describeAction(run) {
   return actions[run.action];
 }
 
-export function permissions(defs) {
+export function permissions(defs,granted=false,allowed=false) {
   const reads=new Set(),writes=new Set();
   for(const d of defs) {
     if (d.live) reads.add(capabilities[d.live.source]);
@@ -38,9 +46,14 @@ export function permissions(defs) {
     if (d.preference || ["preferences","restore"].includes(d.run?.action)) reads.add(capabilities.preferences);
     for(const run of [d.live?.run,d.live?.extra,d.run]) if (run && run.action!=="refresh") writes.add(describeAction(run));
   }
-  const group=(heading,set)=>set.size?el("section",{class:"grant-group"},el("h3",{text:heading}),
-    [...set].map(text=>el("div",{},icon("check",15),el("span",{text})))):null;
-  return {reads,writes,view:el("div",{},group("Read in this profile",reads),group("Actions on click",writes),
+  const group=(heading,set,status)=>set.size?el("section",{class:"grant-group"},
+    el("h3",{},heading,el("small",{text:status,"data-granted":status==="Granted"?"yes":null})),
+    el("ul",{},[...set].map(text=>{
+      const source=Object.keys(capabilities).find(k=>capabilities[k]===text);
+      return el("li",{},icon(symbols[source]??(set===writes?"pointer":"embed"),16),el("span",{text}));
+    }))):null;
+  return {reads,writes,view:el("div",{},group("Read in this profile",reads,granted?"Granted":"Requested"),
+    group("Actions on click",writes,allowed?"Granted":granted?"Off":"Optional"),
     el("details",{class:"definition-detail"},el("summary",{text:"Exact definitions"}),el("pre",{text:JSON.stringify(defs,null,2)})))};
 }
 
@@ -66,54 +79,135 @@ function saved(ui,id,revision) {
     throw Error("The document changed. Finish editing and review it again.");
 }
 
-export function connections(ui,after) {
+export function connections(ui,after,arrival) {
   const rt=ui.runtime;
   const {doc,defs}=rt.args();
   const revision=ui.s.revision;
   const d=modal("Connections");
-  d.classList.add("connection-dialog");
+  d.classList.add("connection-dialog","access-review");
+  const heading=d.querySelector("h2");
+  heading.prepend(icon("connect",19));
+  heading.after(el("span",{class:"editor-location",text:native?"Built-in Canvas":"Web preview"}));
+  const body=el("div",{class:"access-body"});
+  const decision=el("footer",{class:"access-footer"});
+  d.append(body,decision);
+  const intro=el("section",{class:"access-intro"},el("h3",{class:"access-title",text:ui.s.doc.title,title:ui.s.doc.title}));
+  body.append(intro);
+  const status=text=>intro.append(el("p",{class:"connection-status",text}));
+  if (!native) {
+    if (handoffAvailable) {
+      status(isOriginal(ui)?"Reopen your copy in Ternlet Canvas. If you’ve edited this original, it will open as a new copy.":
+        defs.length?"Live data is off here. Open an editable copy in a new tab, then choose what it can use.":
+        "Open an editable copy in the built-in editor to use browser data or install it.");
+      intro.append(openButton(ui,d),hint(copyNote));
+    } else {
+      status(manualAdvice());
+      intro.append(manualCopy(ui),hint("Only saved edits and notes go with the copy. History, snapshots and pending proposals stay here."));
+    }
+  } else if (arrival) status(arrival+" Choose what it can use.");
+  else if (defs.length) status(rt.connected ? (rt.data.actions?"Connected · Reads and actions allowed":"Connected · Read only") :
+    rt.data.permission==="revoked"?"Access was revoked. Review the requests to reconnect.":
+    rt.data.permission==="changed"?"These requests changed. Review them before reconnecting.":
+    rt.data.status==="unavailable"?"Ternlet couldn’t reach this source. Refresh to try again.":
+    "Live data is off until you connect this canvas.");
   if (defs.length) {
-    const {writes,view}=permissions(defs);
-    const status=el("p",{class:"connection-status",text:states[rt.data.status]+(rt.updated?" · Checked "+new Date(rt.updated).toLocaleTimeString():"")});
-    d.append(el("h3",{text:ui.s.doc.title}),status,view);
+    const {writes,reads,view}=permissions(defs,rt.connected,rt.data.actions);
+    if (native) intro.append(hint("Access applies to this canvas and matching installed copies in this profile."));
+    body.append(view);
     if (native) {
+      ui.reviewingAccess=true;
+      d.addEventListener("close",()=>{ui.reviewingAccess=false;},{once:true});
+      const access=()=>[rt.connected,!!rt.data.actions].join("/");
+      const reviewed=access();
       const allow=el("input",{type:"checkbox",checked:rt.data.actions});
-      if (writes.size) d.append(el("label",{class:"allow-actions"},allow,"Allow these actions"));
-      d.append(hint("Only this document in this profile. Applies to installed copies with matching definitions. Changes to connections require a new review."));
+      if (writes.size) {
+        const label=el("label",{class:"allow-actions"},allow,"Allow these actions");
+        view.querySelector(".grant-group:last-of-type").append(label);
+      }
       const grantLabel=rt.connected?"Save access":"Connect";
+      const pending=el("p",{class:"access-error",role:"alert",hidden:true});
       const grant=button("connect",grantLabel,trusted(async()=>{
-        saved(ui,doc,revision);
-        grant.disabled=true;
         try {
+          saved(ui,doc,revision);
+          if (access()!==reviewed) throw Error("Access changed. Reopen Connections to review it.");
+          grant.disabled=true;
           await request("grant",{doc,defs,actions:!!writes.size && allow.checked});
           d.close();
           await rt.refresh();
           if (rt.connected && after) await after();
-          else toast("Access saved");
-        } catch(e) {grant.disabled=false;throw e;}
+          else toast(rt.connected?(rt.data.actions?"Connected with actions":"Connected · Read only"):"Access saved");
+        } catch(e) {
+          grant.disabled=false;
+          pending.textContent=e.message;
+          pending.hidden=false;
+        }
       }),grantLabel,"primary");
       const revoke=button("close","Revoke access",trusted(async()=>{
-        await request("revoke",{doc});
-        d.close();
-        toast("Access revoked for this document");
-      }),"Revoke");
-      d.append(row(grant,rt.connected && revoke,
-        button("refresh","Refresh sources",async()=>{await rt.refresh();d.close();connections(ui);},"Refresh")));
+        try {
+          saved(ui,doc,revision);
+          await request("revoke",{doc});
+          d.close();
+          toast("Access revoked for this document");
+        } catch(e) {
+          pending.textContent=e.message;
+          pending.hidden=false;
+        }
+      }),"Revoke","danger");
+      decision.append(pending);
+      if (writes.size && reads.size) {
+        const scope=el("p",{role:"status",class:"hint"});
+        const describe=()=>{scope.textContent=allow.checked?"Actions run only when you click.":"Read only. Actions stay off.";};
+        allow.onchange=describe;
+        describe();
+        decision.append(scope);
+      }
+      decision.append(row(rt.connected?revoke:button(null,"Not now",()=>d.close(),"Not now"),grant));
+      if (!rt.connected && !reads.size && writes.size) {
+        const scope=hint("Select Allow these actions to connect.");
+        allow.onchange=()=>{grant.disabled=!allow.checked;scope.hidden=allow.checked;};
+        grant.disabled=true;
+        decision.prepend(scope);
+      }
     }
-  } else d.append(hint("Add a source to use browser data in lists, tables, formulas and charts."));
-  if (!native) d.append(hint("This copy is disconnected. Import the JSON in Ternlet’s built-in Canvas to review access and use live data."));
-  d.append(addSource(ui,d));
+  } else body.append(hint("Add a source to use browser data in lists, tables, formulas and charts."));
+  const more=el("details",{class:"definition-detail access-options"},el("summary",{text:"Source options"}),addSource(ui,d));
+  if (native && defs.length) more.append(button("refresh","Refresh sources",async()=>{await rt.refresh();d.close();connections(ui);},"Refresh"));
+  if (!native && handoffAvailable) {
+    more.append(manualCopy(ui,false));
+    if (isOriginal(ui)) more.append(resumeButton(ui,d));
+  }
+  if (!defs.length) more.open=true;
+  body.append(more);
+  decision.hidden=!decision.childElementCount;
+  if (arrival) {
+    heading.tabIndex=-1;
+    heading.focus({preventScroll:true});
+    d.addEventListener("close",()=>ui.toolsButtons.connections.focus({preventScroll:true}),{once:true});
+  }
 }
 
-export function notice(runtime,onReview) {
+export function notice(runtime,onReview,ui) {
   const bar=$("#connectionNotice");
-  const status=runtime.data.status;
-  bar.hidden=!runtime.active || status==="connected" || status==="paused" || status==="loading";
-  if (bar.hidden || bar.dataset.status===status) return;
-  bar.dataset.status=status;
-  const label=native?"Review access":"Learn more";
-  bar.replaceChildren(icon("connect",17),el("span",{text:status==="unauthorized"?"Browser data is off":states[status]}),
-    button(null,label,trusted(onReview),label));
+  const {status,permission}=runtime.data;
+  const original=ui && isOriginal(ui);
+  bar.hidden=!original && (!runtime.active || ["connected","paused","loading"].includes(status));
+  const signature=[status,permission,original,runtime.doc?.id,JSON.stringify(runtime.defs)].join("/");
+  if (bar.hidden || bar._notice===signature) return;
+  bar._notice=signature;
+  bar.classList.toggle("web-transfer",!!(handoffAvailable && ui));
+  if (handoffAvailable && ui) {
+    const data=requestedData(runtime.defs);
+    const heading=original?"You’re viewing the web original":data?"Connect your "+data:"Use browser actions with this canvas";
+    const text=original?"Continue in your built-in copy. Changes here stay separate.":copyNote;
+    bar.replaceChildren(icon(original?"copy":"connect",20),el("div",{},el("strong",{text:heading}),el("p",{text})),
+      original?resumeButton(ui):openButton(ui));
+    return;
+  }
+  const label=client.editor==="installed"?"Edit original":native?"Review access":"Learn more";
+  const message=native?(permission==="revoked"?"Access revoked":permission==="changed"?"Requests changed":status==="unauthorized"?"Browser data is off":states[status]):
+    client.restricted?"Disconnected · Use a regular Ternlet tab":client.older?"Disconnected · Update Ternlet to open a live copy":
+    "Disconnected · Requires Ternlet’s built-in Canvas";
+  bar.replaceChildren(icon("connect",17),el("span",{text:message}),button(null,label,trusted(onReview),label));
 }
 
 export async function install(ui) {
@@ -138,7 +232,7 @@ export async function install(ui) {
   }
   d.append(choices,hint("Ternlet saves a copy. Editing your original won’t change it until you install an update."));
   if (defs.length) d.append(el("details",{class:"definition-detail"},
-    el("summary",{text:ui.runtime.data.actions?"Connected · Read and act":"Connected · Read only"}),permissions(defs).view));
+    el("summary",{text:ui.runtime.data.actions?"Connected · Read and act":"Connected · Read only"}),permissions(defs,true,ui.runtime.data.actions).view));
   const apply=button("check","Install here",trusted(async()=>{
     const slot=$("input:checked",choices).value;
     const existing=installed.find(i=>i.slot===slot);

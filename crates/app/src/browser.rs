@@ -290,10 +290,18 @@ impl TabState {
         if self.is_inprivate {
             return Vec::new();
         }
+        if webview_host::canvas::is_published(&self.url)
+            && self.tools.iter().any(|t| t.name == "canvas_request_handoff")
+        {
+            return vec![
+                ("Use live browser data", "Build me a dashboard with tabs, favorites, agent activity and tools. First check ternlet_describe topic canvas and canvas_context.environment. Preserve the current canvas. If offered, use canvas_request_handoff and wait for me to continue in the new tab."),
+                ("Explain this canvas", "Read canvas_context, then inspect this canvas and explain how to use it here. Leave the original unchanged."),
+            ];
+        }
         if webview_host::canvas::is_canvas(&self.url) {
             if self.tools.iter().any(|t| t.name == "canvas_context") {
                 return vec![
-                    ("Build a personal start page", "Use ternlet_describe with topic canvas and canvas_guide with topic connections. Create my-ternlet with canvas_create, personalize a start page with favorites, tabs and agent activity, and validate then propose the edits. Show me how to review access and install as New tab."),
+                    ("Build a personal start page", "Check canvas_context.environment and ternlet_describe with topic canvas, then canvas_guide with topic connections. Create my-ternlet with canvas_create, personalize a start page with favorites, tabs and agent activity, and validate then propose the edits. Show me how to review access and install as New tab."),
                     ("Organize my tabs", "Use ternlet_describe, canvas_guide with topic connections and canvas_create with example tab-gardener. Design a live dashboard for finding duplicates, filtering tabs and pinning important pages. Validate and propose your edits, then help me review and install it."),
                     ("Design this browser", "Use ternlet_describe with topic settings and canvas_guide with topic connections. Create browser-designer with canvas_create. Propose a design for my preferences that I can preview, apply and restore myself."),
                 ];
@@ -342,6 +350,7 @@ impl TabState {
             loading: self.loading,
             has_site_tools_control: self.has_site_tools_control,
             native_count: self.native_tools.len(),
+            canvas: None,
         }
     }
 
@@ -2586,7 +2595,7 @@ impl BrowserApp {
 
     fn save_session(&self) {
         let regular_tabs: Vec<&TabState> =
-            self.tabs.iter().filter(|t| !t.is_inprivate).collect();
+            self.tabs.iter().filter(|t| !t.is_inprivate && t.url != webview_host::canvas::RECEIVE).collect();
         let active_index = regular_tabs
             .iter()
             .position(|t| t.id == self.active_tab_id)
@@ -3244,7 +3253,7 @@ impl BrowserApp {
             active_origin,
             active_site_scope,
             active_has_site_skill,
-            discovery: active.map(TabState::discovery).unwrap_or_default(),
+            discovery: active.map(|t| self.discovery_for(t)).unwrap_or_default(),
             active_tools: active.map(|t| t.tools.clone()).unwrap_or_default(),
             tabs: self
                 .tabs
@@ -3269,7 +3278,7 @@ impl BrowserApp {
                     url: t.url.clone(),
                     origin: t.origin.clone(),
                     tools: t.tools.clone(),
-                    discovery: t.discovery(),
+                    discovery: self.discovery_for(t),
                     site_scope: self.tab_site_scope(t),
                     has_site_skill: if t.id == id {
                         active_has_site_skill
@@ -3677,6 +3686,7 @@ impl BrowserApp {
     }
 
     fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        self.interrupt_handoff(tab_id);
         if self.agent_task.as_ref().and_then(AgentTask::id) == Some(tab_id) {
             self.stop_agent_turn(window, cx);
             self.push_chat_entry(ChatEntry::Notice {
@@ -5169,7 +5179,8 @@ impl BrowserApp {
             "expression": expr,
             "awaitPromise": true,
             "returnByValue": true,
-            "userGesture": true,
+            // A custom tool must never confer a gesture for a Canvas transfer.
+            "userGesture": !webview_host::canvas::is_published(&tab.url),
         })
         .to_string();
 
@@ -5310,6 +5321,7 @@ impl BrowserApp {
         exit_code: Option<i32>,
         cx: &mut Context<Self>,
     ) {
+        self.interrupt_handoff(tab_id);
         let what = match exit_code {
             Some(code) => format!("{} (exit code {code})", kind.label()),
             None => kind.label().to_string(),
@@ -6149,6 +6161,12 @@ impl BrowserApp {
         let mut prefix = String::new();
         if let Some(tab) = active.filter(|t| !t.is_inprivate) {
             let names: Vec<&str> = tab.tools.iter().map(|t| t.name.as_str()).collect();
+            if webview_host::canvas::is_canvas(&tab.url)
+                || webview_host::canvas::is_published(&tab.url)
+                || names.contains(&"canvas_context")
+            {
+                prefix.push_str("[Canvas] Before connected work check ternlet_describe topic canvas and canvas_context.environment. Browser tools do not give this canvas native access. Preserve existing work. If handoffAvailable, offer canvas_request_handoff and end the turn. Continue in the built-in tab only, rediscover browser_get_page_info with waitForTool canvas_context and read a fresh id and revision. Only the user can connect, enable actions or install.\n");
+            }
             prefix.push_str(&format!(
                 "[Ternlet active tab {}: \"{}\" ({}) | WebMCP tools: {} | Universal tools: browser_read_page, browser_get_selection, browser_extract_links, browser_capture_screenshot]\n",
                 tab.id.0,
@@ -6539,6 +6557,7 @@ impl BrowserApp {
                 }
             }
             HostEvent::TabCreationFailed { tab_id, message } => {
+                self.interrupt_handoff(tab_id);
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.webview_created = false;
                     tab.ready = false;
@@ -6549,6 +6568,7 @@ impl BrowserApp {
                 }
             }
             HostEvent::NavigationStarting { tab_id, url } => {
+                self.handoff_navigation(tab_id, &url);
                 if tab_id == self.active_tab_id {
                     self.save_runner_draft(window, cx);
                 }
@@ -6571,6 +6591,7 @@ impl BrowserApp {
             }
             HostEvent::ContentLoading { tab_id } => self.forget_document_state(tab_id),
             HostEvent::NavigationCompleted { tab_id, success, retained_source } => {
+                if !success { self.interrupt_handoff(tab_id); }
                 let mut completed_url_title: Option<(String, String, bool)> = None;
                 let mut retained = false;
                 if let Some(tab) = self.tab_mut(tab_id) {
@@ -6587,7 +6608,7 @@ impl BrowserApp {
                     task.requested = None;
                 }
                 if let Some((url, title, inprivate)) = completed_url_title {
-                    if !inprivate {
+                    if !inprivate && url != webview_host::canvas::RECEIVE {
                         self.history.record_visit(&url, &title);
                         self.history.save(&self.history_path);
                     }
@@ -6625,6 +6646,7 @@ impl BrowserApp {
                     return;
                 }
                 let changed = self.tabs.iter().any(|t| t.id == tab_id && t.url != url);
+                if changed { self.interrupt_handoff(tab_id); }
                 let scope_changed = if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     let old_scope = self.tab_site_scope(tab);
                     let new_pack_scope = if !tab.is_inprivate {
@@ -6835,6 +6857,9 @@ impl BrowserApp {
                     tab.can_go_forward = can_go_forward;
                 }
             }
+            HostEvent::CanvasGesture { tab_id, source_url, document } => {
+                self.start_handoff(tab_id, source_url, document, cx);
+            }
             HostEvent::NewWindowRequested {
                 source_tab_id,
                 url,
@@ -6919,6 +6944,7 @@ impl BrowserApp {
                 self.handle_process_failure(tab_id, kind, exit_code, cx);
             }
             HostEvent::TabError { tab_id, message } => {
+                self.interrupt_handoff(tab_id);
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = false;
                     if self.active_tab_id == tab_id {
@@ -6938,6 +6964,10 @@ impl BrowserApp {
                 op,
                 args,
             } => {
+                if let Some(op) = op.strip_prefix("canvas.handoff.") {
+                    self.handle_handoff(tab_id, &source_url, request_id, op, args, window, cx);
+                    return;
+                }
                 if let Some(op) = op.strip_prefix("canvas.") {
                     self.handle_canvas(tab_id,&source_url,request_id,op,args,window,cx);
                     return;

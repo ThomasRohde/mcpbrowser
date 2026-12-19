@@ -139,13 +139,14 @@ export function validateConnections(doc, byId, report) {
 }
 
 export const CONNECTION_GUIDE = {
+  first:"Check canvas_context.environment before building. Having browser tools does not give a canvas native access. Follow recommendedAction first. Keep existing work and never navigate the original away.",
   sources:FIELDS,
   preferenceValues:CHOICES,
   table:"Set table.props.live with source and optional view list | tiles | table | source (data only). Omit rows. Use title, detail, meta, badge and groupBy column names, search:true, limit, empty. Filters, computed columns, linked tables, COUNT(id), charts and {{expressions}} work as usual. Set props.when to a boolean formula to show a block in Present.",
   actions:"On live tables set live.run or live.extra to {action:'activate'|'pin'} for tabs, activate for tasks/tools or openFavorite for favorites. On buttons set props.run with action refresh, open (optional HTTPS url, otherwise search box), surface (surface: agent, favorites, settings, canvas, newTab, dashboard, sidebar), preferences or restore.",
   preferences:"A select or toggle control can bind props.preference to a preferences field. A button can set run:{action:'preferences',params:{darkMode:{control:'night'}}}. The user reviews the exact changes before any write.",
   website:"Set live.source='website', live.tool to an exact read-only tool name, columns to expected scalar fields and live.params to literal values or {control:'id'}. Results must be an object, array, or {rows:[...]}. A row run:{action:'invoke',tool:'name',params:{id:{field:'id'}}} requires user confirmation on that same site tab. Reconnect after navigation.",
-  safety:"Use canvas_edit validate, then propose. Only users can connect from the built-in editor or approve installation. Use canvas_inspect for definitions and connection status. Live rows, runtime inputs, grants and computed private values are never returned or exported. Shared pages open disconnected.",
+  safety:"Use canvas_edit validate, then propose. Validation checks definitions only. Changing a definition needs a new review. Only the user can connect, enable actions or install in the built-in editor. Use canvas_inspect for definitions and connection status. Live rows, runtime inputs, grants and computed private values stay private. Shared pages open disconnected.",
   example:[{action:"add",type:"table",id:"work",props:{caption:"Open work",live:{source:"tabs",title:"title",detail:"domain",search:true,run:{action:"activate"}}}},
     {action:"add",type:"stat",id:"total",props:{label:"Tabs",value:"=COUNT(work)"}}],
 };

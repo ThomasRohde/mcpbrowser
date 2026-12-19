@@ -42,6 +42,45 @@ function canvasReply(data,turn) {
     return say("I proposed a Copenhagen start page with searchable tabs and pinning. Preview and accept it, then choose Review access. Use Install to make it your New tab.");
   return say("Local demo paused after step "+index+". Check the last tool result.");
 }
+// The provider exercises both turns without inspecting a user's browser,
+// seeing a remote credential or choosing the destination tab itself.
+let offered;
+function transferReply(data,turn,continuation) {
+  const results=turn.filter(m=>m.role==="tool");
+  const n=results.length;
+  const say=content=>({role:"assistant",content});
+  const stop=()=>say("The local transfer check stopped at step "+n+". Check the environment in the current tab.");
+  const call=(name,args={})=>data.tools.some(t=>t.function.name===name)?
+    {role:"assistant",content:null,tool_calls:[{id:"transfer-"+n,type:"function",
+      function:{name,arguments:JSON.stringify(args)}}]}:stop();
+  const expected=continuation?"built_in":"published";
+  const correct=e=>e?.editor===expected && e.host==="ternlet" &&
+    e.nativeConnections===continuation && e.handoffAvailable===!continuation;
+  let last;
+  if(n) try {last=JSON.parse(results.at(-1).content);} catch {return stop();}
+  if(n===0) return call("browser_get_page_info",{waitForTool:"canvas_context",waitForReady:true});
+  if(n===1 && correct(last.canvas)) return call("ternlet_describe",{topic:"canvas"});
+  if(n===2 && correct(last.environment)) return call("canvas_guide",{topic:"connections"});
+  if(n===3 && correct(last.environment)) return call("canvas_context");
+  if(!continuation) {
+    if(n===4 && correct(last.environment) && last.environment.recommendedAction==="open_in_ternlet_canvas") {
+      offered={id:last.id,revision:last.revision};
+      return call("canvas_request_handoff",{revision:last.revision});
+    }
+    if(n===5 && last.status==="awaiting_user")
+      return say("This is the web editor. Choose Open in Ternlet Canvas to keep your work and review live access. Then choose Continue with agent in the new tab.");
+  } else {
+    if(n===4 && (!correct(last.environment) || !offered || last.id===offered.id ||
+      last.revision===offered.revision || last.environment.permission!=="granted" || !last.revision)) return stop();
+    if(n===4 || n===5 && last.valid===true) return call("canvas_edit",{
+      mode:n===4?"validate":"propose",revision:last.revision,summary:"Label the connected workspace",
+      operations:[{action:"update",id:"heading",props:{eyebrow:"Copenhagen   /   Live workspace"}}],
+    });
+    if(n===6 && last.proposal) return say("I proposed a new heading in the built-in copy. Review it here. Your web original is unchanged.");
+  }
+  return stop();
+}
+
 const server=createServer(async(req,res)=>{
   const reply=(status,mime,data="")=>{res.writeHead(status,{"Content-Type":mime,"Cache-Control":"no-store"});res.end(data);};
   if(req.headers.authorization || req.headers.host!=="127.0.0.1:"+server.address().port) return reply(403,"text/plain");
@@ -57,6 +96,11 @@ const server=createServer(async(req,res)=>{
       const data=JSON.parse(source);
       if (data.model!=="fixture") return reply(403,"text/plain");
       const turn=data.messages.slice(data.messages.findLastIndex(m=>m.role==="user"));
+      const current=turn[0]?.content??"";
+      const continuation=current.includes("Continue our Canvas work in this built-in tab");
+      if ((continuation || current.includes("Build me a dashboard with tabs, favorites, agent activity and tools")) &&
+          data.tools?.some(t=>t.function.name==="canvas_context"))
+        return reply(200,"application/json",JSON.stringify({choices:[{message:transferReply(data,turn,continuation)}]}));
       if (turn[0]?.content?.includes("my-ternlet") && data.tools?.some(t=>t.function.name==="canvas_context"))
         return reply(200,"application/json",JSON.stringify({choices:[{message:canvasReply(data,turn)}]}));
       const calls=turn.filter(m=>m.role==="tool").length;

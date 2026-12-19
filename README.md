@@ -10,7 +10,7 @@
 
 Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** (reusing the system Evergreen runtime — no bundled Chromium).
 
-[![Version 1.16.1](https://img.shields.io/badge/Version-1.16.1-22C55E)](#windows-installer--release)
+[![Version 1.17.0](https://img.shields.io/badge/Version-1.17.0-22C55E)](#windows-installer--release)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white)](#windows-installer--release)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white)](#building-from-source)
 [![GPUI + gpui-kit](https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit%201.0-3B82F6)](#architecture)
@@ -98,7 +98,9 @@ Switching browser tabs keeps an unfinished Form or JSON draft in memory for its 
 
 [Open Ternlet Canvas](https://thomasrohde.github.io/ternlet/) or [run it locally](docs/canvas/README.md). The public editor lets you explore and customize all five designs. Live browser connections and installation require [Ternlet for Windows](https://github.com/ThomasRohde/ternlet/releases/latest). The WebMCP Playground remains available inside Ternlet through **Ctrl+K** or Settings.
 
-In Ternlet, choose **Ctrl+K → Open Canvas** or enter `ternlet://canvas`. With no session or installations, Ternlet opens Search and the built-in editor. An existing public Canvas bookmark keeps its original storage. Move an editable document between the two with Canvas JSON.
+In Ternlet, choose **Ctrl+K → Open Canvas** or enter `ternlet://canvas`. With no session or installations, Ternlet opens Search and the built-in editor. Public Canvas bookmarks keep opening your web documents.
+
+Already have a web dashboard? In a compatible Ternlet tab, choose **Open in Ternlet Canvas**, review the requested data and choose **Connect**. The built-in copy is editable and your original stays in the web library. To find an older design, choose **Your canvases → Open web library**. See [opening a saved web canvas](docs/canvas/handoff.md) for the local preview and other browsers.
 
 Try **Build a personal start page** in the Agent panel. Review the proposal and its connections, then install a copy for new tabs, a pinned dashboard or a resizable sidebar. **Ctrl+T** opens your chosen page. Private tabs always skip these placements. [Try the isolated local build](docs/canvas/living.md) · [See the five working examples](docs/canvas/walkthrough.md) · [Understand permissions](docs/canvas/connections.md)
 
@@ -110,7 +112,7 @@ A human and a WebMCP agent can work on the same live document. Try **The island 
 
 The website is static and needs no account or build. Documents, revisions, snapshots and proposals stay in that browser’s IndexedDB. Export editable JSON or an interactive standalone HTML copy. Host permission prompts depend on the browser. Enable **Review all agent edits** in the page for a separate review step.
 
-[Authoring and gallery](docs/canvas/README.md) · [14 public tools](docs/canvas/webmcp.md) · [How to test](docs/canvas/verification.md) · [Design decisions](docs/canvas/decisions.md)
+[Authoring and gallery](docs/canvas/README.md) · [Agent tools and capabilities](docs/canvas/webmcp.md) · [How to test](docs/canvas/verification.md) · [Design decisions](docs/canvas/decisions.md)
 
 ### Universal AI Browsing & Embedded Multi-Agent Workspace (`agent-host` + `mcp-hub`)
 

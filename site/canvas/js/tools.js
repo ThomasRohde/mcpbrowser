@@ -2,6 +2,9 @@
 // results (data, layout, history diffs, full files) are requested explicitly.
 import { BLOCK_TYPES, STYLE_DOC, THEME_DOC, blockSummary, toExport } from "./model.js";
 import { CONNECTION_GUIDE } from "./connections.js";
+import { environment } from "./environment.js";
+import { handoffAvailable } from "./runtime.js";
+import { isOriginal, offer } from "./handoff.js";
 import { changeDiff, diffContent } from "./commands.js";
 import { FORMULA_HELP } from "./calc.js";
 import { EXAMPLES as GALLERY } from "./gallery.js";
@@ -138,6 +141,7 @@ function context(ui, recent) {
   const open = doc.threads.filter(t => !t.resolved);
   return {
     id: doc.id, title: doc.title, revision: s.revision, count: doc.blocks.length,
+    environment:environment(ui),
     mode: ui.mode, reviewOnly: s.reviewOnly, viewport: viewport(ui),
     ...(s.atHome && {start:"This is a fresh, unsaved canvas. Apply an edit to start here, or use canvas_files and canvas_open for a saved document."}),
     selected: selected.slice(0,50).map(b => ({ id:b.id, type:b.type, summary:blockSummary(b) })),
@@ -195,7 +199,8 @@ function inspect(ui, a) {
   const items = matches.slice(start, start + Math.max(1, Math.min(100,a.limit || 30))).map(b => {
     const entry = { id:b.id, type:b.type, parent:b.parent, span:b.span, box:b.box, summary:blockSummary(b) };
     if (m.errors[b.id]) entry.error = m.errors[b.id];
-    if (b.props.live || b.props.run || b.props.preference) entry.connection = ui.runtime?.status(b.id) ?? "disconnected";
+    if (b.props.live || b.props.run || b.props.preference)
+      entry.connection = ui.preview ? "disconnected_preview" : ui.runtime?.status(b.id) ?? "disconnected";
     if (Object.hasOwn(m.values,b.id)) {
       const value = m.values[b.id];
       entry.value = !fields.has("model") && typeof value === "string" && value.length > 400 ? value.slice(0,399)+"…" : value;
@@ -248,9 +253,20 @@ export function buildTools(ui, ready) {
           client?.signal?.throwIfAborted?.();
           if (!s.doc) throw Error("Canvas is still opening.");
           if (!readOnlyHint && ui.preview) throw Error("The human is reviewing a preview. Wait for them to finish.");
+          if (!readOnlyHint && ui.reviewingAccess) throw Error("Wait for the user to finish reviewing Connections, then read fresh canvas_context.");
+          if (!readOnlyHint && (ui.transferring || ui.offer && name!=="canvas_request_handoff" || isOriginal(ui))) {
+            const state=environment(ui);
+            return {ok:false,code:"handoff",error:state.guidance,environment:state};
+          }
           for (const k of required) if (args?.[k] == null) throw Error("Missing required field '" + k + "'.");
           for (const k of Object.keys(args)) if (!Object.hasOwn(properties,k)) throw Error("Unknown argument '" + k + "'.");
           const result = await run(args,client);
+          if (result?.hasConnections || (name==="canvas_create" && ui.runtime?.active)) {
+            const state=environment(ui);
+            result.connectionGuidance=state.nativeConnections?
+              "Definitions do not grant access. Check canvas_context after saving. Only the user reviews and approves new connections.":
+              state.guidance;
+          }
           return { ok:true, ...result };
         } catch (e) {
           return { ok:false, code:e?.code || "invalid", error:String(e?.message || e || "Operation interrupted").slice(0,600), revision:s.doc && s.revision,
@@ -262,10 +278,14 @@ export function buildTools(ui, ready) {
     };
   }
   return [
-    tool("canvas_context", "Start here. Read the current revision, selection, text highlight, chart point, board region, viewport, notes, proposals and recent work.", {}, [], true,
+    tool("canvas_context", "Start here before building. Check environment, native access and recommendedAction, then read the current revision, selection, viewport, notes, proposals and recent work.", {}, [], true,
       () => s.run(async () => context(ui, await s.history(5)))),
-    tool("canvas_guide", "Discover block props, formulas, layout, gallery examples and browser connections. Omit arguments for a quick start.",
-      { types:strings("Block names, e.g. control and stat"), topic:choice("start","layout","formulas","examples","connections") }, [], true, guide),
+    tool("canvas_guide", "Discover block props, formulas, layout, examples and browser connections. Start and connections include this editor’s actual capabilities.",
+      { types:strings("Block names, e.g. control and stat"), topic:choice("start","layout","formulas","examples","connections") }, [], true,
+      a=>a.topic==="connections" || (!a.types?.length && (!a.topic || a.topic==="start")) ?
+        {...guide(a),environment:environment(ui)} : guide(a)),
+    ...handoffAvailable?[tool("canvas_request_handoff","Offer Open in Ternlet Canvas for this web document or a fresh start. Requires the user's click. End this turn. Rediscover tools and read fresh canvas_context in the built-in tab. Grants no permissions.",
+      {revision:rev},["revision"],false,a=>s.run(()=>offer(ui,a.revision,true)))]:[],
     tool("canvas_scroll", "Move the visible canvas to an element id (including its slide), absolute y or signed by offset in pixels. Returns the new viewport. Keeps selection and content intact.",
       { id:string("Element to reveal"), align:choice("start","center","end","nearest"), y:integer("Scroll position, 0 for top"),
         by:{type:"integer",description:"Pixel distance, negative for up"} }, [], false, a => s.run(() => scrollCanvas(ui,a))),
@@ -301,7 +321,7 @@ export function buildTools(ui, ready) {
       { snapshot:string("Snapshot id to compare") }, [], true, a => s.run(async () => a.snapshot ?
         {revision:s.revision,diff:diffContent(await s.snapshotContent(a.snapshot),s.doc)} :
         {open:s.atHome ? null : s.doc.id,revision:s.revision,canvases:await s.list(),snapshots:(await s.snapshots()).map(({id,name,at})=>({id,name,at})),examples:GALLERY.map(({id,title})=>({id,title}))})),
-    tool("canvas_create", "Create and open a blank page, a gallery example copy, or an imported JSON copy. Originals stay intact.",
+    tool("canvas_create", "Check canvas_context.environment first for connected work. Create and open a blank page, gallery example or imported JSON in this editor’s library. Originals stay intact.",
       {title:string("New title"),example:string("Gallery id"),json:{description:"Portable JSON object or string with title, theme and blocks."}}, [],false,
       a => {
         if (a.example && a.json) throw Error("Choose one source: example or json.");

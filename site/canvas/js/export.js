@@ -233,7 +233,7 @@ export async function exportHtml(doc) {
 </head>
 <body>
 <div id="reader-status" role="status">Open this interactive document in a current browser with JavaScript enabled.</div>
-<div id="reader-offline" hidden>Disconnected copy · Browser data and actions require Ternlet. Controls use saved defaults.</div>
+<div id="reader-offline" hidden>Disconnected copy · Controls use saved defaults. To use live data, open the editable original in Ternlet Canvas.</div>
 <main id="page"></main>
 <nav id="reader-nav" aria-label="Presentation" hidden>
 <button id="previous" title="Previous frame (←)" aria-label="Previous frame">${arrow("M11 4 6 9l5 5")}</button>

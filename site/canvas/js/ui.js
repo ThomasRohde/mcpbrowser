@@ -105,6 +105,7 @@ export function modal(title, ...children) {
   d.append(el("header", {}, el("h2", { text: title }), button("close", "Close", close)), ...children);
   d.addEventListener("close", () => d.remove(), {once: true});
   d.addEventListener("click", e => {
+    if (d.getAttribute("closedby")==="none") return;
     const rect = d.getBoundingClientRect();
     if (e.target === d && (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom)) close();
   });

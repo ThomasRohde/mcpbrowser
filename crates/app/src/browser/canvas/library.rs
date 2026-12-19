@@ -27,6 +27,9 @@ pub(super) struct Installation {
 struct Data {
     grants: BTreeMap<String, Grant>,
     slots: BTreeMap<String, Installation>,
+    // Remember only opaque ids, never the old permissions or their contents.
+    #[serde(default)]
+    revoked: Vec<String>,
 }
 
 #[derive(Default)]
@@ -97,6 +100,16 @@ impl Library {
         self.data.grants.get(id).filter(|g| g.defs == *defs)
     }
 
+    pub fn missing_access(&self, id: &str) -> &'static str {
+        if self.data.grants.contains_key(id) {
+            "changed"
+        } else if self.data.revoked.iter().any(|key| key == id) {
+            "revoked"
+        } else {
+            "required"
+        }
+    }
+
     pub fn grant(&mut self, id: &str, defs: &Value, actions: bool) -> Result<(), String> {
         if !valid_doc(id)
             || !defs
@@ -107,6 +120,7 @@ impl Library {
             return Err("Invalid connection request.".into());
         }
         self.change(|d| {
+            d.revoked.retain(|key| key != id);
             d.grants.insert(
                 id.to_string(),
                 Grant {
@@ -119,7 +133,10 @@ impl Library {
 
     pub fn revoke(&mut self, id: &str) -> Result<(), String> {
         self.change(|d| {
-            d.grants.remove(id);
+            if d.grants.remove(id).is_some() {
+                d.revoked.insert(0, id.to_owned());
+                d.revoked.truncate(128);
+            }
         })
     }
 
@@ -166,6 +183,8 @@ mod tests {
         lib.grant("c_work", &defs, false).unwrap();
         assert!(!lib.access("c_work", &defs).unwrap().actions);
         assert!(lib.access("c_import", &defs).is_none());
+        assert_eq!(lib.missing_access("c_import"), "required");
+        assert_eq!(lib.missing_access("c_work"), "changed");
         assert!(
             lib.access("c_work", &json!([{"id":"a","live":{"source":"favorites"}}]))
                 .is_none()
@@ -183,8 +202,11 @@ mod tests {
         assert_eq!(reopened.slot("newTab").unwrap().content["title"], "First");
         reopened.revoke("c_work").unwrap();
         reopened.remove("newTab").unwrap();
-        let other = Library::load(&file);
+        let mut other = Library::load(&file);
         assert!(other.access("c_work", &defs).is_none() && other.slot("newTab").is_none());
+        assert_eq!(other.missing_access("c_work"), "revoked");
+        other.grant("c_work", &defs, false).unwrap();
+        assert!(other.data.revoked.is_empty());
         std::fs::write(&lib.path, "broken").unwrap();
         let mut broken = Library::load(&file);
         assert!(broken.grant("c_work", &defs, true).is_err());
