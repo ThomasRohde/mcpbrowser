@@ -630,6 +630,7 @@ pub(crate) fn spawn_claude_api_session(
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let handle = AgentSessionHandle {
+        fixed_endpoint: false,
         kind: AgentKind::DirectApi,
         cmd_tx,
     };
@@ -662,12 +663,13 @@ pub(crate) fn spawn_claude_api_session(
         let mut messages: Vec<Value> = Vec::new();
 
         while let Some(cmd) = cmd_rx.recv().await {
-            let SessionCommand::Prompt { text } = cmd else {
+            let SessionCommand::Prompt { text, hub } = cmd else {
                 if matches!(cmd, SessionCommand::Shutdown) {
                     break;
                 }
                 continue;
             };
+            let mcp_hub = hub.as_ref().unwrap_or(&mcp_hub);
             let turn_start = messages.len();
             messages.push(json!({ "role": "user", "content": text }));
 

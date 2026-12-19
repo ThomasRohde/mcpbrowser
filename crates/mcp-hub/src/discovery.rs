@@ -44,8 +44,9 @@ struct Wait {
 }
 
 pub(super) async fn page_info(shared: &SharedHubState, args: Value) -> Result<String, String> {
-    let wait: Wait =
-        serde_json::from_value(args).map_err(|e| format!("Invalid page info options: {e}"))?;
+    let explicit = args.get("tabId").is_some();
+    let wait: Wait = serde_json::from_value(args.clone())
+        .map_err(|e| format!("Invalid page info options: {e}"))?;
     let tool = wait.wait_for_tool.as_deref().map(str::trim);
     if tool == Some("") {
         return Err("waitForTool must be a non-empty tool name.".into());
@@ -59,18 +60,46 @@ pub(super) async fn page_info(shared: &SharedHubState, args: Value) -> Result<St
         let changed = shared.snapshot_changed.notified();
         let data = {
             let snap = shared.snapshot.read().expect("snapshot lock poisoned");
-            if *target.get_or_insert(snap.active_tab) != snap.active_tab {
+            let id = if explicit {
+                super::resolve_in_snapshot(&snap, shared.agent.is_some(), &args)?
+            } else {
+                snap.active_tab
+            };
+            let targeted;
+            let snap = if id != snap.active_tab {
+                let tab = snap
+                    .all_tab_tools
+                    .iter()
+                    .find(|t| t.id == id)
+                    .ok_or("Target tab no longer available")?;
+                targeted = BrowserSnapshot {
+                    active_tab: id,
+                    active_title: tab.title.clone(),
+                    active_url: tab.url.clone(),
+                    active_origin: tab.origin.clone(),
+                    active_site_scope: tab.site_scope.clone(),
+                    active_has_site_skill: tab.has_site_skill,
+                    active_tools: tab.tools.clone(),
+                    discovery: tab.discovery,
+                    exposure_policy: snap.exposure_policy,
+                    ..Default::default()
+                };
+                &targeted
+            } else {
+                &*snap
+            };
+            if *target.get_or_insert(id) != id {
                 return Err(
                     "The active tab changed while waiting. Check browser_get_page_info again."
                         .into(),
                 );
             }
-            let exposed = snap.tabs.iter().any(|t| t.id == snap.active_tab);
+            let exposed = explicit || snap.tabs.iter().any(|t| t.id == snap.active_tab);
             let pending = exposed
                 && ((wait.wait_for_ready && snap.discovery.loading)
                     || tool.is_some_and(|name| !snap.active_tools.iter().any(|t| t.name == name)));
             if !pending || Instant::now() >= deadline {
-                Some(describe(&snap, exposed, pending))
+                Some(describe(snap, exposed, pending))
             } else {
                 None
             }

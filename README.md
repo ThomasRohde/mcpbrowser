@@ -10,7 +10,7 @@
 
 Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** (reusing the system Evergreen runtime — no bundled Chromium).
 
-[![Version 1.14.1](https://img.shields.io/badge/Version-1.14.1-22C55E)](#windows-installer--release)
+[![Version 1.15.0](https://img.shields.io/badge/Version-1.15.0-22C55E)](#windows-installer--release)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white)](#windows-installer--release)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white)](#building-from-source)
 [![GPUI + gpui-kit](https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit%201.0-3B82F6)](#architecture)
@@ -120,7 +120,7 @@ When you start a chat, Ternlet checks the saved model against the agent’s curr
 |---|---|---|
 | **Antigravity** | Native ACP (`agy acp --stdio`) + `--mcp-stdio-bridge` | Live Model, Thinking Level & Mode dropdowns inside the composer |
 | **GitHub Copilot** | Native ACP (`copilot --acp`) | Connects automatically to the local MCP hub |
-| **Claude Code** | `claude-agent-acp` (ACP) or direct `claude -p --input-format stream-json --output-format stream-json --mcp-config` | Uses your Claude subscription. The CLI mode keeps one `--input-format stream-json` process per chat (fast follow-ups, `--resume` after Stop), streams text live, and has saved Model & Effort pickers. Limited to the Ternlet tools: no shell, file edits or other MCP servers |
+| **Claude Code** | `claude-agent-acp` (ACP) or direct `claude -p --input-format stream-json --output-format stream-json --mcp-config` | Uses your Claude subscription. The CLI mode resumes the conversation with a fresh browser connection per turn, streams text live, and has saved Model & Effort pickers. Limited to the Ternlet tools: no shell, file edits or other MCP servers |
 | **OpenAI Codex** | `codex-acp` (ACP) or direct `codex exec --json` | Multi-turn `resume` support with MCP server config |
 | **Direct LLM API** | In-process tool loop: native Claude Messages API when the base URL is `https://api.anthropic.com/v1`, else OpenAI-compatible `/v1/chat/completions` | Claude (default `claude-opus-5-5`, key from Settings or `ANTHROPIC_API_KEY`): streamed text and thinking summaries, adaptive thinking, prompt caching, refusal fallbacks, retries. Also works with Gemini, OpenAI, OpenRouter, or local Ollama |
 | **Custom ACP** | User-configured executable, args, env & extra system context | Bring any ACP-compatible agent binary |
@@ -129,8 +129,18 @@ Direct API reads `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY` only
 
 - **Universal Web Tools (Every Website):** `browser_read_page` (clean Markdown extraction), `browser_get_selection`, `browser_extract_links`, and `browser_capture_screenshot` work on any open tab, whether or not the site implements WebMCP.
 - **Native Webpage Right-Click AI Menu:** Right-click any text selection or webpage to choose **Ask AI Agent about selection** or **Summarize page with AI Agent**.
-- **Multi-tab context and saved chats.** Attach tabs from the composer `+` menu. With **Active tab only**, the agent must switch to an attached tab to read it. Reopening a saved chat restores the transcript and starts a fresh agent session on the next prompt. Include any earlier details the agent will need.
+- **Multi-tab context and saved chats.** Attach tabs from the composer `+` menu. The agent can read attached tabs without selecting them. Reopening a saved chat restores the transcript and starts a fresh agent session on the next prompt. Include any earlier details the agent will need.
 - **Human-in-the-Loop (HITL) Safety & Origin Memory:** Mutating WebMCP tools show inline approval cards (**Allow Once**, **Always Allow Origin**, **Deny**, **Block Origin**) persisted per profile, with optional auto-approval for `readOnlyHint: true` tools.
+
+### Browse while the agent works
+
+Send a prompt on one tab, then keep browsing in another. **Working on** in the agent panel and a dot on the tab identify the working page. Click the label to visit it, including after the turn finishes. **Page tools** stays on the page you are viewing. Each new prompt starts on the tab you are viewing when you send it.
+
+- **Active Tab Only** keeps the agent on the original tab plus tabs you explicitly attached when sending. **All Tabs (Namespaced)** also allows explicit requests to other regular tabs. External MCP clients still follow the visible tab. InPrivate tabs stay hidden.
+- Check the destination on each approval. Tools and site skills go to that site's scope, even when you approve from another tab. A reload refreshes the available tools. Changing origin or moving between scopes such as Google Docs and Sheets pauses browser access until you choose **Continue** or **Stop**.
+- Closing the working tab stops the task. **Retry** uses the original tab if it is still available in the same scope. After a restart, review the prompt before resending. Site dialogs may require you to visit the working tab yourself.
+
+See [browser task isolation](docs/agent-tasks.md) for provider behavior, lifecycle and security details.
 
 ### Where generated tools are saved
 

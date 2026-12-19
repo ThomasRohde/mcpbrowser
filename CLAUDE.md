@@ -36,7 +36,8 @@ Almost all UI and orchestration lives in `crates/app/src/browser.rs` (~12.7k lin
 
 - `handle_host_event`: reacts to WebView2 events (navigation, bridge messages with tool registrations and results, downloads, etc.).
 - `handle_mcp_command`: executes `McpCommand`s from the hub (invoke a page tool, navigate, run CDP, save/delete custom tools, skills). Mutating tool calls go through HITL approval cards (`PendingApproval`) before running.
-- After state changes, the app rebuilds a `BrowserSnapshot` and pushes it to the hub, so MCP clients see the current tool list.
+- `sync_mcp_hub` builds the public snapshot from the visible tab. `browser/task.rs` captures the prompt's targets before connection, then publishes a separate filtered snapshot to a per-turn `AgentChannel` in `mcp-hub/src/turn.rs`. All embedded transports must use that channel. Pass the resolved tab ID through to WebView2, never look it up from view selection at dispatch time.
+- The embedded command envelope carries a turn and document stamp. Validate it on receipt and again on approval. Release the channel on every exit path. See [browser task isolation](docs/agent-tasks.md) for security boundaries and verification.
 
 A page tool call therefore flows: agent → `mcp-hub` → `McpCommand::InvokePageTool` → `BrowserApp` (approval) → `WebViewHost::send_bridge_message` → `bridge.js` → `BridgeToHostMessage` → `HostEvent` → reply on the `oneshot`.
 

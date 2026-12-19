@@ -440,6 +440,7 @@ mod win {
         pending_cookies: Vec<CookieSpec>,
         active_tab: Option<TabId>,
         last_bounds: PhysicalRect,
+        captures: HashMap<TabId, usize>,
         viewport_visible: bool,
         taskbar: Option<ITaskbarList3>,
         last_taskbar_attention: TaskbarAttention,
@@ -454,7 +455,54 @@ mod win {
         inner: Rc<RefCell<HostInner>>,
     }
 
+    /// Hidden WebView2 controllers stop producing compositor frames. During
+    /// capture render the viewport fully outside the parent client area, without
+    /// changing the active controller, focus, or the user's visible viewport.
+    pub struct CaptureLease(WebViewHost, TabId);
+
+    impl Drop for CaptureLease {
+        fn drop(&mut self) {
+            let mut state = self.0.inner.borrow_mut();
+            if let Some(count) = state.captures.get_mut(&self.1) {
+                *count -= 1;
+                if *count == 0 {
+                    state.captures.remove(&self.1);
+                    state.layout_tab(self.1);
+                }
+            }
+        }
+    }
+
+    impl HostInner {
+        fn layout_tab(&self, id: TabId) {
+            let Some(tab) = self.tabs.get(&id) else { return };
+            let visible = self.viewport_visible && self.active_tab == Some(id);
+            let mut bounds = self.last_bounds;
+            let capture = self.captures.contains_key(&id);
+            if capture && !visible {
+                bounds.x = -bounds.width - 1;
+            }
+            unsafe {
+                if (visible || capture) && bounds.width > 0 && bounds.height > 0 {
+                    if tab.controller.SetBounds(to_rect(bounds)).is_ok() {
+                        let _ = tab.controller.SetIsVisible(true);
+                        let _ = tab.controller.NotifyParentWindowPositionChanged();
+                        return;
+                    }
+                }
+                let _ = tab.controller.SetIsVisible(false);
+            }
+        }
+    }
+
     impl WebViewHost {
+        pub fn capture_lease(&self, id: TabId) -> CaptureLease {
+            let mut state = self.inner.borrow_mut();
+            *state.captures.entry(id).or_default() += 1;
+            state.layout_tab(id);
+            CaptureLease(self.clone(), id)
+        }
+
         /// Create a new WebView2 environment asynchronously bound to `parent_hwnd`.
         pub fn new(
             parent_hwnd_raw: *mut c_void,
@@ -476,6 +524,7 @@ mod win {
                 pending_cookies: Vec::new(),
                 active_tab: None,
                 last_bounds: PhysicalRect::default(),
+                captures: HashMap::new(),
                 viewport_visible: true,
                 taskbar: None,
                 last_taskbar_attention: TaskbarAttention::None,
@@ -572,17 +621,8 @@ mod win {
         pub fn set_active_tab(&self, tab_id: TabId) {
             let mut guard = self.inner.borrow_mut();
             guard.active_tab = Some(tab_id);
-            let visible = guard.viewport_visible;
-            let bounds = guard.last_bounds;
-            for (&id, tab) in &guard.tabs {
-                let show = visible && id == tab_id;
-                unsafe {
-                    let _ = tab.controller.SetIsVisible(show);
-                    if show && bounds.width > 0 && bounds.height > 0 {
-                        let _ = tab.controller.SetBounds(to_rect(bounds));
-                        let _ = tab.controller.NotifyParentWindowPositionChanged();
-                    }
-                }
+            for &id in guard.tabs.keys() {
+                guard.layout_tab(id);
             }
         }
 
@@ -611,14 +651,7 @@ mod win {
             }
             guard.last_bounds = bounds;
             if let Some(active) = guard.active_tab {
-                if let Some(tab) = guard.tabs.get(&active) {
-                    if bounds.width > 0 && bounds.height > 0 {
-                        unsafe {
-                            let _ = tab.controller.SetBounds(to_rect(bounds));
-                            let _ = tab.controller.NotifyParentWindowPositionChanged();
-                        }
-                    }
-                }
+                guard.layout_tab(active);
             }
         }
 
@@ -663,17 +696,8 @@ mod win {
                 return;
             }
             guard.viewport_visible = visible;
-            let active = guard.active_tab;
-            let bounds = guard.last_bounds;
-            for (&id, tab) in &guard.tabs {
-                let show = visible && Some(id) == active;
-                unsafe {
-                    let _ = tab.controller.SetIsVisible(show);
-                    if show && bounds.width > 0 && bounds.height > 0 {
-                        let _ = tab.controller.SetBounds(to_rect(bounds));
-                        let _ = tab.controller.NotifyParentWindowPositionChanged();
-                    }
-                }
+            for &id in guard.tabs.keys() {
+                guard.layout_tab(id);
             }
         }
 
@@ -2467,7 +2491,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{WebViewHost, move_to_recycle_bin, system_downloads_folder};
+pub use win::{CaptureLease, WebViewHost, move_to_recycle_bin, system_downloads_folder};
 
 #[cfg(all(test, windows))]
 mod tests {

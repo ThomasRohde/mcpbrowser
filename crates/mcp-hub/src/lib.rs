@@ -3,6 +3,8 @@
 
 mod discovery;
 mod output;
+mod turn;
+pub use turn::{AgentChannel, TurnStamp};
 
 pub use discovery::ToolDiscovery;
 
@@ -76,6 +78,9 @@ pub struct TabToolsSnapshot {
     pub url: String,
     pub origin: String,
     pub tools: Vec<ToolDescriptor>,
+    pub discovery: ToolDiscovery,
+    pub site_scope: String,
+    pub has_site_skill: bool,
 }
 
 /// Target layer for a skill update proposal.
@@ -124,6 +129,7 @@ impl Default for BrowserSnapshot {
 
 /// Commands dispatched from an MCP client or Direct LLM runner into the GPUI browser UI.
 pub enum McpCommand {
+    Agent { stamp: TurnStamp, command: Box<McpCommand> },
     /// A client cancelled or timed out. Retire only calls whose receivers are gone.
     PruneAbandonedApprovals,
     InvokePageTool {
@@ -137,6 +143,7 @@ pub enum McpCommand {
         response_tx: oneshot::Sender<Result<ToolInvocationResult, String>>,
     },
     Navigate {
+        tab_id: TabId,
         url: String,
         response_tx: oneshot::Sender<Result<String, String>>,
     },
@@ -193,6 +200,7 @@ pub enum McpCommand {
 }
 
 struct SharedHubState {
+    agent: Option<tokio::sync::watch::Sender<turn::Gate>>,
     snapshot: RwLock<BrowserSnapshot>,
     cmd_tx: mpsc::UnboundedSender<McpCommand>,
     tools_changed_tx: broadcast::Sender<()>,
@@ -305,7 +313,7 @@ impl McpHubHandle {
                 || guard.active_origin != next.active_origin
                 || guard.exposure_policy != next.exposure_policy
                 || guard.active_tools != next.active_tools
-                || (next.exposure_policy == TabExposurePolicy::AllTabsNamespaced
+                || ((self.shared.agent.is_some() || next.exposure_policy == TabExposurePolicy::AllTabsNamespaced)
                     && guard.all_tab_tools != next.all_tab_tools);
             *guard = next;
             changed
@@ -329,7 +337,7 @@ impl McpHubHandle {
             .read()
             .expect("snapshot lock poisoned")
             .clone();
-        collect_exposed_rmcp_tools(&snap)
+        collect_exposed_rmcp_tools(&snap, self.shared.agent.is_some())
             .into_iter()
             .map(|t| {
                 let mut spec = EffectiveToolSpec {
@@ -361,7 +369,7 @@ impl McpHubHandle {
             }
         }
         let mut on_cancel = OnCancel(Some(&self.shared.cmd_tx));
-        let result = execute_tool_shared(&self.shared, name, args)
+        let result = turn::execute(&self.shared, name, args)
             .await
             .map(|result| result.text);
         on_cancel.0 = None;
@@ -422,6 +430,7 @@ pub async fn start_mcp_hub() -> Result<(McpHubHandle, mpsc::UnboundedReceiver<Mc
     let handoff_token = load_or_create_handoff_token();
 
     let shared = Arc::new(SharedHubState {
+        agent: None,
         snapshot: RwLock::new(BrowserSnapshot::default()),
         cmd_tx,
         tools_changed_tx,
@@ -431,18 +440,7 @@ pub async fn start_mcp_hub() -> Result<(McpHubHandle, mpsc::UnboundedReceiver<Mc
     });
 
     // 1. Dedicated ephemeral HTTP server for `/mcp` (never shared with the well-known handoff port).
-    let shared_for_factory = shared.clone();
-    let service = StreamableHttpService::new(
-        move || {
-            Ok(McpHubHandler {
-                shared: shared_for_factory.clone(),
-            })
-        },
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
-    );
-
-    let mcp_router = Router::new().nest_service("/mcp", service);
+    let mcp_router = mcp_router(shared.clone(), "/mcp");
     let mcp_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .context("failed to bind local MCP HTTP listener")?;
@@ -546,6 +544,20 @@ pub async fn start_mcp_hub() -> Result<(McpHubHandle, mpsc::UnboundedReceiver<Mc
         },
         cmd_rx,
     ))
+}
+
+fn mcp_router(shared_for_factory: Arc<SharedHubState>, route: &str) -> Router {
+    let service = StreamableHttpService::new(
+        move || {
+            Ok(McpHubHandler {
+                shared: shared_for_factory.clone(),
+            })
+        },
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+
+    Router::new().nest_service(route, service)
 }
 
 fn build_handoff_router(shared: Arc<SharedHubState>) -> Router {
@@ -861,9 +873,14 @@ fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
 /// Runs as a tiny stdio MCP server subprocess that bridges stdin/stdout directly
 /// to the main `Ternlet` process's `rmcp` TCP listener.
 pub async fn run_stdio_bridge(addr: &str) -> Result<()> {
-    let stream = tokio::net::TcpStream::connect(addr)
+    let (addr, token) = addr.split_once('/').map_or((addr,None), |(addr,key)| (addr,Some(key)));
+    let mut stream = tokio::net::TcpStream::connect(addr)
         .await
         .with_context(|| format!("failed to connect to Ternlet stdio-bridge at {addr}"))?;
+    if let Some(key) = token {
+        use tokio::io::AsyncWriteExt;
+        stream.write_all(key.as_bytes()).await?;
+    }
     let (mut tcp_read, mut tcp_write) = stream.into_split();
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -897,7 +914,9 @@ impl ServerHandler for McpHubHandler {
         let mut cfg = ServerConfig::default();
         cfg.capabilities = capabilities;
         cfg.server_info = info;
-        cfg.instructions = Some(
+        cfg.instructions = Some(if self.shared.agent.is_some() {
+            "The active tab is the working tab for this turn. It stays selected for your calls while the user browses. Use browser_get_page_info for current registrations, permissions and site skill availability. Use browser_list_tabs and explicit tabId or tabN__tool for other authorized tabs. Never assume a different tab is available.".into()
+        } else {
             "Connected to Ternlet (Microsoft Edge WebView2). \
              Use `browser_get_page_info` to see the active webpage, toolHint, active native or custom WebMCP tools and hasSiteSkill. Check site permissions before proposing custom tools. Use \
              `browser_get_site_skill` to read site-specific workflows/tips for the active site, \
@@ -905,8 +924,8 @@ impl ServerHandler for McpHubHandler {
              `browser_list_tabs` / `browser_switch_tab` / `browser_navigate` to manage tabs, \
              `browser_get_authoring_skill` / `browser_save_custom_tools` / `browser_delete_custom_tools` / `browser_propose_skill_update` (with `scope: \"global\" | \"site\"`) to synthesize reusable (including batch) custom WebMCP tools and evolve both Global and Per-Site skills, \
              and call any discovered webpage WebMCP tools directly."
-                .to_string(),
-        );
+                .to_string()
+        });
         cfg
     }
 
@@ -971,7 +990,7 @@ impl ServerHandler for McpHubHandler {
             .expect("snapshot lock poisoned")
             .clone();
         let mut result = ListToolsResult::default();
-        result.tools = collect_exposed_rmcp_tools(&snap);
+        result.tools = collect_exposed_rmcp_tools(&snap, self.shared.agent.is_some());
         Ok(result)
     }
 
@@ -991,7 +1010,7 @@ impl ServerHandler for McpHubHandler {
         let outcome = tokio::select! {
             biased;
             _ = context.ct.cancelled() => None,
-            result = execute_tool_shared(&self.shared, name, args) => Some(result),
+            result = turn::execute(&self.shared, name, args) => Some(result),
         };
         let result = outcome.unwrap_or_else(|| {
             let _ = self.shared.cmd_tx.send(McpCommand::PruneAbandonedApprovals);
@@ -1004,13 +1023,16 @@ impl ServerHandler for McpHubHandler {
     }
 }
 
-fn collect_exposed_rmcp_tools(snap: &BrowserSnapshot) -> Vec<Tool> {
+fn collect_exposed_rmcp_tools(snap: &BrowserSnapshot, embedded: bool) -> Vec<Tool> {
     let mut tools = builtin_browser_tools();
+    if embedded {
+        tools.retain(|t| t.name != "browser_switch_tab");
+    }
     for desc in &snap.active_tools {
         tools.push(to_rmcp_tool(desc, None));
     }
 
-    if snap.exposure_policy == TabExposurePolicy::AllTabsNamespaced {
+    if embedded || snap.exposure_policy == TabExposurePolicy::AllTabsNamespaced {
         for tab in &snap.all_tab_tools {
             if tab.id == snap.active_tab {
                 continue;
@@ -1036,8 +1058,8 @@ fn parse_namespaced_tool(name: &str) -> Option<(TabId, &str)> {
     Some((TabId(id), tool_name))
 }
 
-async fn execute_tool_shared(
-    shared: &Arc<SharedHubState>,
+async fn route_tool(
+    shared: &turn::Call<'_>,
     name: &str,
     args: Value,
 ) -> Result<ToolOutput, String> {
@@ -1051,6 +1073,9 @@ async fn execute_tool_shared(
                 .tabs
                 .clone();
             Ok(serde_json::to_string_pretty(&tabs).unwrap_or_default())
+        }
+        "browser_switch_tab" if shared.agent.is_some() => {
+            return Err("The user controls the visible tab. Use tabId or a tabN__ tool for explicitly available tabs.".into());
         }
         "browser_switch_tab" => {
             let Some(tab_num) = args.get("tabId").and_then(|v| v.as_u64()) else {
@@ -1067,9 +1092,7 @@ async fn execute_tool_shared(
                 }
             }
             let (response_tx, response_rx) = oneshot::channel();
-            shared
-                .cmd_tx
-                .send(McpCommand::SwitchTab {
+            shared.send(McpCommand::SwitchTab {
                     tab_id: target_id,
                     response_tx,
                 })
@@ -1085,15 +1108,15 @@ async fn execute_tool_shared(
                 return Err("Missing required string parameter 'url'".to_string());
             };
             let (response_tx, response_rx) = oneshot::channel();
-            shared
-                .cmd_tx
-                .send(McpCommand::Navigate {
+            let tab_id = resolve_target_tab_id(shared, &args)?;
+            shared.send(McpCommand::Navigate {
+                    tab_id,
                     url: url.to_string(),
                     response_tx,
                 })
                 .map_err(|_| "Browser UI is no longer running".to_string())?;
             match tokio::time::timeout(Duration::from_secs(15), response_rx).await {
-                Ok(Ok(Ok(final_url))) => Ok(format!("Navigated active tab to {final_url}")),
+                Ok(Ok(Ok(final_url))) => Ok(format!("Navigated {tab_id} to {final_url}")),
                 Ok(Ok(Err(err))) => Err(err),
                 _ => Err("Navigation command timed out".to_string()),
             }
@@ -1337,9 +1360,7 @@ async fn execute_tool_shared(
             validate_custom_tool_specs(&parsed)?;
 
             let (response_tx, response_rx) = oneshot::channel();
-            shared
-                .cmd_tx
-                .send(McpCommand::SaveCustomTools {
+            shared.send(McpCommand::SaveCustomTools {
                     tab_id,
                     path_prefix,
                     replace_all,
@@ -1368,9 +1389,7 @@ async fn execute_tool_shared(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             let (response_tx, response_rx) = oneshot::channel();
-            shared
-                .cmd_tx
-                .send(McpCommand::DeleteCustomTools {
+            shared.send(McpCommand::DeleteCustomTools {
                     tab_id,
                     path_prefix,
                     tool_name,
@@ -1387,11 +1406,13 @@ async fn execute_tool_shared(
             }
         }
         "browser_get_authoring_skill" => {
-            let tab_id = resolve_target_tab_id(shared, &args).ok();
+            let tab_id = if shared.agent.is_some() || args.get("tabId").is_some() {
+                Some(resolve_target_tab_id(shared, &args)?)
+            } else {
+                resolve_target_tab_id(shared, &args).ok()
+            };
             let (response_tx, response_rx) = oneshot::channel();
-            shared
-                .cmd_tx
-                .send(McpCommand::GetAuthoringSkill {
+            shared.send(McpCommand::GetAuthoringSkill {
                     tab_id,
                     response_tx,
                 })
@@ -1405,9 +1426,7 @@ async fn execute_tool_shared(
         "browser_get_site_skill" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
             let (response_tx, response_rx) = oneshot::channel();
-            shared
-                .cmd_tx
-                .send(McpCommand::GetSiteSkill {
+            shared.send(McpCommand::GetSiteSkill {
                     tab_id,
                     response_tx,
                 })
@@ -1469,9 +1488,7 @@ async fn execute_tool_shared(
                 return Err("Skill update 'ruleMarkdown' must be <= 4096 bytes.".to_string());
             }
             let (response_tx, response_rx) = oneshot::channel();
-            shared
-                .cmd_tx
-                .send(McpCommand::ProposeSkillUpdate {
+            shared.send(McpCommand::ProposeSkillUpdate {
                     tab_id,
                     scope,
                     path_prefix,
@@ -1496,7 +1513,7 @@ async fn execute_tool_shared(
 }
 
 async fn execute_page_tool(
-    shared: &Arc<SharedHubState>,
+    shared: &turn::Call<'_>,
     name: &str,
     args: Value,
 ) -> Result<ToolOutput, String> {
@@ -1506,7 +1523,7 @@ async fn execute_page_tool(
         if let Some(found) = guard.active_tools.iter().find(|t| t.name == name) {
             discovery::check_container_args(found, &args)?;
             (guard.active_tab, Box::new(found.clone()))
-        } else if guard.exposure_policy == TabExposurePolicy::AllTabsNamespaced {
+        } else if shared.agent.is_some() || guard.exposure_policy == TabExposurePolicy::AllTabsNamespaced {
             let Some((target_tab_id, raw_tool_name)) = parse_namespaced_tool(name) else {
                 return Err(format!(
                     "WebMCP tool '{name}' is not registered on the active page ({}). Check browser_get_page_info for toolHint and current registrations.",
@@ -1536,9 +1553,7 @@ async fn execute_page_tool(
     let (response_tx, response_rx) = oneshot::channel();
 
     let has_schema = registration.output_schema.is_some();
-    shared
-        .cmd_tx
-        .send(McpCommand::InvokePageTool {
+    shared.send(McpCommand::InvokePageTool {
             call_id,
             tab_id,
             tool_name: registration.name.clone(),
@@ -1566,9 +1581,10 @@ fn builtin_browser_tools() -> Vec<Tool> {
     let nav_schema = Arc::new(value_to_json_object(serde_json::json!({
         "type": "object",
         "properties": {
+            "tabId": {"type":"integer","description":"Optional target tab ID"},
             "url": {
                 "type": "string",
-                "description": "URL to navigate the active browser tab to"
+                "description": "URL to navigate the working browser tab to"
             }
         },
         "required": ["url"]
@@ -1595,6 +1611,7 @@ fn builtin_browser_tools() -> Vec<Tool> {
     page_info.input_schema = Arc::new(value_to_json_object(serde_json::json!({
         "type": "object",
         "properties": {
+            "tabId": {"type": "integer", "description": "Optional target tab ID"},
             "waitForReady": { "type": "boolean", "description": "Wait for an in-progress navigation to finish." },
             "waitForTool": { "type": "string", "minLength": 1, "description": "Wait for this exact tool name to be available on the current tab." },
             "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 15000, "default": 5000, "description": "On expiry return the current inventory with waitTimedOut true." }
@@ -1917,11 +1934,16 @@ fn validate_custom_tool_specs(tools: &[CustomToolSpec]) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_target_tab_id(shared: &Arc<SharedHubState>, args: &Value) -> Result<TabId, String> {
+fn resolve_target_tab_id(shared: &SharedHubState, args: &Value) -> Result<TabId, String> {
     let snap = shared.snapshot.read().expect("snapshot lock poisoned");
-    if let Some(num) = args.get("tabId").and_then(|v| v.as_u64()) {
+    resolve_in_snapshot(&snap, shared.agent.is_some(), args)
+}
+
+fn resolve_in_snapshot(snap: &BrowserSnapshot, embedded: bool, args: &Value) -> Result<TabId, String> {
+    if let Some(value) = args.get("tabId") {
+        let num = value.as_u64().ok_or("Expected a numeric tabId")?;
         let requested = TabId(num);
-        if snap.exposure_policy == TabExposurePolicy::ActiveTabOnly && requested != snap.active_tab
+        if !embedded && snap.exposure_policy == TabExposurePolicy::ActiveTabOnly && requested != snap.active_tab
         {
             return Err(format!(
                 "Tab {} cannot be accessed while tab exposure policy is Active Tab Only. Switch to that tab or enable All Tabs (Namespaced).",
@@ -1947,16 +1969,14 @@ fn resolve_target_tab_id(shared: &Arc<SharedHubState>, args: &Value) -> Result<T
 }
 
 async fn run_cdp_method(
-    shared: &Arc<SharedHubState>,
+    shared: &turn::Call<'_>,
     tab_id: TabId,
     tool_name: &str,
     method: &str,
     params_json: String,
 ) -> Result<String, String> {
     let (response_tx, response_rx) = oneshot::channel();
-    shared
-        .cmd_tx
-        .send(McpCommand::RunCdp {
+    shared.send(McpCommand::RunCdp {
             tab_id,
             tool_name: tool_name.to_string(),
             method: method.to_string(),
@@ -1973,7 +1993,7 @@ async fn run_cdp_method(
 }
 
 async fn run_cdp_eval_string(
-    shared: &Arc<SharedHubState>,
+    shared: &turn::Call<'_>,
     tab_id: TabId,
     tool_name: &str,
     expression: String,
@@ -2180,6 +2200,9 @@ mod tests {
                     title: "Store".into(),
                     url: "http://127.0.0.1:9999/".into(),
                     origin: "http://127.0.0.1:9999".into(),
+                    discovery: ToolDiscovery::default(),
+                    site_scope: String::new(),
+                    has_site_skill: false,
                     tools: vec![t1],
                 },
                 TabToolsSnapshot {
@@ -2187,6 +2210,9 @@ mod tests {
                     title: "Weather".into(),
                     url: "https://weather.example/".into(),
                     origin: "https://weather.example".into(),
+                    discovery: ToolDiscovery::default(),
+                    site_scope: String::new(),
+                    has_site_skill: false,
                     tools: vec![t2],
                 },
             ],

@@ -335,7 +335,7 @@ pub enum AgentEvent {
 }
 
 enum SessionCommand {
-    Prompt { text: String },
+    Prompt { text: String, hub: Option<mcp_hub::McpHubHandle> },
     SetMode { mode_id: String },
     SetConfigOption { config_id: String, value_id: String },
     Cancel,
@@ -345,6 +345,7 @@ enum SessionCommand {
 /// Handle to a live embedded agent session running on the Tokio runtime.
 #[derive(Clone)]
 pub struct AgentSessionHandle {
+    fixed_endpoint: bool,
     kind: AgentKind,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
 }
@@ -354,9 +355,22 @@ impl AgentSessionHandle {
         self.kind
     }
 
+    /// ACP adapters install their MCP servers when the session is created.
+    pub fn fixed_endpoint(&self) -> bool {
+        self.fixed_endpoint
+    }
+
     pub fn send_prompt(&self, text: String) -> Result<()> {
+        self.prompt(text, None)
+    }
+
+    pub fn send_bound_prompt(&self, text: String, hub: mcp_hub::McpHubHandle) -> Result<()> {
+        self.prompt(text, Some(hub))
+    }
+
+    fn prompt(&self, text: String, hub: Option<mcp_hub::McpHubHandle>) -> Result<()> {
         self.cmd_tx
-            .send(SessionCommand::Prompt { text })
+            .send(SessionCommand::Prompt { text, hub })
             .context("agent session is no longer running")
     }
 
@@ -470,6 +484,7 @@ pub fn spawn_agent_session_with_preferences(
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
 
     let handle = AgentSessionHandle {
+        fixed_endpoint: true,
         kind,
         cmd_tx: cmd_tx.clone(),
     };
@@ -547,17 +562,13 @@ pub fn spawn_agent_session_with_preferences(
 
                     let mut new_session = NewSessionRequest::new(cwd);
                     let transport_note = if supports_http_mcp {
-                        let _ = ev_tx.send(AgentEvent::Status(format!(
-                            "Creating ACP session with HTTP MCP ({mcp_url})..."
-                        )));
+                        let _ = ev_tx.send(AgentEvent::Status("Creating ACP session with HTTP MCP...".into()));
                         new_session = new_session.mcp_servers(vec![McpServer::Http(
                             McpServerHttp::new("ternlet", mcp_url.clone()),
                         )]);
                         "ACP + HTTP MCP".to_string()
                     } else if let Ok(current_exe) = std::env::current_exe() {
-                        let _ = ev_tx.send(AgentEvent::Status(format!(
-                            "Creating ACP session with stdio MCP bridge ({stdio_addr})..."
-                        )));
+                        let _ = ev_tx.send(AgentEvent::Status("Creating ACP session with stdio MCP bridge...".into()));
                         let stdio_srv = McpServerStdio::new("ternlet", current_exe).args(vec![
                             "--mcp-stdio-bridge".to_string(),
                             stdio_addr.clone(),
@@ -675,7 +686,11 @@ pub fn spawn_agent_session_with_preferences(
                                     }
                                 }
                             }
-                            SessionCommand::Prompt { text } => {
+                            SessionCommand::Prompt { text, hub } => {
+                                if hub.as_ref().is_some_and(|h| h.endpoint_url() != mcp_url) {
+                                    let _ = ev_tx.send(AgentEvent::Error("Browser task expired. Reconnect the adapter.".into()));
+                                    continue;
+                                }
                                 if kind == AgentKind::OpenAiCodex {
                                     if let Some(error) = codex::invalid_model(&live_selectors) {
                                         let _ = ev_tx.send(AgentEvent::Error(error));
@@ -971,6 +986,7 @@ fn spawn_codex_cli_session(
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
 
     let handle = AgentSessionHandle {
+        fixed_endpoint: false,
         kind: AgentKind::OpenAiCodex,
         cmd_tx,
     };
@@ -1012,7 +1028,8 @@ fn spawn_codex_cli_session(
 
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Prompt { text } => {
+                SessionCommand::Prompt { text, hub } => {
+                    let mcp_endpoint_url = hub.as_ref().map(|h| h.endpoint_url()).unwrap_or(&mcp_endpoint_url);
                     if let Some(error) = codex::invalid_model(&selectors) {
                         let _ = ev_tx.send(AgentEvent::Error(error));
                         continue;
@@ -1497,6 +1514,7 @@ fn spawn_direct_api_session(
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
 
     let handle = AgentSessionHandle {
+        fixed_endpoint: false,
         kind: AgentKind::DirectApi,
         cmd_tx,
     };
@@ -1537,7 +1555,8 @@ fn spawn_direct_api_session(
 
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Prompt { text } => {
+                SessionCommand::Prompt { text, hub } => {
+                    let mcp_hub = hub.as_ref().unwrap_or(&mcp_hub);
                     let turn_start = messages.len();
                     messages.push(serde_json::json!({
                         "role": "user",
@@ -2018,12 +2037,21 @@ mod tests {
             base_url: format!("http://{}", listener.local_addr().unwrap()),
             model: "test".into(),
             api_key: String::new(),
-        }, hub).unwrap();
+        }, hub.clone()).unwrap();
         assert!(matches!(events.recv().await, Some(AgentEvent::SessionReady { .. })));
 
         timeout(Duration::from_secs(10), async {
             for prompt in ["before-headers", "during-body", "failed", "retry"] {
-                handle.send_prompt(prompt.into()).unwrap();
+                // Keep one provider session while rotating browser endpoints,
+                // including across cancellation, failure and retry.
+                let channel = hub.agent_channel().unwrap();
+                channel.publish(mcp_hub::BrowserSnapshot {
+                    active_tools: vec![serde_json::from_value(serde_json::json!({
+                        "name": prompt, "description": "Fixture", "source": "imperativeDocument"
+                    })).unwrap()],
+                    ..Default::default()
+                });
+                handle.send_bound_prompt(prompt.into(), channel.hub()).unwrap();
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(socket);
                 let mut size = 0;
@@ -2039,6 +2067,9 @@ mod tests {
                 let mut body = vec![0; size];
                 stream.read_exact(&mut body).await.unwrap();
                 let request: Value = serde_json::from_slice(&body).unwrap();
+                let tools = request["tools"].as_array().unwrap();
+                assert!(tools.iter().any(|t| t["function"]["name"] == prompt));
+                assert!(!tools.iter().any(|t| t["function"]["name"] == "browser_switch_tab"));
                 let messages = request["messages"].as_array().unwrap();
                 assert_eq!(messages.len(), 2);
                 assert_eq!(messages[1]["content"], prompt);

@@ -83,7 +83,7 @@ export function home(ui) {
     el("footer",{class:"home-browser"},
       el("img",{src:"mark.svg",alt:"",width:48,height:48}),
       el("div",{},el("h2",{text:"Ternlet for Windows"}),
-        el("p",{text:"Browse with your own AI agent and work together on the same page using WebMCP."})),
+        el("p",{text:"In v1.15.0, your agent can keep working on one tab while you browse another."})),
       el("a",{href:"https://github.com/ThomasRohde/ternlet/releases/latest",target:"_blank",rel:"noopener noreferrer"},
         "Windows downloads",icon("expand",16))));
 }

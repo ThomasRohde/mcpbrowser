@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-19
+
+### Added
+- Agents can keep reading, capturing screenshots, invoking tools and saving site-specific tools and skills on their original tab while you browse elsewhere. The working-tab link and activity dot show where the task runs.
+
+### Changed
+- Embedded browser access is scoped to one turn. Site changes require confirmation and closing the working tab stops the task. Explicit attachments work without switching tabs. External MCP clients retain their own visible-tab context.
+
 ## [1.14.1] - 2026-12-19
 
 ### Changed

@@ -1,3 +1,5 @@
+mod task;
+use task::{AgentTask, PromptTargets};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -372,29 +374,9 @@ impl TabState {
     }
 }
 
-/// A pending first turn must not silently follow a tab switch or navigation
-/// during connection. Never hold a private URL or title in the queued message.
-#[derive(Debug, PartialEq, Eq)]
-struct PromptTargets {
-    active: Option<(TabId, String)>,
-    attached: Vec<(TabId, String)>,
-}
-
-impl PromptTargets {
-    fn capture(active: Option<&TabState>, tabs: &[TabState], attached: &[TabId]) -> Self {
-        Self {
-            active: active.filter(|t| !t.is_inprivate).map(|t| (t.id, t.url.clone())),
-            attached: attached.iter().filter_map(|id| {
-                tabs.iter().find(|t| t.id == *id && t.can_attach()).map(|t| (t.id, t.url.clone()))
-            }).collect(),
-        }
-    }
-}
-
 struct QueuedPrompt {
     entry_id: usize,
     text: String,
-    targets: PromptTargets,
 }
 
 /// The discriminants are direct child indices in `render_settings_panel`.
@@ -498,6 +480,7 @@ impl PendingToolCall {
 }
 
 struct PendingCdpCall {
+    _capture: Option<webview_host::CaptureLease>,
     tab_id: TabId,
     /// Only the inspector's explicit probe has no MCP recipient.
     response_tx: Option<oneshot::Sender<Result<String, String>>>,
@@ -546,6 +529,7 @@ impl PendingApprovalAction {
 }
 
 struct PendingApproval {
+    turn: Option<mcp_hub::TurnStamp>,
     call_id: String,
     tab_id: TabId,
     tool_name: String,
@@ -815,6 +799,9 @@ enum ChatEntry {
         id: usize,
         text: String,
         prompt_text: Option<String>,
+        // Live tab IDs must never be reused after a browser restart.
+        #[serde(skip)]
+        targets: Option<PromptTargets>,
         created_at: String,
         #[serde(default)]
         agent_name: Option<String>,
@@ -961,6 +948,10 @@ pub struct BrowserApp {
     remember_session_pickers: bool,
     agent_permissions: Vec<(Uuid, String, oneshot::Sender<bool>)>,
     agent_busy: bool,
+    agent_task: Option<AgentTask>,
+    agent_history_start: usize,
+    agent_channel: Option<mcp_hub::AgentChannel>,
+    last_work_tab: Option<TabId>,
     queued_prompt: Option<QueuedPrompt>,
     last_user_prompt: Option<String>,
     chat_entries: Vec<ChatEntry>,
@@ -1474,6 +1465,10 @@ impl BrowserApp {
             remember_session_pickers: true,
             agent_permissions: Vec::new(),
             agent_busy: false,
+            agent_task: None,
+            agent_history_start: 0,
+            agent_channel: None,
+            last_work_tab: None,
             queued_prompt: None,
             last_user_prompt: None,
             chat_entries: persisted_active_chat,
@@ -1544,6 +1539,9 @@ impl BrowserApp {
 
     fn set_approval_timeout_secs(&mut self, secs: u64, cx: &mut Context<Self>) {
         self.settings.approval_timeout_secs = secs;
+        if let Some(ch) = &self.agent_channel {
+            ch.hub().set_approval_timeout(self.settings.approval_timeout());
+        }
         self.mcp_hub
             .set_approval_timeout(self.settings.approval_timeout());
         self.save_settings();
@@ -1563,6 +1561,7 @@ impl BrowserApp {
             return TaskbarAttention::None;
         }
         let pending_count = self.pending_approvals.len() + self.agent_permissions.len()
+            + usize::from(self.agent_task.as_ref().is_some_and(|a| a.paused.is_some()))
             + self.tabs.iter().filter(|t| t.pending_hitl.is_some()).count();
         if pending_count > 0 {
             TaskbarAttention::ApprovalNeeded(pending_count)
@@ -1953,6 +1952,7 @@ impl BrowserApp {
 
     fn can_maximize_drawer(&self) -> bool {
         self.pending_approvals.is_empty() && self.agent_permissions.is_empty()
+            && self.agent_task.as_ref().is_none_or(|a| a.paused.is_none())
     }
 
     fn toggle_drawer_maximized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2094,7 +2094,6 @@ impl BrowserApp {
         self.chat_scroller.update(cx, |scroller, cx| {
             scroller.reset(0, cx);
         });
-        self.cancel_all_pending_approvals("Cancelled because a new chat was started");
         if self.agent_session.is_some() {
             self.queued_prompt = None;
             self.connect_agent(window, cx);
@@ -2138,7 +2137,7 @@ impl BrowserApp {
         // Even two chats with the same agent have distinct conversation state.
         // Retire the old generation before it can append late replies here.
         let was_connected = self.agent_session.is_some();
-        self.teardown_agent_session("Cancelled because you restored a different chat");
+        self.teardown_agent_session(cx);
         self.attached_tab_ids.clear();
         if restored.agent != self.settings.selected_agent {
             self.settings.selected_agent = restored.agent;
@@ -2386,13 +2385,17 @@ impl BrowserApp {
     }
 
     fn stop_agent_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.agent_permissions.clear();
         if self.queued_prompt.is_some() {
             let text = self.recover_queued_prompt("Stopped while connecting.".into(), window, cx);
             self.set_status_toast(text, false, cx);
-            self.agent_busy = false;
-        } else if let Some(handle) = &self.agent_session {
-            handle.cancel_turn();
+            self.teardown_agent_session(cx);
+        } else {
+            // Queue Stop before revoking the channel wakes a provider that is
+            // awaiting approval. Otherwise it can send a follow-up model request.
+            if let Some(handle) = &self.agent_session {
+                handle.cancel_turn();
+            }
+            self.release_task(cx);
         }
         self.sync_taskbar_attention(false);
         cx.notify();
@@ -3148,7 +3151,13 @@ impl BrowserApp {
     }
 
     fn sync_mcp_hub(&self) {
-        let active = self.active_tab().filter(|t| !t.is_inprivate);
+        self.mcp_hub.update_snapshot(self.snapshot_for(self.active_tab_id, None));
+        self.sync_agent_hub();
+    }
+
+    fn snapshot_for(&self, id: TabId, task: Option<&AgentTask>) -> BrowserSnapshot {
+        let exposed = |t: &&TabState| !t.is_inprivate && task.is_none_or(|a| a.allows(t));
+        let active = self.tabs.iter().filter(exposed).find(|t| t.id == id);
         let active_origin = active
             .map(|t| {
                 let from_url = origin_from_url(&t.url);
@@ -3167,8 +3176,8 @@ impl BrowserApp {
                 &self.profile_name,
                 &active_site_scope,
             ));
-        let snapshot = BrowserSnapshot {
-            active_tab: self.active_tab_id,
+        BrowserSnapshot {
+            active_tab: id,
             active_url: active.map(|t| t.url.clone()).unwrap_or_default(),
             active_title: active.map(|t| t.title.clone()).unwrap_or_default(),
             active_origin,
@@ -3179,31 +3188,41 @@ impl BrowserApp {
             tabs: self
                 .tabs
                 .iter()
-                .filter(|t| !t.is_inprivate)
+                .filter(exposed)
                 .map(|t| TabSummary {
                     id: t.id,
                     title: t.title.clone(),
                     url: t.url.clone(),
                     origin: t.origin.clone(),
                     tool_count: t.tools.len(),
-                    active: t.id == self.active_tab_id,
+                    active: t.id == id,
                 })
                 .collect(),
             all_tab_tools: self
                 .tabs
                 .iter()
-                .filter(|t| !t.is_inprivate)
+                .filter(exposed)
                 .map(|t| TabToolsSnapshot {
                     id: t.id,
                     title: t.title.clone(),
                     url: t.url.clone(),
                     origin: t.origin.clone(),
                     tools: t.tools.clone(),
+                    discovery: t.discovery(),
+                    site_scope: self.tab_site_scope(t),
+                    has_site_skill: if t.id == id {
+                        active_has_site_skill
+                    } else if task.is_some() || self.settings.tab_exposure_policy == TabExposurePolicy::AllTabsNamespaced {
+                        let scope = self.tab_site_scope(t);
+                        !scope.is_empty() && SiteSkillStore::exists_non_empty(
+                            &storage::site_skill_path_for_origin(&self.profile_name, &scope))
+                    } else {
+                        false
+                    },
                 })
                 .collect(),
-            exposure_policy: self.settings.tab_exposure_policy,
-        };
-        self.mcp_hub.update_snapshot(snapshot);
+            exposure_policy: task.map(AgentTask::policy).unwrap_or(self.settings.tab_exposure_policy),
+        }
     }
 
     fn push_trace(
@@ -3374,13 +3393,17 @@ impl BrowserApp {
     }
 
     fn navigate_active_to(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_tab_to(self.active_tab_id, raw_url, window, cx);
+    }
+
+    fn navigate_tab_to(&mut self, tab_id: TabId, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self.active_tab_id == tab_id;
         let url = self.resolve_url(raw_url);
-        let tab_id = self.active_tab_id;
         let is_nt = url == NEW_TAB_URL;
-        if is_nt {
+        if visible && is_nt {
             self.leave_tab_context(false, window, cx);
             self.release_runner_focus(window, cx);
-        } else {
+        } else if visible {
             self.save_runner_draft(window, cx);
         }
         self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", is_nt, cx);
@@ -3391,6 +3414,7 @@ impl BrowserApp {
         if let Some(tab) = self.tab_mut(tab_id) {
             is_inprivate = tab.is_inprivate;
             tab.url = url.clone();
+            tab.origin = origin_from_url(&url);
             tab.loading = !is_nt;
             tab.creation_error = None;
             tab.reset_tools();
@@ -3414,7 +3438,10 @@ impl BrowserApp {
             }
         }
 
-        self.reset_address_for_active_tab(window, cx);
+        self.task_navigation(tab_id, true, cx);
+        if visible {
+            self.reset_address_for_active_tab(window, cx);
+        }
 
         if needs_dispose {
             if let Some(host) = &self.webview_host {
@@ -3424,11 +3451,12 @@ impl BrowserApp {
             if let Some(host) = &self.webview_host {
                 if needs_create {
                     host.create_tab_with_options(tab_id, url.clone(), is_inprivate);
-                    host.set_active_tab(tab_id);
                 } else {
-                    // A first-navigation download leaves a hidden controller on New Tab.
-                    host.set_active_tab(tab_id);
                     host.navigate(tab_id, &url);
+                }
+                // A first-navigation download leaves a hidden controller on New Tab.
+                if visible {
+                    host.set_active_tab(tab_id);
                 }
             }
         }
@@ -3456,7 +3484,25 @@ impl BrowserApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(private) = tab_is_inprivate(&self.tabs, source) {
-            self.open_tab(url, private, window, cx);
+            if source != self.active_tab_id {
+                // A background page opening a popup must not select it.
+                let id = TabId(self.next_tab_id);
+                self.next_tab_id += 1;
+                let mut tab = TabState::new(id, self.resolve_url(&url));
+                tab.is_inprivate = private;
+                if !tab.is_new_tab() {
+                    if let Some(host) = &self.webview_host {
+                        host.create_tab_with_options(id, tab.url.clone(), private);
+                        tab.webview_created = true;
+                    }
+                }
+                self.tabs.push(tab);
+                self.save_session();
+                self.sync_mcp_hub();
+                cx.notify();
+            } else {
+                self.open_tab(url, private, window, cx);
+            }
         }
     }
 
@@ -3555,6 +3601,14 @@ impl BrowserApp {
     }
 
     fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agent_task.as_ref().and_then(AgentTask::id) == Some(tab_id) {
+            self.stop_agent_turn(window, cx);
+            self.push_chat_entry(ChatEntry::Notice {
+                text: "Stopped the agent because its working tab was closed.".into(),
+                is_error: false,
+            }, cx);
+        }
+        if self.last_work_tab == Some(tab_id) { self.last_work_tab = None; }
         if self.active_tab_id == tab_id {
             self.leave_tab_context(false, window, cx);
             self.release_runner_focus(window, cx);
@@ -3786,7 +3840,7 @@ impl BrowserApp {
         .to_string();
 
         let id = Uuid::new_v4().to_string();
-        self.pending_cdp_calls.insert(id.clone(), PendingCdpCall { tab_id, response_tx: None });
+        self.pending_cdp_calls.insert(id.clone(), PendingCdpCall { tab_id, response_tx: None, _capture: None });
         host.call_devtools_protocol_method(tab_id, id, "Runtime.evaluate", &params);
         self.push_trace(
             tab_id,
@@ -3799,6 +3853,7 @@ impl BrowserApp {
 
     fn set_exposure_policy(&mut self, policy: TabExposurePolicy, cx: &mut Context<Self>) {
         self.settings.tab_exposure_policy = policy;
+        self.restrict_task(cx);
         self.save_settings();
         self.sync_mcp_hub();
         self.push_trace(
@@ -4058,19 +4113,36 @@ impl BrowserApp {
     // --- Internal Bridge Command Handling & HITL Approval ---
 
     fn handle_mcp_command(&mut self, cmd: McpCommand, window: &mut Window, cx: &mut Context<Self>) {
+        let (cmd, turn) = match cmd {
+            McpCommand::Agent { stamp, command } => {
+                let target = match command.as_ref() {
+                    McpCommand::RunCdp { tab_id, .. } | McpCommand::InvokePageTool { tab_id, .. }
+                    | McpCommand::SaveCustomTools { tab_id, .. } | McpCommand::DeleteCustomTools { tab_id, .. }
+                    | McpCommand::Navigate { tab_id, .. } | McpCommand::GetSiteSkill { tab_id, .. } => *tab_id,
+                    McpCommand::GetAuthoringSkill { tab_id, .. }
+                    | McpCommand::ProposeSkillUpdate { tab_id, .. } => tab_id.unwrap_or(TabId(0)),
+                    _ => return,
+                };
+                if !self.accepts_command(stamp, target) { return; }
+                (*command, Some(stamp))
+            }
+            public => (public, None),
+        };
         match cmd {
-            McpCommand::Navigate { url, response_tx } => {
+            McpCommand::Agent { .. } => unreachable!(),
+            McpCommand::Navigate { tab_id, url, response_tx } => {
                 if response_tx.is_closed() {
                     return;
                 }
-                if self.active_tab().is_some_and(|t| t.is_inprivate) {
+                let target = self.tabs.iter().find(|t| t.id == tab_id);
+                if target.is_none_or(|t| t.is_inprivate) {
                     let _ = response_tx.send(Err(
                         "MCP tools cannot navigate or control InPrivate tabs.".to_string(),
                     ));
                     return;
                 }
                 if url.trim().to_ascii_lowercase().starts_with("javascript:")
-                    && self.active_tab().is_some_and(|t| self.is_favorites_tab(t))
+                    && target.is_some_and(|t| self.is_favorites_tab(t))
                 {
                     let _ = response_tx.send(Err(
                         "javascript: URLs cannot run on the Favorites page.".to_string(),
@@ -4078,7 +4150,12 @@ impl BrowserApp {
                     return;
                 }
                 let normalized = self.resolve_url(&url);
-                self.navigate_active_to(&normalized, window, cx);
+                if turn.is_some() {
+                    if let Some(task) = self.agent_task.as_mut().filter(|a| a.id() == Some(tab_id)) {
+                        task.requested = Some(normalized.clone());
+                    }
+                }
+                self.navigate_tab_to(tab_id, &normalized, window, cx);
                 let _ = response_tx.send(Ok(normalized));
             }
             McpCommand::SwitchTab {
@@ -4214,7 +4291,7 @@ impl BrowserApp {
                     || (!origin.is_empty() && self.settings.approved_origins.contains(&origin));
 
                 if auto_allowed {
-                    self.dispatch_cdp_call(tab_id, &method, &params_json, response_tx);
+                    self.dispatch_cdp_call(cx, turn, tab_id, &method, &params_json, response_tx);
                 } else {
                     let call_id = Uuid::new_v4().to_string();
                     self.push_trace(
@@ -4224,6 +4301,7 @@ impl BrowserApp {
                         None,
                     );
                     self.pending_approvals.push(PendingApproval {
+                        turn,
                         call_id,
                         favorites_preview: None,
                         tab_id,
@@ -4321,6 +4399,7 @@ impl BrowserApp {
 
                 if auto_allowed {
                     self.dispatch_mcp_tool_call(
+                        turn,
                         call_id,
                         tab_id,
                         tool_name,
@@ -4336,6 +4415,7 @@ impl BrowserApp {
                         Some(arguments.clone()),
                     );
                     self.pending_approvals.push(PendingApproval {
+                        turn,
                         call_id,
                         favorites_preview: approval_preview,
                         tab_id,
@@ -4404,6 +4484,7 @@ impl BrowserApp {
                     })).collect::<Vec<_>>()
                 });
                 self.pending_approvals.push(PendingApproval {
+                    turn,
                     call_id,
                     favorites_preview: None,
                     tab_id,
@@ -4449,6 +4530,7 @@ impl BrowserApp {
                 };
                 let call_id = Uuid::new_v4().to_string();
                 self.pending_approvals.push(PendingApproval {
+                    turn,
                     call_id,
                     favorites_preview: None,
                     tab_id,
@@ -4541,7 +4623,10 @@ impl BrowserApp {
                         format!("Agent proposed Global Skill update: {title}"),
                     ),
                     SkillScope::Site => {
-                        let tid = tab_id.unwrap_or(self.active_tab_id);
+                        let Some(tid) = tab_id else {
+                            let _ = response_tx.send(Err("Site skill requires a target tab".into()));
+                            return;
+                        };
                         let Some(target_tab) = self.tabs.iter().find(|t| t.id == tid) else {
                             let _ = response_tx.send(Err(format!("Tab {tid} does not exist")));
                             return;
@@ -4568,8 +4653,9 @@ impl BrowserApp {
                     }
                 };
                 let call_id = Uuid::new_v4().to_string();
-                self.push_trace(self.active_tab_id, TraceKind::UserInteraction, trace_label, None);
+                self.push_trace(bound_tab_id, TraceKind::UserInteraction, trace_label, None);
                 self.pending_approvals.push(PendingApproval {
+                    turn,
                     call_id,
                     favorites_preview: None,
                     tab_id: bound_tab_id,
@@ -4694,6 +4780,7 @@ impl BrowserApp {
             tab.tools = effective;
         }
 
+        self.refresh_task_scope(tab_id);
         if let Some(first) = auto_selected_tool {
             self.restore_tool_arguments(tab_id, &first, window, cx);
         }
@@ -5308,6 +5395,8 @@ impl BrowserApp {
 
     fn dispatch_cdp_call(
         &mut self,
+        cx: &mut Context<Self>,
+        turn: Option<mcp_hub::TurnStamp>,
         tab_id: TabId,
         method: &str,
         params_json: &str,
@@ -5315,7 +5404,25 @@ impl BrowserApp {
     ) {
         if let Some(host) = &self.webview_host {
             let req_id = Uuid::new_v4().to_string();
+            if let Some(task) = self.agent_task.as_mut().filter(|_| turn.is_some()) {
+                task.calls.insert(req_id.clone());
+            }
+            let capture = (method == "Page.captureScreenshot").then(|| host.capture_lease(tab_id));
+            if capture.is_some() {
+                let key = req_id.clone();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs(12)).await;
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(call) = app.pending_cdp_calls.remove(&key) {
+                            let reason = format!("WebView2 could not capture tab {tab_id}. Open that tab and retry the screenshot.");
+                            if let Some(tx) = call.response_tx { let _ = tx.send(Err(reason.clone())); }
+                            app.set_status_toast(reason, true, cx);
+                        }
+                    });
+                }).detach();
+            }
             self.pending_cdp_calls.insert(req_id.clone(), PendingCdpCall {
+                _capture: capture,
                 tab_id, response_tx: Some(response_tx),
             });
             host.call_devtools_protocol_method(tab_id, req_id, method, params_json);
@@ -5326,6 +5433,7 @@ impl BrowserApp {
 
     fn dispatch_mcp_tool_call(
         &mut self,
+        turn: Option<mcp_hub::TurnStamp>,
         call_id: String,
         tab_id: TabId,
         tool_name: String,
@@ -5333,6 +5441,9 @@ impl BrowserApp {
         response_tx: oneshot::Sender<Result<ToolInvocationResult, String>>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(task) = self.agent_task.as_mut().filter(|_| turn.is_some()) {
+            task.calls.insert(call_id.clone());
+        }
         // Attach arguments & bridge_call_id to the matching in-flight chat tool card if present
         let mut updated_row_ix = None;
         for (ix, entry) in self.chat_entries.iter_mut().enumerate().rev() {
@@ -5345,7 +5456,7 @@ impl BrowserApp {
                 ..
             } = entry
             {
-                if self.agent_busy && bridge_call_id.is_none() && result.is_none() && status == "Running"
+                if turn.is_some() && self.agent_busy && bridge_call_id.is_none() && result.is_none() && status == "Running"
                     && (raw_tool_name == &tool_name || raw_tool_name.ends_with(&format!("__{tool_name}")))
                 {
                     *bridge_call_id = Some(call_id.clone());
@@ -5444,11 +5555,11 @@ impl BrowserApp {
         self.sync_taskbar_attention(false);
     }
 
-    fn cancel_all_pending_approvals(&mut self, reason: &str) {
+    fn cancel_agent_approvals(&mut self, reason: &str) {
         if self.pending_approvals.is_empty() {
             return;
         }
-        for req in self.pending_approvals.drain(..) {
+        for req in self.pending_approvals.extract_if(.., |r| r.turn.is_some()) {
             let err_msg = format!("{} ('{}')", reason, req.tool_name);
             match req.action {
                 PendingApprovalAction::WebMcp { response_tx, .. } => {
@@ -5501,7 +5612,7 @@ impl BrowserApp {
         };
         let req = self.pending_approvals.remove(pos);
 
-        if req.action.is_abandoned() {
+        if req.action.is_abandoned() || req.turn.is_some_and(|stamp| !self.accepts_command(stamp, req.tab_id)) {
             self.sync_taskbar_attention(false);
             if approve {
                 self.set_status_toast(
@@ -5619,6 +5730,7 @@ impl BrowserApp {
             match req.action {
                 PendingApprovalAction::WebMcp { response_tx, .. } => {
                     self.dispatch_mcp_tool_call(
+                        req.turn,
                         req.call_id,
                         req.tab_id,
                         req.tool_name,
@@ -5632,7 +5744,7 @@ impl BrowserApp {
                     params_json,
                     response_tx,
                 } => {
-                    self.dispatch_cdp_call(req.tab_id, &method, &params_json, response_tx);
+                    self.dispatch_cdp_call(cx, req.turn, req.tab_id, &method, &params_json, response_tx);
                 }
                 PendingApprovalAction::SaveCustomTools {
                     replace_all,
@@ -5768,16 +5880,18 @@ impl BrowserApp {
 
     // --- Embedded Agent Session Control ---
 
-    fn teardown_agent_session(&mut self, cancel_reason: &str) {
-        if interrupt_pending_cards(&mut self.chat_entries) {
-            self.save_chat_history();
-        }
-        self.direct_session_config = None;
+    fn teardown_agent_session(&mut self, cx: &mut Context<Self>) {
         self.agent_session_gen = self.agent_session_gen.wrapping_add(1);
         if let Some(handle) = self.agent_session.take() {
             handle.shutdown();
         }
-        self.cancel_all_pending_approvals(cancel_reason);
+        self.release_task(cx);
+        self.last_work_tab = None;
+        if interrupt_pending_cards(&mut self.chat_entries) {
+            self.save_chat_history();
+        }
+        self.direct_session_config = None;
+        self.agent_history_start = self.chat_entries.len();
         self.agent_connected_name = None;
         self.agent_selectors = self.settings.cached_agent_selectors();
         self.agent_permissions.clear();
@@ -5808,7 +5922,7 @@ impl BrowserApp {
             });
         }
 
-        self.teardown_agent_session("Cancelled because you switched agents");
+        self.teardown_agent_session(cx);
         self.attached_tab_ids.clear();
         self.settings.selected_agent = kind;
         self.agent_selectors = self.settings.cached_agent_selectors();
@@ -5831,6 +5945,17 @@ impl BrowserApp {
     }
 
     fn connect_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.teardown_agent_session(cx);
+        self.launch_agent(window, cx);
+    }
+
+    fn launch_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(message) = self.prepare_channel() {
+            let text = self.recover_queued_prompt(message, window, cx);
+            self.teardown_agent_session(cx);
+            self.push_chat_entry(ChatEntry::Notice { text, is_error: true }, cx);
+            return;
+        }
         self.agent_session_gen = self.agent_session_gen.wrapping_add(1);
         let session_gen = self.agent_session_gen;
 
@@ -5861,7 +5986,7 @@ impl BrowserApp {
         let _guard = self.runtime.enter();
         match agent_host::spawn_agent_session_with_preferences(
             kind,
-            self.mcp_hub.clone(),
+            self.agent_channel.as_ref().unwrap().hub(),
             cwd,
             Some(custom_prof),
             Some(direct_api),
@@ -5887,6 +6012,7 @@ impl BrowserApp {
                 .detach();
             }
             Err(err) => {
+                self.release_task(cx);
                 self.agent_status = "Failed".to_string();
                 self.agent_busy = false;
                 let message = format!("Failed to launch {}: {err}", kind.display_name());
@@ -5908,7 +6034,7 @@ impl BrowserApp {
             let text = self.recover_queued_prompt("Disconnected while connecting.".into(), window, cx);
             self.set_status_toast(text, false, cx);
         }
-        self.teardown_agent_session("Cancelled because the agent disconnected");
+        self.teardown_agent_session(cx);
         cx.notify();
     }
 
@@ -5924,9 +6050,7 @@ impl BrowserApp {
         if self.settings.selected_agent == AgentKind::OpenAiCodex {
             prefix.push_str(agent_host::CODEX_BROWSER_CONTEXT);
         }
-        prefix.push_str(&Self::agent_page_context(
-            self.active_tab(), &self.tabs, &self.attached_tab_ids, self.settings.tab_exposure_policy,
-        ));
+        prefix.push_str(&self.task_context());
         prefix.push('\n');
         format!("{prefix}{trimmed}")
     }
@@ -5966,7 +6090,7 @@ impl BrowserApp {
         if !attached.is_empty() {
             let instruction = match policy {
                 TabExposurePolicy::ActiveTabOnly =>
-                    "Only the active tab is readable. For each attached background tab call browser_switch_tab(tabId=...) before browser_read_page().",
+                    "Only the task tab and explicit attachments are available. Use browser_read_page(tabId=...) or tabN__tool for an attachment.",
                 TabExposurePolicy::AllTabsNamespaced =>
                     "Use browser_read_page(tabId=...) for each attached tab.",
             };
@@ -5981,6 +6105,16 @@ impl BrowserApp {
     fn send_agent_prompt(
         &mut self,
         text_override: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_prompt(text_override, None, window, cx);
+    }
+
+    fn submit_prompt(
+        &mut self,
+        text_override: Option<String>,
+        targets: Option<PromptTargets>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6017,23 +6151,32 @@ impl BrowserApp {
         if self.settings.selected_agent == AgentKind::DirectApi && self.agent_session.is_some()
             && self.direct_session_config.as_ref() != Some(&self.direct_api_from_inputs(cx))
         {
-            self.teardown_agent_session("Direct API settings changed");
+            self.teardown_agent_session(cx);
         }
-        // Wait for the agent to confirm its model and effort before the first turn.
-        if self.agent_connected_name.is_none() {
-            self.queued_prompt = Some(QueuedPrompt {
-                entry_id: id,
-                text: trimmed,
-                targets: PromptTargets::capture(self.active_tab(), &self.tabs, &self.attached_tab_ids),
-            });
-            self.agent_busy = true;
-            self.unseen_agent_completion = false;
-            self.sync_taskbar_attention(false);
-            if self.agent_session.is_none() {
-                self.connect_agent(window, cx);
-            }
+        let reconnect = self.agent_channel.is_none()
+            && self.agent_session.as_ref().is_some_and(|s| s.fixed_endpoint());
+        let targets = targets.unwrap_or_else(|| PromptTargets::capture(
+            self.active_tab(), &self.tabs, &self.attached_tab_ids, self.settings.tab_exposure_policy,
+            |tab| self.tab_site_scope(tab),
+        ));
+        if !reconnect {
+            // A restored chat or explicit reconnect starts a new conversation.
+            self.agent_history_start = self.chat_entries.len().saturating_sub(1);
+        }
+        self.agent_task = Some(self.capture_task(reconnect, targets));
+        self.last_work_tab = None;
+        self.queued_prompt = Some(QueuedPrompt { entry_id: id, text: trimmed });
+        self.agent_busy = true;
+        self.unseen_agent_completion = false;
+        self.sync_taskbar_attention(false);
+        if self.agent_session.is_none() || reconnect {
+            self.launch_agent(window, cx);
+        } else if let Err(message) = self.prepare_channel() {
+            let text = self.recover_queued_prompt(message, window, cx);
+            self.teardown_agent_session(cx);
+            self.push_chat_entry(ChatEntry::Notice { text, is_error: true }, cx);
         } else {
-            self.dispatch_prompt_now(&trimmed, cx);
+            self.dispatch_when_ready(cx);
         }
         cx.notify();
     }
@@ -6064,6 +6207,7 @@ impl BrowserApp {
     fn dispatch_prompt_now(&mut self, trimmed: &str, cx: &mut Context<Self>) {
         let payload = self.build_agent_prompt_payload(trimmed, cx);
         let Some(handle) = &self.agent_session else {
+            self.release_task(cx);
             self.agent_busy = false;
             return;
         };
@@ -6071,7 +6215,8 @@ impl BrowserApp {
         self.unseen_agent_completion = false;
         self.sync_taskbar_attention(false);
         self.agent_status = "Thinking...".to_string();
-        if let Err(err) = handle.send_prompt(payload) {
+        if let Err(err) = handle.send_bound_prompt(payload, self.agent_channel.as_ref().unwrap().hub()) {
+            self.release_task(cx);
             self.agent_busy = false;
             self.push_chat_entry(
                 ChatEntry::Notice {
@@ -6094,8 +6239,10 @@ impl BrowserApp {
             return;
         }
         match event {
+            AgentEvent::TextDelta(_) | AgentEvent::ThoughtDelta(_) | AgentEvent::ToolCallStarted { .. }
+            | AgentEvent::ToolCallUpdated { .. } if self.agent_task.is_none() => return,
             AgentEvent::Permission { title, reply } => {
-                if self.agent_busy && !reply.is_closed() {
+                if self.agent_task.as_ref().is_some_and(|a| a.paused.is_none()) && !reply.is_closed() {
                     self.agent_permissions.push((Uuid::new_v4(), title, reply));
                     self.show_agent_panel();
                     self.notify_agent_attention(true, true);
@@ -6116,19 +6263,7 @@ impl BrowserApp {
                 self.agent_selectors = selectors;
                 self.remember_agent_selectors();
                 self.agent_status = format!("Connected · {agent_name}");
-                if self.queued_prompt.as_ref().is_some_and(|pending| {
-                    pending.targets != PromptTargets::capture(self.active_tab(), &self.tabs, &self.attached_tab_ids)
-                }) {
-                    self.agent_busy = false;
-                    let text = self.recover_queued_prompt(
-                        "A tab changed while connecting. Check the page and send again.".into(),
-                        window,
-                        cx,
-                    );
-                    self.push_chat_entry(ChatEntry::Notice { text, is_error: false }, cx);
-                } else if let Some(pending) = self.queued_prompt.take() {
-                    self.dispatch_prompt_now(&pending.text, cx);
-                }
+                self.dispatch_when_ready(cx);
             }
             AgentEvent::SelectorsUpdated(selectors) => {
                 self.agent_selectors = selectors;
@@ -6153,6 +6288,7 @@ impl BrowserApp {
                             id,
                             text: delta,
                             prompt_text,
+                            targets: self.agent_task.as_ref().map(|a| a.targets.clone()),
                             created_at,
                             agent_name: Some(
                                 self.settings.selected_agent.short_label().to_string(),
@@ -6218,6 +6354,7 @@ impl BrowserApp {
                 }
             }
             AgentEvent::TurnCompleted { .. } => {
+                self.release_task(cx);
                 interrupt_pending_cards(&mut self.chat_entries);
                 self.agent_permissions.clear();
                 // A stopped turn drops its waiting tool call; clear its approval card.
@@ -6239,6 +6376,7 @@ impl BrowserApp {
                 }
             }
             AgentEvent::Error(err) => {
+                self.release_task(cx);
                 interrupt_pending_cards(&mut self.chat_entries);
                 self.agent_permissions.clear();
                 self.prune_abandoned_calls(cx);
@@ -6262,6 +6400,7 @@ impl BrowserApp {
                 }
             }
             AgentEvent::Disconnected => {
+                self.release_task(cx);
                 if interrupt_pending_cards(&mut self.chat_entries) {
                     self.save_chat_history();
                 }
@@ -6334,6 +6473,7 @@ impl BrowserApp {
                     tab.pending_hitl = None;
                     tab.in_flight_call_id = None;
                 }
+                self.task_navigation(tab_id, true, cx);
                 self.sync_taskbar_attention(false);
                 if tab_id == self.active_tab_id && !self.omnibox.defer_url_change() {
                     self.reset_address_for_active_tab(window, cx);
@@ -6352,6 +6492,10 @@ impl BrowserApp {
                     } else {
                         retained = tab.restore_retained_source(retained_source);
                     }
+                }
+                if retained { self.task_navigation(tab_id, true, cx); }
+                if let Some(task) = self.agent_task.as_mut().filter(|a| a.id() == Some(tab_id) && a.paused.is_none()) {
+                    task.requested = None;
                 }
                 if let Some((url, title, inprivate)) = completed_url_title {
                     if !inprivate {
@@ -6391,6 +6535,7 @@ impl BrowserApp {
                 if url.starts_with("chrome-error:") {
                     return;
                 }
+                let changed = self.tabs.iter().any(|t| t.id == tab_id && t.url != url);
                 let scope_changed = if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
                     let old_scope = self.tab_site_scope(tab);
                     let new_pack_scope = if !tab.is_inprivate {
@@ -6414,6 +6559,7 @@ impl BrowserApp {
                 if tab_id == self.active_tab_id && !self.omnibox.defer_url_change() {
                     self.reset_address_for_active_tab(window, cx);
                 }
+                if changed { self.task_navigation(tab_id, false, cx); }
                 self.save_session();
                 if scope_changed {
                     // Cancel any pending approvals whose bound scope no longer matches the new URL
@@ -6612,6 +6758,10 @@ impl BrowserApp {
                 method,
                 result,
             } => {
+                if self.pending_custom_execs.get(&request_id).is_some_and(|p| p.tab_id != tab_id)
+                    || self.pending_cdp_calls.get(&request_id).is_some_and(|p| p.tab_id != tab_id) {
+                    return;
+                }
                 if let Some(pending) = self.pending_custom_execs.remove(&request_id) {
                     let duration_ms = pending.started_at.elapsed().as_millis() as u64;
                     let mut inv = parse_cdp_custom_tool_result(
@@ -7159,6 +7309,9 @@ impl BrowserApp {
                 if let (Some(before), Some(tab)) = (rescanned, self.active_tab()) {
                     if tab.id == tab_id && before == tab.tools {
                         self.mcp_hub.notify_tool_list_changed();
+                        if let Some(ch) = &self.agent_channel {
+                            ch.hub().notify_tool_list_changed();
+                        }
                     }
                 }
             }
@@ -7626,6 +7779,12 @@ impl BrowserApp {
                                                     .size(px(12.0))
                                                     .text_color(theme.primary),
                                             )
+                                        })
+                                        .when(self.agent_task.as_ref().and_then(AgentTask::id) == Some(id), |d| {
+                                            d.child(div().size(px(6.)).flex_shrink_0().rounded_full()
+                                                .bg(if self.agent_task.as_ref().is_some_and(|a| a.paused.is_some()) {
+                                                    theme.warning
+                                                } else { theme.primary }))
                                         })
                                         .when_some(favicon.clone(), |d, fav| d.child(
                                             img(fav)
@@ -9389,6 +9548,10 @@ impl BrowserApp {
     }
 
     fn render_agent_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let working = self.agent_task.as_ref().and_then(AgentTask::id);
+        let work_tab = working.or(self.last_work_tab.filter(|id| *id != self.active_tab_id))
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id && !t.is_inprivate));
+        let paused = self.agent_task.as_ref().and_then(|task| task.paused.clone());
         let theme = cx.theme().clone();
         let is_connected = self.agent_session.is_some();
         let is_ready = is_connected && self.agent_connected_name.is_some();
@@ -9505,7 +9668,7 @@ impl BrowserApp {
                     .px_3()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(
+                    .when(work_tab.is_none(), |row| row.child(
                         div()
                             .flex()
                             .items_center()
@@ -9541,7 +9704,33 @@ impl BrowserApp {
                                         "Offline".to_string()
                                     }),
                             ),
-                    )
+                    ))
+                    .when_some(work_tab, |row, tab| {
+                        let id = tab.id;
+                        let name = origin_from_url(&tab.url);
+                        let name = name.split_once("://").map_or(name.as_str(), |(_, host)| host)
+                            .trim_start_matches("www.");
+                        let site = if name.is_empty() { tab.title.as_str() } else { name };
+                        let label = if self.agent_task.is_none() {
+                            format!("Return to {site}")
+                        } else if paused.is_some() {
+                            format!("Paused on {site}")
+                        } else if tab.pending_hitl.is_some() {
+                            format!("Confirm on {site}")
+                        } else if id != self.active_tab_id {
+                            format!("Working on {site} in background")
+                        } else {
+                            format!("Working on {site}")
+                        };
+                        row.child(div().id("working-tab").flex().items_center().min_w_0()
+                            .gap_2().cursor_pointer().text_xs().text_color(theme.primary)
+                            .hover(|d| d.underline())
+                            .when_some(tab.favicon.clone(), |d, icon| d.child(img(icon).size(px(13.)).rounded_sm()))
+                            .when(tab.favicon.is_none(), |d| d.child(Icon::new(IconName::Globe).size(px(13.))))
+                            .child(div().min_w_0().truncate().child(label))
+                            .child(Icon::new(IconName::ExternalLink).size(px(12.)))
+                            .on_click(cx.listener(move |this, _, window, cx| this.switch_tab(id, window, cx))))
+                    })
                     .child(
                         div()
                             .flex()
@@ -9625,11 +9814,27 @@ impl BrowserApp {
                             }),
                     ),
             )
+            .when_some(paused, |panel, site| {
+                let requested = self.agent_task.as_ref().and_then(|task| task.requested.as_ref()) == Some(&site.url);
+                let action = if requested { "The agent requested a new site" } else { "The working tab changed sites" };
+                let destination = if site.scope.is_empty() { &site.url } else { &site.scope };
+                panel.child(div().flex().flex_col().gap_1().px_3().py_2().bg(theme.warning.opacity(0.10))
+                    .child(div().text_sm().child(format!("{action}. Allow access?")))
+                    .child(div().text_sm().font_medium().child(destination.clone()))
+                    .child(div().flex().gap_2()
+                        .child(Button::new("task-resume").small().primary().label("Continue")
+                            .on_click(cx.listener(move |this, _, _, cx| this.resume_task(&site, cx))))
+                        .child(Button::new("task-cancel").small().label("Stop")
+                            .on_click(cx.listener(|this, _, window, cx| this.stop_agent_turn(window, cx))))))
+            })
             // Agent permissions are separate from remembered website permissions.
             .children(self.agent_permissions.iter().map(|(key, title, _)| {
                 let id = *key;
                 div().flex().flex_col().gap_1().px_3().py_2()
-                    .child(div().text_sm().child(format!("Allow {} once?", selected.short_label())))
+                    .child(div().text_sm().child(match work_tab {
+                        Some(tab) => format!("Allow {} once? Working tab · {}", selected.short_label(), self.tab_site_scope(tab)),
+                        None => format!("Allow {} once?", selected.short_label()),
+                    }))
                     .child(div().id(SharedString::from(format!("permission-{id}")))
                         .max_h(px(120.)).overflow_y_scroll().text_xs().child(title.clone()))
                     .child(div().flex().gap_2()
@@ -9654,7 +9859,8 @@ impl BrowserApp {
                         .gap_2()
                         .px_3()
                         .pt_2()
-                        .max_h(px(360.0))
+                        // Leave the composer and Stop accessible above the adjustable split.
+                        .max_h(relative(0.48))
                         .overflow_y_scroll()
                         .children(self.pending_approvals.iter().map(|req| {
                             let call_id = req.call_id.clone();
@@ -10126,6 +10332,7 @@ impl BrowserApp {
                                 id,
                                 text,
                                 prompt_text,
+                                targets,
                                 created_at,
                                 agent_name,
                             } => {
@@ -10214,14 +10421,14 @@ impl BrowserApp {
                                                             .ghost()
                                                             .icon(IconName::RotateCw)
                                                             .disabled(is_busy)
-                                                            .tooltip("Retry")
+                                                            .tooltip("Retry on the original tab")
                                                             .on_click(move |_, window, cx| {
                                                                 let p = prompt.clone();
                                                                 entity_retry.update(
                                                                     cx,
                                                                     |this, cx| {
-                                                                        this.send_agent_prompt(
-                                                                            Some(p),
+                                                                        this.retry_prompt(
+                                                                            p, targets.clone(),
                                                                             window,
                                                                             cx,
                                                                         );
@@ -13509,6 +13716,9 @@ impl BrowserApp {
                                     self.settings.tab_exposure_policy,
                                     |this, policy, _, cx| this.set_exposure_policy(policy, cx),
                                     cx,
+                                ))
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                    "Active Tab Only keeps the agent on the tab where you sent the prompt, plus tabs you attach. External MCP clients follow the visible tab. All Tabs also allows explicit targets. InPrivate tabs stay hidden."
                                 )),
                         )
                         // Approval Wait Time
@@ -16214,6 +16424,7 @@ mod tests {
                 "inputSchema":{"type":"object"}
             })).unwrap();
             (PendingApproval {
+                turn: None,
                 call_id: Uuid::new_v4().to_string(), tab_id: TabId(1),
                 tool_name: "delete_favorite_folder".into(), origin: "https://example.test".into(),
                 arguments: serde_json::json!({}), favorites_preview: preview,
@@ -16247,16 +16458,17 @@ mod tests {
         let context = BrowserApp::agent_page_context(Some(&tabs[0]), &tabs, &ids, active_only);
         assert!(!context.contains("secret-marker"));
         assert!(context.contains("example.test"));
-        assert!(context.contains("browser_switch_tab"));
+        assert!(context.contains("browser_read_page(tabId=") && !context.contains("browser_switch_tab"));
         let all = BrowserApp::agent_page_context(
             Some(&tabs[0]), &tabs, &ids, TabExposurePolicy::AllTabsNamespaced,
         );
         assert!(all.contains("browser_read_page(tabId=") && !all.contains("browser_switch_tab"));
         assert!(!all.contains("secret-marker"));
         assert!(BrowserApp::agent_page_context(Some(&tabs[0]), &tabs, &[], active_only).is_empty());
-        let targets = PromptTargets::capture(Some(&tabs[0]), &tabs, &ids);
+        let targets = PromptTargets::capture(Some(&tabs[0]), &tabs, &ids, active_only, |tab| tab.url.clone());
         assert_eq!(targets.active, None);
-        assert_eq!(targets.attached, vec![(TabId(11), tabs[1].url.clone())]);
+        assert_eq!(targets.attached.len(), 1);
+        assert_eq!(targets.attached[0].id, TabId(11));
     }
 
     #[::core::prelude::v1::test]
@@ -16266,7 +16478,7 @@ mod tests {
             TabState::new(TabId(2), "https://fixture.test/".into()),
         ];
         let capture = |tabs: &[TabState], index: usize| {
-            PromptTargets::capture(Some(&tabs[index]), tabs, &[TabId(2)])
+            PromptTargets::capture(Some(&tabs[index]), tabs, &[TabId(2)], TabExposurePolicy::ActiveTabOnly, |tab| storage::default_site_scope_from_url(&tab.url))
         };
         let submitted = capture(&tabs, 0);
         tabs[0].title = "Title finished loading".into();
@@ -16327,6 +16539,7 @@ mod tests {
                     id: 2,
                     text: "Here is the summary.".into(),
                     prompt_text: Some("Summarize this page".into()),
+                    targets: None,
                     created_at: "12:34".into(),
                     agent_name: Some("Antigravity".into()),
                 },
