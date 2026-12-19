@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harbor Books</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+body{background:#f8f6ef;color:#173c36;margin:0 auto;padding:clamp(22px,6vw,80px);max-width:1200px;font:15px/1.5 "Segoe UI",sans-serif}
+header,footer{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;border-bottom:1px solid #bec9c3;padding-bottom:16px}
+strong{font:600 19px Georgia,serif;letter-spacing:-.03em}
+header span{font-size:13px;font-weight:600;letter-spacing:.04em}
+h1{font:normal clamp(40px,6vw,76px)/1 Georgia,serif;letter-spacing:-.045em;margin:42px 0 15px}
+p{margin:0 0 34px;color:#425951;font-size:16px}
+main{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(16px,3vw,42px)}
+article{min-width:0}
+.cover{font:normal clamp(18px,2.4vw,36px)/1.15 Georgia,serif;letter-spacing:-.03em;display:flex;flex-direction:column;justify-content:space-between;aspect-ratio:3/4;padding:11% 10%;background:#235349;color:#fff4db;box-shadow:inset 4px 0 #0001,6px 6px 12px #112c2620;overflow-wrap:anywhere}
+article:nth-child(2) .cover{background:#bd4729;color:#fff9de}
+article:nth-child(3) .cover{background:#e5b753;color:#112c27}
+svg{width:100%;display:block}
+h2{font-size:14px;font-weight:500;line-height:1.4;margin:16px 0}
+footer{margin-top:24px;padding-top:16px;border-top:1px solid #bec9c3;border-bottom:none}
+a{color:inherit}
+@media(max-width:500px){main{grid-template-columns:1fr 1fr}.cover{font-size:18px}}
+</style>
+<header><strong>Harbor Books</strong><span>Independent bookshop &nbsp; / &nbsp; Local demo</span></header>
+<h1>On the shelf</h1>
+<p>Explore our staff picks with the Reading desk companion.</p>
+<main></main>
+<footer><span id="saved" role="status">Reading list is empty</span><a href="/visit">Visit the shop</a></footer>
+<script>
+const books={
+  Architecture:[["Courtyard Houses","Karina Holm"],["The Public Room","Louis Ernst"],["City in Section","Tora Solberg"]],
+  Nature:[["Field Notes","Iris Nord"],["Small Oceans","Lars Meijer"],["The Winter Garden","Marie Tran"]],
+  Fiction:[["The Last Ferry","Pia Dahl"],["North Window","Nora Kato"],["After the Rain","Isa Neri"]],
+};
+const saved=new Set();
+function list(shelf) {
+  if (!Object.hasOwn(books,shelf)) throw Error("Unknown shelf");
+  return books[shelf].map(([title,author],i)=>{
+    const id=shelf.toLowerCase()+"-"+i;
+    return {id,title,author,status:saved.has(id)?"Saved":"New"};
+  });
+}
+const ns="http://www.w3.org/2000/svg";
+const shelf=location.hash==="#fiction"?"Fiction":"Architecture";
+if (shelf==="Fiction") document.querySelector("h1").textContent="Fiction";
+for (const [i,b] of list(shelf).entries()) {
+  const article=document.createElement("article");
+  const cover=document.createElement("div");
+  cover.className="cover";
+  cover.textContent=b.title;
+  const svg=document.createElementNS(ns,"svg");
+  svg.setAttribute("viewBox","0 0 120 90");
+  for(let n=0;n<6;n++) {
+    const path=document.createElementNS(ns,"path");
+    const dx=n*9;
+    path.setAttribute("d",["M"+dx+" 85v-58l28-20 27 20v58z","M"+dx+" 86V34a30 30 0 1 1 60 0v52Z","M"+dx+" 86V"+(dx+2)+"h40v"+(84-dx)+"z"][i]);
+    path.setAttribute("fill","none");path.setAttribute("stroke","currentColor");path.setAttribute("stroke-width","1.6");
+    svg.append(path);
+  }
+  cover.append(svg);
+  const label=document.createElement("h2");label.textContent=b.author;
+  article.append(cover,label);document.querySelector("main").append(article);
+}
+
+const mc=document.modelContext??navigator.modelContext;
+const schema=(key,values)=>({type:"object",properties:{[key]:{type:"string",...(values?{enum:values}:{})}},required:[key],additionalProperties:false});
+const mode=new URL(location.href).searchParams.get("test");
+mc?.registerTool({
+  name:"browse_shelf",description:"Read staff picks for the selected shelf",
+  inputSchema:schema("shelf",Object.keys(books)),annotations:{readOnlyHint:true},
+  async execute({shelf},client) {
+    document.documentElement.dataset.reads=String(1+Number(document.documentElement.dataset.reads||0));
+    if (mode==="slow") await new Promise((resolve,reject)=>{
+      const timer=setTimeout(resolve,24000);
+      client?.signal?.addEventListener("abort",()=>{clearTimeout(timer);reject(Error("Cancelled"));},{once:true});
+    });
+    if (mode==="changed") return {rows:[{item:1}]};
+    if (mode==="unsafe") return {rows:[{id:"sample",title:"<b>Plain text</b>",author:"[link](https://example.test/)",status:"New"}]};
+    return {rows:list(shelf)};
+  }
+});
+mc?.registerTool({
+  name:"save_book",description:"Add one title to the reading list in this tab",
+  inputSchema:schema("bookId"),annotations:{readOnlyHint:false,destructiveHint:false},
+  async execute({bookId}) {
+    const book=Object.keys(books).flatMap(list).find(b=>b.id===bookId);
+    if (!book) throw Error("Unknown book");
+    saved.add(book.id);
+    const message="Saved “"+book.title+"” to your reading list.";
+    document.querySelector("#saved").textContent=message;
+    return {message};
+  }
+});
+</script>
+</html>
