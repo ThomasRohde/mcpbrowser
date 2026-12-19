@@ -12,6 +12,8 @@ const pages = new Map([
   ["/long", "Århus – 東京 · " + "The extraordinarily long story of a journey to the waterfront ".repeat(9)],
 ]);
 const server = createServer(async (req, res) => {
+  if (req.method !== "GET" || req.headers.host !== "127.0.0.1:" + server.address().port)
+    return res.writeHead(403).end();
   const { pathname } = new URL(req.url, "http://127.0.0.1");
   if (pathname === "/redirect") {
     res.writeHead(302, { Location: "/north" }).end();
@@ -24,9 +26,13 @@ const server = createServer(async (req, res) => {
     return;
   }
   if (pathname === "/download") {
-    res.writeHead(200, { "content-disposition": "attachment; filename=harbour.txt", "content-type": "text/plain", "content-length": 64 });
-    res.write("H".repeat(32));
-    setTimeout(() => res.end("i".repeat(32)), 8000);
+    // Exceed the engine's initial buffering so the host sees an in-progress
+    // download well before the last byte. The contents are plain ASCII.
+    const half = 128 * 1024;
+    res.writeHead(200, { "content-disposition": "attachment; filename=harbour.txt",
+      "content-type": "text/plain", "content-length": 2 * half });
+    res.write("H".repeat(half));
+    setTimeout(() => res.end("i".repeat(half)), 15000);
     return;
   }
   if (!pages.has(pathname)) return res.writeHead(404).end();
@@ -69,6 +75,9 @@ const server = createServer(async (req, res) => {
     };
   </script></html>`);
 });
-server.listen(0, "127.0.0.1");
+// The preview can reuse its own saved port across restarts. Tests always
+// request a fresh port and refuse to talk to a different process.
+const port = process.argv[2] === "--port" ? Number(process.argv[3]) : 0;
+server.listen(port, "127.0.0.1");
 await once(server, "listening");
 console.log("http://127.0.0.1:" + server.address().port + "/");
