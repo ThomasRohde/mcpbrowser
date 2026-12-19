@@ -236,19 +236,59 @@ fn ids_arg(args: &Value) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
+/// Native save/edit must recognize the same URL after Chromium supplies
+/// a slash, normalizes the host, or removes a default port. Cleanup's
+/// broader heuristic also folds www, anchors and tracking parameters.
+/// Those are meaningful when a user explicitly saves an exact destination.
+pub fn destination_key(url: &str) -> String {
+    if crate::playground_server::is_alias(url) {
+        return crate::playground_server::PLAYGROUND_ALIAS.to_owned();
+    }
+    reqwest::Url::parse(url.trim())
+        .map(String::from)
+        .unwrap_or_else(|_| url.trim().to_owned())
+}
+
 fn validate_url(url: &str) -> Result<String, String> {
     let u = url.trim();
-    let lower = u.to_ascii_lowercase();
     if crate::playground_server::is_alias(u) {
         return Ok(crate::playground_server::PLAYGROUND_ALIAS.to_string());
     }
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
+    let lower = u.to_ascii_lowercase();
+    let invalid = "Enter a complete web or local file address.".to_owned();
+    if u.is_empty()
+        || u.chars()
+            .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
     {
-        Ok(u.to_string())
-    } else if !u.is_empty() && !u.contains(char::is_whitespace) && u.contains('.') {
-        Ok(format!("https://{u}"))
+        return Err(invalid);
+    }
+    let value = if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+    {
+        u.to_owned()
     } else {
-        Err(format!("'{url}' is not a valid http(s) URL."))
+        let host = u.split(['/', '?', '#']).next().unwrap_or_default();
+        if !host.contains('.')
+            || host.contains('@')
+            || u.contains(char::is_whitespace)
+            || u.contains('\\')
+            || host
+                .split_once(':')
+                .is_some_and(|(_, port)| port.parse::<u16>().is_err())
+        {
+            return Err(invalid);
+        }
+        format!("https://{u}")
+    };
+    let parsed = reqwest::Url::parse(&value).map_err(|_| invalid.clone())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Remove the username and password from the address before saving.".into());
+    }
+    match parsed.scheme() {
+        "http" | "https" if parsed.has_host() && !value.contains('\\') => Ok(value),
+        "file" if !parsed.has_host() && !parsed.path().is_empty() => Ok(value),
+        _ => Err(invalid),
     }
 }
 
@@ -1032,6 +1072,56 @@ mod tests {
             b.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
             ["a", "c"]
         );
+    }
+
+    #[test]
+    fn exact_destinations_match_browser_spelling_without_merging_different_links() {
+        assert_eq!(
+            destination_key("https://EXAMPLE.org:443"),
+            destination_key("https://example.org/")
+        );
+        for other in [
+            "https://example.org/#intro",
+            "https://example.org/a",
+            "https://www.example.org/",
+            "https://example.org/?utm_medium=email",
+            "http://example.org/",
+        ] {
+            assert_ne!(
+                destination_key(other),
+                destination_key("https://example.org/")
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_addresses_are_rejected_before_an_existing_favorite_changes() {
+        let mut items = vec![bm("a", "One", "https://one.test/", None)];
+        let before = items.clone();
+        for url in [
+            "https://",
+            "javascript:alert(document.domain)",
+            "data:text/html,test.org",
+            "https://name:secret@example.com",
+            "https://ex ample.org",
+            "file://server/a.txt",
+            "ftp://example.org",
+            "https://\u{202e}forged.test",
+        ] {
+            assert!(
+                execute(
+                    "update",
+                    &json!({"id":"a","url":url,"title":"Changed"}),
+                    &mut items,
+                    &[],
+                    Utc::now()
+                )
+                .is_err()
+            );
+            assert_eq!(items, before);
+        }
+        assert!(validate_url("example.org:8080/report").is_ok());
+        assert!(validate_url("file:///C:/Users/Test/Notes.txt").is_ok());
     }
 
     #[test]

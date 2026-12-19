@@ -65,7 +65,8 @@ enum Kind {
 /// parsing strips userinfo from the origin and uses ASCII IDNA host labels.
 #[derive(Default)]
 pub(super) struct Location {
-    raw: String,
+    pub(super) raw: String,
+    pub(super) favorite_key: String,
     pub prefix: String,
     pub host: String,
     pub suffix: String,
@@ -77,6 +78,9 @@ impl Location {
     fn new(raw: &str, favorites_base: &str, playground: &str) -> Self {
         let mut value = Self {
             raw: raw.to_owned(),
+            favorite_key: favorites::destination_key(playground_server::persistent_url(
+                raw, playground,
+            )),
             ..Default::default()
         };
         let internal = if raw == NEW_TAB_URL || raw.is_empty() || raw == "about:blank" {
@@ -308,6 +312,7 @@ pub(super) struct SitePanel {
     request: u64,
     permissions: Permissions,
     details: bool,
+    header: String,
 }
 
 fn cert_line(cert: &Certificate) -> String {
@@ -328,8 +333,13 @@ impl BrowserApp {
     pub(in crate::browser) fn refresh_location(&mut self) {
         if let Some(tab) = self.active_tab() {
             if self.chrome.location.raw != tab.url {
-                self.chrome.location =
-                    Location::new(&tab.url, &self.favorites_base_url, &self.playground_url);
+                let next = Location::new(&tab.url, &self.favorites_base_url, &self.playground_url);
+                if self.chrome.location.origin != next.origin
+                    && matches!(self.chrome.panel, Some(Panel::Site(_)))
+                {
+                    self.chrome.panel = None;
+                }
+                self.chrome.location = next;
             }
         }
     }
@@ -413,6 +423,7 @@ impl BrowserApp {
             request,
             permissions,
             details: false,
+            header: wrap_origin(&self.chrome.location.origin, window),
         }));
     }
     pub(in crate::browser) fn permissions_read(
@@ -522,7 +533,6 @@ impl BrowserApp {
                 tab.evidence.connection,
                 Connection::Failed | Connection::CertificateError
             );
-        let header = wrap_origin(&loc.origin);
         let muted = theme.muted_foreground;
         let body = div()
             .id("site-info-body")
@@ -554,7 +564,7 @@ impl BrowserApp {
                             .text_size(px(if loc.origin.len() > 26 { 14. } else { 15. }))
                             .line_height(px(19.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(header),
+                            .child(panel.header.clone()),
                     )
                     .when(loc.web(), |d| {
                         d.child(
@@ -735,19 +745,33 @@ impl BrowserApp {
 
 // Keep the full authority visible, even for long subdomains. The exact
 // serialized origin (without presentation line breaks) is used for Copy.
-fn wrap_origin(origin: &str) -> String {
-    let mut rest = origin;
+fn wrap_origin(origin: &str, window: &Window) -> String {
+    // Measured once on opening. Prefer breaking at a DNS label, but never
+    // allow a single unbroken label to cover Copy or lose the final suffix.
+    let mut style = window.text_style();
+    style.font_weight = FontWeight::SEMIBOLD;
+    let size = if origin.len() > 26 { 14. } else { 15. };
+    let shaped = window.text_system().shape_line(
+        origin.to_owned().into(),
+        px(size),
+        &[style.to_run(origin.len())],
+        None,
+    );
+    let mut start = 0;
     let mut output = String::new();
-    while rest.len() > 28 && rest.is_ascii() {
-        let end = rest[..28]
+    while let Some(limit) = shaped.index_for_x(shaped.x_for_index(start) + px(232.)) {
+        if limit <= start || !origin.is_char_boundary(limit) {
+            break;
+        }
+        let end = origin[start..limit]
             .rfind('.')
-            .filter(|n| *n > 12)
-            .map_or(28, |i| i + 1);
-        output.push_str(&rest[..end]);
+            .filter(|&i| i > (limit - start) / 2)
+            .map_or(limit, |i| start + i + 1);
+        output.push_str(&origin[start..end]);
         output.push('\n');
-        rest = &rest[end..];
+        start = end;
     }
-    output.push_str(rest);
+    output.push_str(&origin[start..]);
     output
 }
 

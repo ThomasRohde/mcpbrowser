@@ -89,10 +89,8 @@ impl BrowserApp {
         let url =
             playground_server::persistent_url(tab.url.trim(), &self.playground_url).to_string();
         let existing = self
-            .settings
-            .bookmarks
-            .iter()
-            .find(|b| b.url == url)
+            .favorite_at(&tab.url)
+            .and_then(|id| self.settings.bookmarks.iter().find(|b| b.id == id))
             .cloned();
         if let Some(item) = existing {
             self.favorite_editor(Some(item), false, window, cx);
@@ -542,9 +540,8 @@ impl BrowserApp {
                 true,
             ),
         ]);
-        self.show_native_menu(
+        self.show_context_menu(
             pos,
-            false,
             items,
             window,
             cx,

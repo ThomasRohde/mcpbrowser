@@ -394,6 +394,7 @@ impl BrowserApp {
         let internal = self.chrome.drag.internal.take().is_some();
         if internal {
             cx.stop_active_drag(window);
+            self.align_dragged_strip(cx);
         }
         self.chrome.drag.edge = None;
         self.show_marker(None, cx);
@@ -526,7 +527,10 @@ impl BrowserApp {
         if !cx.has_active_drag() {
             return;
         }
-        let Some(marker) = self.internal_marker(event.position, &payload) else {
+        let marker = self.internal_marker(event.position, &payload);
+        // Keep the slot that was under the pointer before settling the scroll.
+        self.align_dragged_strip(cx);
+        let Some(marker) = marker else {
             return;
         };
         match (&payload, marker.zone) {
@@ -605,14 +609,18 @@ impl BrowserApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let existing = link
+            .as_ref()
+            .and_then(|(url, _)| self.favorite_at(url))
+            .map(str::to_owned);
         let before = self.settings.bookmarks.clone();
         let items = &mut self.settings.bookmarks;
         let mut created = false;
         let id = if let Some(id) = id {
             id.to_owned()
         } else if let Some((url, title)) = link {
-            if let Some(b) = items.iter().find(|b| b.url == url) {
-                b.id.clone()
+            if let Some(id) = existing {
+                id
             } else {
                 let id = Uuid::new_v4().to_string();
                 let title = if title.trim().is_empty() {

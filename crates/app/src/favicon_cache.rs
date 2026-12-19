@@ -1,4 +1,4 @@
-//! Favicons for favorites, keyed by host (see [`crate::favorites::host_of`]).
+//! Favicons for favorites, keyed by host and optional non-default port.
 //!
 //! Icons come from two places: the WebView2 `FaviconChanged` event while the user
 //! browses, and the `Favicons` databases of other Chromium-based browsers on this PC
@@ -33,7 +33,7 @@ fn file_name(host: &str) -> String {
     let safe: String = host
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '@') {
                 c.to_ascii_lowercase()
             } else {
                 '_'
@@ -53,13 +53,27 @@ fn to_image(png: &[u8]) -> Arc<gpui_kit::Image> {
 
 /// Host key for a page URL, or `None` for pages that should not get an icon.
 pub fn host_key(url: &str) -> Option<String> {
-    let lower = url.trim().to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+    let url = url.trim();
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
     let host = host_of(url);
     // IPv6 literals (`[::1]`) are not split correctly by `host_of`; they get no icon.
-    (!host.is_empty() && !host.starts_with('[')).then_some(host)
+    if host.is_empty() || host.starts_with('[') {
+        return None;
+    }
+    // Non-default ports commonly host unrelated apps, including Ternlet's own
+    // loopback pages. Keep the existing disk keys for ordinary web favorites.
+    let authority = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    if let Some((_, port)) = authority.rsplit_once(':') {
+        let port = port.parse::<u16>().ok()?;
+        let default = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+        if port != default {
+            return Some(format!("{host}@{port}"));
+        }
+    }
+    Some(host)
 }
 
 /// Hosts of the given favorites, without repeats.
@@ -179,7 +193,7 @@ impl FaviconCache {
     pub fn take_hosts_to_look_up(&mut self, hosts: &[String]) -> Vec<String> {
         let wanted: Vec<String> = hosts
             .iter()
-            .filter(|h| self.png(h).is_none() && !self.looked_up.contains(*h))
+            .filter(|h| !h.contains('@') && self.png(h).is_none() && !self.looked_up.contains(*h))
             .cloned()
             .collect();
         self.looked_up.extend(wanted.iter().cloned());
@@ -236,13 +250,31 @@ mod tests {
         );
         assert_eq!(
             host_key("http://localhost:8080/").as_deref(),
-            Some("localhost")
+            Some("localhost@8080")
         );
         assert_eq!(host_key("file:///C:/x.html"), None);
         assert_eq!(host_key("ternlet://favorites"), None);
         assert_eq!(host_key("http://[2001:db8::1]:8080/"), None);
         assert_eq!(file_name("docs.rs"), "docs.rs.png");
         assert_eq!(file_name("..\\..\\evil"), "_.._evil.png");
+    }
+
+    #[test]
+    fn another_loopback_service_cannot_replace_the_browsers_icon() {
+        let mut cache = temp_cache();
+        let local = "http://127.0.0.1:5000/";
+        let other = "http://127.0.0.1:5010/favorites";
+        assert_eq!(
+            host_key("https://www.GitHub.com:443/a"),
+            host_key("https://github.com")
+        );
+        let key = host_key(local).unwrap();
+        assert!(cache.take_hosts_to_look_up(&[key.clone()]).is_empty());
+        assert!(cache.record(&key, png(2), true));
+        let reloaded = FaviconCache::load(cache.dir().to_path_buf());
+        assert!(reloaded.image_for_url(local).is_some());
+        assert!(reloaded.image_for_url(other).is_none());
+        let _ = std::fs::remove_dir_all(cache.dir());
     }
 
     #[test]

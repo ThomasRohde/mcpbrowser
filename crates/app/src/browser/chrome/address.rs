@@ -162,6 +162,7 @@ impl BrowserApp {
             .text_color(color)
             .when(matches!(&self.chrome.panel, Some(Panel::Site(_))), |d| {
                 d.bg(theme.primary.opacity(0.16))
+                    .capture_any_mouse_down(cx.listener(Self::dismiss_toggle))
             })
             .hover(|style| style.bg(theme.foreground.opacity(0.09)))
             .on_hover(cx.listener(move |this, hover, window, cx| {
@@ -196,11 +197,6 @@ impl BrowserApp {
             });
 
         let display = !editing && !loc.host.is_empty();
-        let host = if loc.web() && loc.host.len() > 36 {
-            format!("…{}", &loc.host[loc.host.len() - 34..])
-        } else {
-            truncate_str(&loc.host, 96)
-        };
         // The text editor remains in place for pointer hit testing. The
         // unfocused presentation cannot retain a previous horizontal scroll
         // offset, display userinfo as the site, or elide the whole origin.
@@ -242,14 +238,17 @@ impl BrowserApp {
                         )
                         .child(
                             div()
-                                .flex_none()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis_start()
                                 .text_color(theme.foreground)
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(host),
+                                .child(loc.host.clone()),
                         )
                         .child(
                             div()
                                 .min_w_0()
+                                .flex_1()
                                 .text_color(theme.muted_foreground)
                                 .truncate()
                                 .child(loc.suffix.clone()),

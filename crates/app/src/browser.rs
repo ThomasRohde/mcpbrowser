@@ -1441,6 +1441,7 @@ impl BrowserApp {
             session: chrome::SessionWriter::new(session_path, cx),
             chats_path,
             skill_path,
+            chrome: chrome::Chrome::new(&settings.bookmarks, window, cx),
             settings,
             history,
             custom_tools,
@@ -1457,7 +1458,6 @@ impl BrowserApp {
             tabs: initial_tabs,
             active_tab_id,
             next_tab_id,
-            chrome: chrome::Chrome::new(window, cx),
             tab_strip_scroll: ScrollHandle::new(),
             last_tab_layout: None,
             url_input,
@@ -2560,11 +2560,6 @@ impl BrowserApp {
             });
         }));
         cx.notify();
-    }
-
-    fn is_url_bookmarked(&self, url: &str) -> bool {
-        let url = playground_server::persistent_url(url, &self.playground_url);
-        self.settings.bookmarks.iter().any(|b| b.url == url)
     }
 
     fn can_bookmark(&self, tab: &TabState) -> bool {
@@ -6744,7 +6739,9 @@ impl BrowserApp {
                         gpui_kit::ImageFormat::Png,
                         png_bytes,
                     ));
-                    if let Some(tab) = self.tab_mut(tab_id) {
+                    if let Some(tab) = self.tab_mut(tab_id).filter(|tab| {
+                        tab.url.split('#').next() == page_url.split('#').next()
+                    }) {
                         tab.favicon = Some(image);
                     }
                 }
@@ -8213,6 +8210,9 @@ impl BrowserApp {
                         Button::new("btn-bookmark-toggle")
                             .small()
                             .ghost()
+                            .when(self.editing_favorite(), |b| {
+                                b.capture_any_mouse_down(cx.listener(Self::dismiss_toggle))
+                            })
                             .disabled(!active.is_some_and(|tab| self.can_bookmark(tab)))
                             .icon(
                                 Icon::new(IconName::Star).text_color(if is_bookmarked {
@@ -8236,6 +8236,9 @@ impl BrowserApp {
                             Button::new("btn-nav-bookmarks-menu")
                                 .small()
                                 .ghost()
+                                .when(self.showing_favorites(), |b| {
+                                    b.capture_any_mouse_down(cx.listener(Self::dismiss_toggle))
+                                })
                                 .icon(IconName::FolderOpen)
                                 .tooltip(format!("All Favorites ({total_bms})"))
                                 .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {

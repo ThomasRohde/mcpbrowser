@@ -16,11 +16,24 @@ pub(super) struct FavoritesBar {
     widths: Vec<f32>,
     width: Option<Pixels>,
     pub recent: Option<String>,
+    destinations: HashMap<String, String>,
+}
+
+// This lookup is derived on startup and successful mutations, never
+// rebuilt by a tab spinner, address keystroke or viewport resize.
+fn destinations(items: &[Bookmark]) -> HashMap<String, String> {
+    let mut keys = HashMap::with_capacity(items.len());
+    for item in items {
+        keys.entry(favorites::destination_key(&item.url))
+            .or_insert_with(|| item.id.clone());
+    }
+    keys
 }
 
 impl FavoritesBar {
-    pub fn new(cx: &App) -> Self {
+    pub fn new(bookmarks: &[Bookmark], cx: &App) -> Self {
         Self {
+            destinations: destinations(bookmarks),
             focus: cx.focus_handle(),
             selected: 0,
             visible: 0,
@@ -149,7 +162,24 @@ pub(super) fn site_icon(image: Option<Arc<gpui_kit::Image>>, url: &str, cx: &App
 }
 
 impl BrowserApp {
+    pub(super) fn favorite_at(&self, url: &str) -> Option<&str> {
+        let key;
+        let lookup = if self.chrome.location.raw == url {
+            &self.chrome.location.favorite_key
+        } else {
+            key = favorites::destination_key(playground_server::persistent_url(
+                url,
+                &self.playground_url,
+            ));
+            &key
+        };
+        self.chrome.bar.destinations.get(lookup).map(String::as_str)
+    }
+    pub(in crate::browser) fn is_url_bookmarked(&self, url: &str) -> bool {
+        self.favorite_at(url).is_some()
+    }
     pub(in crate::browser) fn invalidate_bar(&mut self) {
+        self.chrome.bar.destinations = destinations(&self.settings.bookmarks);
         self.chrome.bar.width = None;
         self.chrome.hint = None;
         self.chrome.bar.recent = None;
@@ -285,6 +315,8 @@ impl BrowserApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let overflow_open = self.showing_section(Section::Overflow);
+        let favorites_open = self.showing_favorites();
         let bar = &mut self.chrome.bar;
         let was_visible = bar.visible;
         bar.measure(&self.settings.bookmarks, window);
@@ -418,18 +450,27 @@ impl BrowserApp {
                         "{} more on the favorites bar",
                         bar.total - bar.visible
                     ))
-                    .when(selected == Some(bar.visible) || show_new, |d| {
-                        d.bg(theme.primary.opacity(0.18))
-                    })
+                    .when(
+                        overflow_open || selected == Some(bar.visible) || show_new,
+                        |d| d.bg(theme.primary.opacity(0.18)),
+                    )
                     .hover(|s| s.bg(theme.secondary))
-                    .tooltip({
+                    .when(overflow_open, |d| {
+                        d.capture_any_mouse_down(cx.listener(Self::dismiss_toggle))
+                    })
+                    .on_hover({
                         let count = bar.total - bar.visible;
-                        move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(format!(
-                                "{count} more on the bar"
-                            ))
-                            .build(window, cx)
-                        }
+                        cx.listener(move |this, hover: &bool, window, cx| {
+                            this.chrome_hint(
+                                "more",
+                                *hover,
+                                &format!("{count} more on the bar"),
+                                "Search or browse the remaining favorites",
+                                105.,
+                                window,
+                                cx,
+                            );
+                        })
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_picker(
@@ -465,9 +506,13 @@ impl BrowserApp {
                 .gap(px(5.))
                 .text_xs()
                 .text_color(theme.foreground)
-                .when(selected == Some(bar.visible + usize::from(more)), |d| {
-                    d.bg(theme.primary.opacity(0.18))
+                .when(favorites_open, |d| {
+                    d.capture_any_mouse_down(cx.listener(Self::dismiss_toggle))
                 })
+                .when(
+                    favorites_open || selected == Some(bar.visible + usize::from(more)),
+                    |d| d.bg(theme.primary.opacity(0.18)),
+                )
                 .hover(|s| s.bg(theme.secondary))
                 .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                     this.open_all_favorites_menu(event.position(), window, cx);

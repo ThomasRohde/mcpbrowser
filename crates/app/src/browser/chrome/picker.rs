@@ -75,7 +75,15 @@ fn duplicates(tabs: &[TabState]) -> HashSet<TabId> {
 }
 
 impl BrowserApp {
+    pub(super) fn showing_section(&self, section: Section) -> bool {
+        matches!(&self.chrome.panel, Some(Panel::Picker(p)) if p.section == section)
+    }
+
     pub(in crate::browser) fn search_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_section(Section::Tabs) || self.showing_section(Section::Closed) {
+            self.dismiss_panel(window, cx);
+            return;
+        }
         self.open_picker(
             Section::Tabs,
             window.viewport_size().width.into(),

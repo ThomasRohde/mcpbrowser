@@ -186,7 +186,13 @@
   const state = { all: [], folders: [], filter: { kind: "all" }, query: "", selected: new Set(), linkStatus: new Map(), dupIds: new Set(), icons: new Map(), iconsAsked: new Set() };
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return u; } };
+  // Match favicon_cache::host_key, including distinct loopback services.
+  const hostOf = (u) => {
+    try {
+      const { hostname, port } = new URL(u);
+      return hostname.replace(/^www\./, "") + (port ? "@" + port : "");
+    } catch { return ""; }
+  };
   const colorFor = (s) => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360; return `hsl(${h} 45% 48%)`; };
 
   function toast(text) {
@@ -306,10 +312,15 @@
       const st = state.linkStatus.get(b.id);
       const badge = st ? (st.dead ? `<span class="badge dead" title="${esc(st.detail)}">dead</span>` : `<span class="badge ok">ok</span>`) : "";
       const dup = state.dupIds.has(b.id) ? `<span class="badge dup">duplicate</span>` : "";
+      // Older profile records remain editable. Never turn unsupported
+      // schemes or relative paths into executable links on the built-in page.
+      const link = /^(?:https?|file):\/\//i.test(b.url) || /^(?:ternlet|mcpbrowser):\/\/playground\/?$/i.test(b.url)
+        ? `<a href="${esc(b.url)}" class="open">${esc(b.title)}</a>`
+        : `<span title="Edit the address to open this favorite">${esc(b.title)}</span>`;
       return `<tr data-id="${esc(b.id)}">
         <td><input type="checkbox" class="sel" ${state.selected.has(b.id) ? "checked" : ""}></td>
         <td>${state.icons.has(host) ? `<span class="avatar icon"><img src="${esc(state.icons.get(host))}" alt=""></span>` : `<span class="avatar" style="background:${colorFor(host)}">${esc((host[0] || "?").toUpperCase())}</span>`}</td>
-        <td class="title"><a href="${esc(b.url)}" class="open">${esc(b.title)}</a>${badge}${dup}<div class="url" title="${esc(b.url)}">${esc(b.url)}</div></td>
+        <td class="title">${link}${badge}${dup}<div class="url" title="${esc(b.url)}">${esc(b.url)}</div></td>
         <td>${b.folder ? `<span class="pill">${esc(b.folder)}</span>` : ""}${b.onBar ? ' <span class="count" title="Shown on the Favorites bar">★ bar</span>' : ""}</td>
         <td>${b.visits || 0}</td>
         <td class="row-actions"><button class="edit">Edit</button> <button class="danger del">Delete</button></td>

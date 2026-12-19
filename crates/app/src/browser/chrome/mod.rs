@@ -50,7 +50,11 @@ enum Panel {
 }
 
 impl Chrome {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<BrowserApp>) -> Self {
+    pub(super) fn new(
+        bookmarks: &[Bookmark],
+        window: &mut Window,
+        cx: &mut Context<BrowserApp>,
+    ) -> Self {
         // Text inputs consume cursor actions before GPUI delivers raw key-down
         // events. Intercept only the keys belonging to this window's open panel.
         let owner = Window::window_handle(window);
@@ -61,7 +65,7 @@ impl Chrome {
             }
         });
         Self {
-            bar: FavoritesBar::new(cx),
+            bar: FavoritesBar::new(bookmarks, cx),
             strip: tabs::Strip::default(),
             closing: close::CloseQueue::default(),
             location: site::Location::default(),
@@ -97,6 +101,30 @@ fn line(value: &str) -> String {
 }
 
 impl BrowserApp {
+    // An outside press normally closes a popover before its opener receives
+    // the click. Consume that same press on the open button, or it would
+    // immediately create a second popover (and query permissions again).
+    pub(super) fn dismiss_toggle(
+        &mut self,
+        e: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if e.button == MouseButton::Left {
+            self.dismiss_panel(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn editing_favorite(&self) -> bool {
+        matches!(self.chrome.panel, Some(Panel::Favorite(_)))
+    }
+
+    pub(super) fn showing_favorites(&self) -> bool {
+        self.showing_section(Section::Favorites)
+    }
+
     pub(in crate::browser) fn clear_hint(&mut self, cx: &mut Context<Self>) {
         if self.chrome.hint.take().is_some_and(|h| h.visible) {
             cx.notify();

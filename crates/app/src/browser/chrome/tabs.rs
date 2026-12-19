@@ -14,10 +14,18 @@ const STEP: f32 = 24.;
 pub(super) struct Strip {
     available: f32,
     // Preserve the next close target under the pointer until it leaves.
-    hold_width: Option<f32>,
+    hold: Option<HeldWidth>,
+    scrolling: bool,
     frozen: usize,
     step: f32,
     completed: Option<TabId>,
+}
+
+#[derive(Clone, Copy)]
+struct HeldWidth {
+    normal: f32,
+    scrolling: bool,
+    before: usize,
 }
 
 #[derive(Debug)]
@@ -32,14 +40,14 @@ impl Layout {
         self.width - self.frozen as f32 * (PIN + GAP)
     }
 }
-fn fit(available: f32, count: usize, pins: usize, hold: Option<f32>) -> Layout {
+fn fit(available: f32, count: usize, pins: usize, hold: Option<HeldWidth>) -> Layout {
     let ordinary = count.saturating_sub(pins);
     let room = (available - PLUS).max(MIN);
     let fixed = pins as f32 * PIN + count.saturating_sub(1) as f32 * GAP;
     let adaptive = ((room - fixed) / ordinary.max(1) as f32).clamp(MIN, MAX);
-    let mut normal = hold.unwrap_or(MAX).min(adaptive);
+    let mut normal = hold.map_or(adaptive, |old| old.normal);
     let total = fixed + normal * ordinary as f32;
-    let scroll = total > room + 0.1;
+    let scroll = total > room + 0.1 || hold.is_some_and(|old| old.scrolling);
     let width = if scroll { room - 2. * STEP } else { total };
     let remaining = width - pins as f32 * (PIN + GAP);
     // Keep a useful set of pinned tabs in place. If pins themselves would
@@ -236,6 +244,17 @@ impl BrowserApp {
         }
     }
 
+    pub(super) fn align_dragged_strip(&mut self, cx: &mut Context<Self>) {
+        let strip = &self.chrome.strip;
+        if strip.scrolling
+            && strip.step > 0.
+            && self.tabs.iter().take_while(|t| t.pinned).count() == strip.frozen
+        {
+            let x = f32::from(self.tab_strip_scroll.offset().x);
+            self.step_tabs((x / strip.step).round() * strip.step - x, cx);
+        }
+    }
+
     fn close_from_strip(
         &mut self,
         id: TabId,
@@ -244,7 +263,11 @@ impl BrowserApp {
         cx: &mut Context<Self>,
     ) {
         if self.tabs.iter().any(|t| t.id == id && !t.pinned) {
-            self.chrome.strip.hold_width = Some(width);
+            self.chrome.strip.hold = Some(HeldWidth {
+                normal: width,
+                scrolling: self.chrome.strip.scrolling,
+                before: self.tabs.len(),
+            });
         }
         self.clear_hint(cx);
         self.close_tab(id, window, cx);
@@ -553,6 +576,15 @@ impl BrowserApp {
         let available = self.chrome.strip.available;
         let width = f32::from(self.last_window_viewport_size.width);
         let compact = width < 960.;
+        // A new tab cancels a held target, even if the pointer never left.
+        if self
+            .chrome
+            .strip
+            .hold
+            .is_some_and(|h| self.tabs.len() > h.before)
+        {
+            self.chrome.strip.hold = None;
+        }
         let layout = fit(
             if available > 0. {
                 available
@@ -561,8 +593,9 @@ impl BrowserApp {
             },
             self.tabs.len(),
             pins,
-            self.chrome.strip.hold_width,
+            self.chrome.strip.hold,
         );
+        self.chrome.strip.scrolling = layout.scroll;
         self.chrome.strip.frozen = layout.frozen;
         self.chrome.strip.step = layout.normal + GAP;
         // Reveal only on a real selection/order/geometry change. A streaming
@@ -574,7 +607,7 @@ impl BrowserApp {
         {
             let state = (index, self.tabs.len(), px(layout.moving_width()));
             if self.last_tab_layout != Some(state) {
-                if self.chrome.strip.hold_width.is_none()
+                if self.chrome.strip.hold.is_none()
                     || self.last_tab_layout.is_none_or(|old| old.0 != index)
                 {
                     if let Some(item) = index.checked_sub(layout.frozen) {
@@ -595,7 +628,7 @@ impl BrowserApp {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_hover(cx.listener(|this, hover: &bool, _, cx| {
-                if !*hover && this.chrome.strip.hold_width.take().is_some() {
+                if !*hover && this.chrome.strip.hold.take().is_some() {
                     cx.notify();
                 }
             }))
@@ -635,7 +668,7 @@ impl BrowserApp {
                     window.on_next_frame(move |_, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             this.chrome.strip.available = next;
-                            this.chrome.strip.hold_width = None;
+                            this.chrome.strip.hold = None;
                             cx.notify();
                         });
                     });
@@ -724,7 +757,12 @@ impl BrowserApp {
                     .ghost()
                     .icon(IconName::ChevronDown)
                     .label(self.tabs.len().to_string())
-                    .tooltip("Search tabs (Ctrl+Shift+A)")
+                    .when_else(
+                        self.showing_section(Section::Tabs)
+                            || self.showing_section(Section::Closed),
+                        |b| b.capture_any_mouse_down(cx.listener(Self::dismiss_toggle)),
+                        |b| b.tooltip("Search tabs (Ctrl+Shift+A)"),
+                    )
                     .on_click(cx.listener(|this, _, window, cx| this.search_tabs(window, cx))),
             )
             .child(
@@ -779,7 +817,27 @@ impl BrowserApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{GAP, MAX, MIN, PLUS, STEP, fit};
+    use super::{GAP, HeldWidth, MAX, MIN, PLUS, STEP, fit};
+
+    #[test]
+    fn closing_through_overflow_threshold_preserves_exact_target_until_mouse_leaves() {
+        let width = 900.;
+        let first = fit(width, 17, 2, None);
+        let held = HeldWidth {
+            normal: first.normal,
+            scrolling: first.scroll,
+            before: 17,
+        };
+        assert!(first.scroll && first.normal > MIN);
+        for count in (5..17).rev() {
+            let next = fit(width, count, 2, Some(held));
+            assert_eq!(next.normal, first.normal);
+            assert_eq!(next.frozen, first.frozen);
+            assert_eq!(next.moving_width(), first.moving_width());
+        }
+        assert!(!fit(width, 5, 2, None).scroll);
+    }
+
     #[test]
     fn small_pin_group_stays_fixed_with_a_whole_number_of_tabs() {
         let mixed = fit(900., 30, 3, None);
@@ -798,7 +856,16 @@ mod tests {
         assert!(!mixed.scroll);
         assert!((mixed.width + PLUS - 740.).abs() < 0.1);
         assert!(mixed.normal > MIN && mixed.normal < MAX);
-        let held = fit(740., 5, 2, Some(mixed.normal));
+        let held = fit(
+            740.,
+            5,
+            2,
+            Some(HeldWidth {
+                normal: mixed.normal,
+                scrolling: false,
+                before: 6,
+            }),
+        );
         assert_eq!(held.normal, mixed.normal);
         assert!(held.width < mixed.width);
     }
