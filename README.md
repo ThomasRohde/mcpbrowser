@@ -177,7 +177,9 @@ The first time you open a profile after upgrading, Ternlet automatically splits 
 5. After a reload, pass `{"waitForReady":true}`. To wait for a particular registration, use `{"waitForTool":"rg_get_context","timeoutMs":5000}`. The wait lasts up to 15 seconds and returns the current inventory with `waitTimedOut`. Refresh the client's tool list when access changes.
 6. Send arrays and objects as JSON values. An array argument such as `{"parts":[{"id":"ball"}]}` must retain its JSON type.
 
-`browser_capture_screenshot` returns the local PNG path and byte count. MCP clients also receive the PNG as an inline image unless they pass `{"includeImage":false}`. The text-only Direct LLM API loop receives file information only.
+`browser_capture_screenshot` returns the local PNG path and byte count for websites. MCP clients also receive the PNG as an inline image unless they pass `{"includeImage":false}`. The text-only Direct LLM API loop receives file information only.
+
+On built-in Canvas, use [`canvas_capture`](docs/canvas/webmcp.md) for a PNG of saved content in the editor or Present. Pass an element ID to check a single block. Live browser data stays private. Use `canvas_inspect` with `{"literal":true,"query":"**"}` to find markers in authored fields. Before proposing edits, check `canvas_edit` in validate mode for rendered text and Markdown warnings.
 
 ### Using Codex
 

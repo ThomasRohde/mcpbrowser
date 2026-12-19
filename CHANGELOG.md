@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Canvas agents can capture a saved viewport or block as a PNG without CDP, search authored properties literally, and preview rendered text with Markdown warnings during validation. Browser bindings use disconnected previews.
+- Customize Home hides or restores built-in Canvas templates. Each saved canvas now has a delete button in Your canvases, including when opened from Home.
+
+### Fixed
+
+- Task lists and tiles now apply the same search and row limit to their dependent formulas, keeping failure warnings in sync with displayed tasks.
+
 ## [1.19.0] - 2026-12-19
 
 ### Added

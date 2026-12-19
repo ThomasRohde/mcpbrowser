@@ -381,6 +381,8 @@ function tableData(p, env) {
   const filter = p.filter?.trim() ? bind(p.filter.trim().replace(/^=/, ""), env, columns) : null;
   const projection = p.source && p.columns?.length ? p.columns.map((name) => columnIndex(columns, name)) : null;
   const indices = [], rows = [];
+  const query = p.taskQuery?.trim().toLocaleLowerCase();
+  let matches = 0;
   for (let i = 0; i < input.length; i++) {
     const index = src.indices?.[i] ?? i;
     env.spend(1 + Math.max(input[i].length, columns.length));
@@ -396,13 +398,18 @@ function tableData(p, env) {
       }
       subject = "filter";
       if (filter && !truth(filter(row))) continue;
+      if (p.taskQuery !== undefined) {
+        if (query && !row.some(v=>String(v??"").toLocaleLowerCase().includes(query))) continue;
+        if (++matches > (p.live.limit ?? 200)) continue;
+      }
       rows.push(projection ? projection.map((col) => row[col] ?? null) : row);
       indices.push(index);
     } catch (error) {
       fail(`Row ${index + 1}${subject ? ", " + subject : ""}: ${error.message}`);
     }
   }
-  return { columns: projection ? [...p.columns] : columns, rows, indices };
+  return { columns: projection ? [...p.columns] : columns, rows, indices,
+    ...(p.taskQuery !== undefined && {matches}) };
 }
 
 function chartData(p, env) {

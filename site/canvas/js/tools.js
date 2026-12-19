@@ -7,6 +7,7 @@ import { handoffAvailable } from "./runtime.js";
 import { isOriginal, offer } from "./handoff.js";
 import { changeDiff, diffContent } from "./commands.js";
 import { FORMULA_HELP } from "./calc.js";
+import { markdownGuide } from "./feedback.js";
 import { EXAMPLES as GALLERY } from "./gallery.js";
 
 const string = description => ({ type: "string", description });
@@ -60,8 +61,8 @@ function guide({ types, topic = "start" }) {
   return {
     workflow: "Start with canvas_context. Inspect selected ids or nearby elements. Send canvas_edit with revision, mode and operations. Use validate for a dry run, propose for human review, apply for direct work. Read fresh context after conflicts.",
     types: Object.keys(BLOCK_TYPES), topics: ["formulas","layout","examples","connections"],
-    validation: "Use observe:[id,...] in validate mode to test inputs without writing. valid requires a valid batch and zero formula errors. Check structureValid, formulaErrorCount and errors. Invalid batches return up to 20 issues with zero-based operation and cell indices.",
-    navigation: "Use canvas_scroll with id, y or by to reveal content without selecting. Use canvas_select with ids for editor selection. The built-in Canvas blocks page capture. Use canvas_inspect for authored values.",
+    validation: "Use observe:[id,...] in validate mode to test dependents without writing. Check rendered[id].text and connectedText for up to 50 changed or observed blocks (800 characters each). Warnings are advisory. valid requires structureValid and zero formula errors. Invalid batches return up to 20 issues with zero-based operation and cell indices.",
+    navigation: "Use canvas_scroll with id, y or by to reveal content. Use canvas_select for editor selection. canvas_capture returns a PNG of the saved canvas viewport or {id}. With browser bindings it renders a disconnected preview from the top, so pass id for lower blocks. Use canvas_inspect with query and literal:true for exact, case-sensitive substrings in authored props, including formulas.",
     proposals: "Keep the proposal id and private withdrawToken from canvas_edit to withdraw your pending proposal. Only the human can approve or reject it.",
     cells: "Patch a source table without resending rows, e.g. {action:'cells',id:'orders',cells:[{row:0,column:'Units',value:42}]}. Read original zero-based indices from inspect data.",
     history: "Use seq values returned for the open canvas. Numbers are shared and may have gaps. In a diff use row for a zero-based cells patch. The human label 'Row 3' means row:2.",
@@ -141,7 +142,7 @@ function context(ui, recent) {
   const open = doc.threads.filter(t => !t.resolved);
   return {
     id: doc.id, title: doc.title, revision: s.revision, count: doc.blocks.length,
-    environment:environment(ui),
+    environment:environment(ui), capabilities:{canvas_capture:{format:"image/png",targets:["viewport","id"],liveData:false}},
     mode: ui.mode, reviewOnly: s.reviewOnly, viewport: viewport(ui),
     ...(s.atHome && {start:"This is a fresh, unsaved canvas. Apply an edit to start here, or use canvas_files and canvas_open for a saved document."}),
     selected: selected.slice(0,50).map(b => ({ id:b.id, type:b.type, summary:blockSummary(b) })),
@@ -176,11 +177,18 @@ function layout(ui, b) {
   return { ...rect, issues };
 }
 
+function containsLiteral(value, query) {
+  if (typeof value==="string") return value.includes(query);
+  return value!==null && typeof value==="object" && Object.values(value).some(v=>containsLiteral(v,query));
+}
+
 function inspect(ui, a) {
+  if (a.literal!==undefined && typeof a.literal!=="boolean") throw Error("Use true or false for literal.");
+  if (a.literal && (typeof a.query!=="string" || !a.query.length)) throw Error("Supply a non-empty literal query.");
   const { doc } = ui.s;
   const m = ui.committed;
   const fields = new Set(a.include || []);
-  const replies = fields.has("notes") || a.query ? ui.s.pending.flatMap(p=>ui.s.assessment(p).replies) : [];
+  const replies = fields.has("notes") || (a.query && !a.literal) ? ui.s.pending.flatMap(p=>ui.s.assessment(p).replies) : [];
   const withReplies = t => {
     const pendingReplies = replies.filter(r=>r.thread===t.id);
     return pendingReplies.length ? {...t,pendingReplies} : t;
@@ -191,6 +199,7 @@ function inspect(ui, a) {
     if ((ids.size && !ids.has(b.id)) || (a.type && a.type !== b.type) || (a.parent != null && a.parent !== b.parent)) return false;
     if (a.related && ![b.id,b.parent,b.props.target,...m.deps[b.id] || []].includes(a.related) &&
       !m.deps[a.related]?.includes(b.id) && !doc.blocks.some(x => x.id === a.related && [x.parent,x.props.target].includes(b.id))) return false;
+    if (a.literal) return containsLiteral(b.props,a.query);
     if (!query.length) return true;
     const haystack = JSON.stringify([b.type, b.id, { ...b.props, src: undefined }, m.values[b.id],doc.threads.filter(t => t.target === b.id).map(withReplies)]).toLowerCase();
     return query.every(word => haystack.includes(word));
@@ -278,12 +287,15 @@ export function buildTools(ui, ready) {
     };
   }
   return [
-    tool("canvas_context", "Start here before building. Check environment, native access and recommendedAction, then read the current revision, selection, viewport, notes, proposals and recent work.", {}, [], true,
+    tool("canvas_context", "Start here before building. Check environment, capabilities including canvas_capture, native access and recommendedAction, then read the current revision, selection, viewport, notes, proposals and recent work.", {}, [], true,
       () => s.run(async () => context(ui, await s.history(5)))),
-    tool("canvas_guide", "Discover block props, formulas, layout, examples and browser connections. Start and connections include this editor’s actual capabilities.",
+    tool("canvas_guide", "Discover block props, Markdown limits, rendered validation, PNG capture, formulas, layout, examples and browser connections. Start and connections include this editor’s actual capabilities.",
       { types:strings("Block names, e.g. control and stat"), topic:choice("start","layout","formulas","examples","connections") }, [], true,
-      a=>a.topic==="connections" || (!a.types?.length && (!a.topic || a.topic==="start")) ?
-        {...guide(a),environment:environment(ui)} : guide(a)),
+      a=>({...guide(a),markdown:markdownGuide,...(a.topic==="connections" || (!a.types?.length && (!a.topic || a.topic==="start")) ?
+        {environment:environment(ui)} : {})})),
+    tool("canvas_capture", "Return a PNG of the saved Canvas viewport or one block by id in editor or Present, without CDP. Excludes private live data, temporary inputs, unsaved edits and editor controls. With browser bindings the preview starts at the top. Pass id for lower blocks.",
+      {id:string("Optional block id. Omit for viewport.")},[],true,
+      (a,c)=>s.run(async()=> (await import("./capture.js")).capture(ui,a.id,c?.signal))),
     ...handoffAvailable?[tool("canvas_request_handoff","Offer Open in Ternlet Canvas for this web document or a fresh start. Requires the user's click. End this turn. Rediscover tools and read fresh canvas_context in the built-in tab. Grants no permissions.",
       {revision:rev},["revision"],false,a=>s.run(()=>offer(ui,a.revision,true)))]:[],
     tool("canvas_scroll", "Move the visible canvas to an element id (including its slide), absolute y or signed by offset in pixels. Returns the new viewport. Keeps selection and content intact.",
@@ -293,11 +305,11 @@ export function buildTools(ui, ready) {
       {ids:strings("Up to 50 distinct element ids"),reveal:{type:"boolean",description:"Scroll to the last element, default true"},
         openEditor:{type:"boolean",description:"Explicitly leave Present or Focus to select. Default false."}},
       ["ids"],false,a=>s.run(()=>selectCanvas(ui,a))),
-    tool("canvas_inspect", "Read authored values and connection status, search content and notes, or filter by ids, type, parent or relationships. Live results and runtime inputs stay private. Bounds, when available, are in viewport pixels.",
-      { ids:strings("Focus on these ids"), query:string("All words, case insensitive"), type:string("Block type"), parent:string("Group id or empty root"), related:string("Element id for inputs, dependents and groups"),
+    tool("canvas_inspect", "Read authored values and connection status. Search content and notes or use literal:true for symbols and formula source in authored props. Filter by ids, type, parent or relationships. Live results and runtime inputs stay private. Bounds, when available, are in viewport pixels.",
+      { ids:strings("Focus on these ids"), query:string("All words, case insensitive by default"), literal:{type:"boolean",description:"Exact case-sensitive substring of a single authored string prop, including nested rows and formulas. Excludes notes and calculated results."}, type:string("Block type"), parent:string("Group id or empty root"), related:string("Element id for inputs, dependents and groups"),
         include:{type:"array",items:choice("props","data","model","notes","geometry")}, offset:integer("Element offset"),limit:integer("1–100 elements",1),row:integer("Visible table row offset for data, 50 at a time") },
       [], true, a => s.run(()=>inspect(ui,a))),
-    tool("canvas_edit", "Build or revise in one atomic batch. Validate for calculated values, diffs and errors, propose for human review, apply for direct edits. Deletes always become proposals. Use canvas_guide for schemas.",
+    tool("canvas_edit", "Build or revise in one atomic batch. Validate for rendered text, plain-text Markdown warnings, calculated values, diffs and errors using authored defaults only. Check warnings even when valid. Propose for human review, apply for direct edits. Deletes always become proposals. Use canvas_guide for schemas.",
       { revision:rev,mode:choice("validate","propose","apply"),summary:string("Short human-readable intent"), observe:strings("Return values by id (up to 30), including chart labels and numeric series (first 100 points). Validate a control update to observe downstream changes."), operations:{ type:"array", items:operation, minItems:1, maxItems:2000 } },
       ["revision","mode","operations"], false, (a,c) => s.edit(a.operations,{actor:"agent",tool:"canvas_edit",mode:a.mode,observe:a.observe,summary:a.summary,revision:a.revision,signal:c?.signal})),
     tool("canvas_withdraw", "Withdraw your pending proposal and its unposted replies. Requires the private receipt from the original canvas_edit response. Leaves saved content and history intact.",

@@ -163,7 +163,7 @@ test("home imports an editable copy and returns to a clean library picker", asyn
   await page.goBack();
   await expect(page.locator("#home")).toBeVisible();
   await click(page,"Your canvases");
-  await expect(page.locator(".file-list button")).toHaveCount(1);
+  await expect(page.locator(".file-entry")).toHaveCount(1);
   await click(page,"Open Travel notes");
   await expect(page.locator("#page")).toContainText("Hello from Svendborg");
 });

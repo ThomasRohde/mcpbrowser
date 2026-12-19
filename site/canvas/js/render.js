@@ -253,7 +253,7 @@ function table(block, ctx) {
       el("tr", {}, cells.map((v, col) => {
         const td = el("td", { "data-row": index, "data-col": col, class: typeof v === "number" ? "numeric" : "" },
           typeof v === "number" ? formatted(v, Object.hasOwn(p.formats, p.columns[col]) ? p.formats[p.columns[col]] : "auto")
-            : ctx.privateValues ? String(v ?? "") : inline(String(v ?? "")));
+            : ctx.privateValues || ctx.plainInterpolation ? String(v ?? "") : inline(String(v ?? "")));
         td.onclick = () => ctx.onPoint?.(block, { row: index, column: p.columns[col], value: v });
         return td;
       })));
@@ -294,7 +294,7 @@ function body(block, ctx, original) {
       el("span",{text:ctx.previewConnections?"Preview · Live data is off":"Live data is off in this copy"}));
   }
   // Browser titles and website results must never turn into Markdown links.
-  if (ctx.privateValues && original.text !== p.text) {
+  if ((ctx.privateValues || ctx.plainInterpolation) && original.text !== p.text) {
     if (type==="heading") return el("header",{class:"cv-heading"},p.eyebrow && el("div",{class:"cv-eyebrow",text:p.eyebrow}),el("h"+p.level,{text:p.text}));
     if (type==="quote") return el("blockquote",{class:"cv-quote"},el("p",{text:p.text}),p.cite && el("cite",{text:p.cite}));
     if (type==="callout") return el("aside",{class:"cv-callout "+p.tone},p.title && el("strong",{text:p.title}),el("div",{text:p.text}));
@@ -304,6 +304,23 @@ function body(block, ctx, original) {
   if (type === "table") return table(block, ctx);
   if (["chart", "diagram", "timeline"].includes(type)) return visual(block, ctx);
   return RENDERERS[type](p);
+}
+
+// Use the very same body renderer off-document for dry runs. No runtime
+// inputs, live rows, action handlers or reads from the current editor DOM.
+export function renderedText(block, doc, model, missing, plainInterpolation = false) {
+  const props=displayProps(block,model,missing);
+  const root=body({...block,props},{doc,model,plainInterpolation,tables:Object.create(null),previewConnections:true},block.props);
+  // innerText on a detached element loses block boundaries and <br>s.
+  for (const n of root.querySelectorAll("[hidden],title,desc")) n.remove();
+  for (const n of root.querySelectorAll("br,div,p,h1,h2,h3,h4,li,tr,summary,cite,figcaption")) n.before("\n");
+  for (const n of root.querySelectorAll("th,td")) n.after("\t");
+  for (const input of root.querySelectorAll("input,select")) {
+    const value=input.tagName==="SELECT"?input.selectedOptions[0]?.textContent:
+      input.type==="checkbox"?String(input.checked):["range","radio"].includes(input.type)?"":input.value;
+    input.replaceWith(value?" "+value:"");
+  }
+  return root.textContent.trim();
 }
 
 function styleBlock(node, b) {
@@ -343,7 +360,7 @@ export function themeStyle(page, t) {
 // An empty projection is not a measurement of zero. Use the existing
 // calculation graph to mark live metrics in the view only. Keep authored
 // formulas, local data, the inspector and validation results intact.
-function missingInputs(doc,model,ctx) {
+export function missingInputs(doc,model,ctx = {}) {
   const missing=new Set(doc.blocks.filter(b=>b.props.live &&
     (!ctx.privateValues || ctx.waitingForResult?.(b))).map(b=>b.id));
   if (!missing.size) return missing;
@@ -354,6 +371,13 @@ function missingInputs(doc,model,ctx) {
   }
   for (const id of missing) for (const linked of users.get(id)??[]) missing.add(linked);
   return missing;
+}
+
+function displayProps(b,model,missing) {
+  const props=model.resolved[b.id] ?? b.props;
+  if (b.type==="stat" && missing.has(b.id) && !b.props.literal && String(b.props.value).startsWith("="))
+    return {...props,value:"—",trend:"",delta:""};
+  return props;
 }
 
 // Reconcile keyed nodes. An agent editing another part of the page must
@@ -376,10 +400,8 @@ export function renderDoc(page, styleEl, doc, options = {}) {
   function draw(grid, parent) {
     let cursor = grid.firstElementChild;
     for (const b of children.get(parent) ?? []) {
-      let props = model.resolved[b.id] ?? b.props;
-      if (b.type==="stat" && missing.has(b.id) && !b.props.literal && String(b.props.value).startsWith("="))
-        props={...props,value:"—",trend:"",delta:""};
-      const key = JSON.stringify([b.type, props, model.errors[b.id], controls.get(props.target), model.tables[b.id]?.indices,
+      const props=displayProps(b,model,missing);
+      const key = JSON.stringify([b.type, props, model.errors[b.id], controls.get(props.target), model.tables[b.id]?.indices,model.tables[b.id]?.matches,
         ctx.privateValues, ctx.previewConnections, (props.live || props.run) && ctx.connectionKey?.(b)]);
       const n = old.get(b.id) ?? el("section", { "data-id": b.id });
       nodes.set(b.id, n);

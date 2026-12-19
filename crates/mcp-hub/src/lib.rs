@@ -1834,7 +1834,7 @@ fn builtin_browser_tools() -> Vec<Tool> {
     let mut capture_screenshot = Tool::default();
     capture_screenshot.name = Cow::Borrowed("browser_capture_screenshot");
     capture_screenshot.description = Some(Cow::Borrowed(
-        "Save a PNG of the tab viewport. MCP clients receive an inline image plus the saved path and byte count. Set includeImage to false for file metadata only.",
+        "Save a PNG of a website viewport. For built-in Canvas use canvas_capture instead. MCP clients receive an inline image plus the saved path and byte count. Set includeImage to false for file metadata only.",
     ));
     let mut screenshot_schema = (*tab_opt_schema).clone();
     screenshot_schema["properties"]["includeImage"] = serde_json::json!({

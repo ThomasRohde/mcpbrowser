@@ -6,7 +6,7 @@ A browser app is an ordinary Canvas document plus a placement in a Ternlet profi
 
 | Component | Responsibility |
 | --- | --- |
-| [MCP hub](../../crates/mcp-hub/src/lib.rs) and [browser discovery](../../crates/app/src/browser/canvas.rs) | `ternlet_describe` and `browser_get_page_info` report the current surface. Fourteen WebMCP authoring tools are joined by an invitation tool only on a compatible web page. |
+| [MCP hub](../../crates/mcp-hub/src/lib.rs) and [browser discovery](../../crates/app/src/browser/canvas.rs) | `ternlet_describe` and `browser_get_page_info` report the current surface. Fifteen WebMCP authoring tools are joined by an invitation tool only on a compatible web page. |
 | [Web invitation](../../site/canvas/js/handoff.js) and [native transfer](../../crates/app/src/browser/canvas/handoff.rs) | Start a one-time local copy on user input. Validate the source and document, then wait for the dedicated built-in editor to save it. |
 | [Document contract](../../site/canvas/js/connections.js) and [examples](../../site/canvas/js/examples/apps.js) | Validate source, columns, control references, action types, arguments and visibility formulas. The five examples are editable block arrays. |
 | [Runtime](../../site/canvas/js/runtime.js), [views](../../site/canvas/js/live-view.js) and [placements](../../site/canvas/js/placements.js) | Show grants and confirmations, request projections, track inputs and render lists, tables, figures and controls. Installed mode reads one snapshot without starting an editing session or registering editor tools. |
@@ -16,6 +16,8 @@ A browser app is an ordinary Canvas document plus a placement in a Ternlet profi
 `ternlet://canvas` resolves to the exact root of `https://canvas.ternlet.invalid/`, optionally with a fragment. A URL alone conveys no access. [The build script](../../crates/webview-host/build.rs) embeds selected files under `site/canvas`. The special controller serves bytes from memory and blocks navigation across that boundary. Browser-directed navigation replaces the controller when switching kinds. The policy restricts resources to the bundle and data images, forbids frames and workers and prevents external form submission. Use embedded artwork here. The ordinary website retains its existing external-media controls.
 
 The dedicated controller rejects page capture, remote DOM inspection and custom website script injection through the agent interface. Native operations are internal messages. The host checks both the originating message and the active controller, rejects private contexts, and requires a foreground document for reads and actions. An installed view can load its own slot, use its document and return to editing, management or standard search. Grant and placement changes are editor operations. The trusted editor places confirmation dialogs outside the document's style scope and requires actual input. No proposal, formula, page tool or exported reader can press those controls.
+
+The [Canvas capture tool](../../site/canvas/js/capture.js) renders the saved model separately from the live projection. Its PNG contains disconnected placeholders. Use an element ID to inspect a block below the fold. The viewport preview of a document with bindings always starts at the top to avoid exposing private scroll geometry.
 
 ## Opening a web document
 

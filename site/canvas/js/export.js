@@ -41,19 +41,28 @@ async function load(path) {
 const modules = ["render.js", "model.js", "calc.js", "visuals.js", "connections.js"];
 const fonts = ["instrument-sans", "newsreader"];
 
-// data: modules don't have a directory. Map the shared modules to bare
-// specifiers, leaving their executable source and dependency graph intact.
-async function bundle() {
-  const imports = {};
+export async function packagedStyles() {
   const text = async (path) => (await load(path)).text();
-  const [page, visuals, files, faces] = await Promise.all([
+  const [page, visuals, faces] = await Promise.all([
     text("../page.css"), text("../visuals.css"),
-    Promise.all(modules.map(name => text("./" + name))),
     Promise.all(fonts.map(async name => {
       const prefix = "../fonts/" + name;
       const [bytes, license] = await Promise.all([load(prefix + ".woff2").then(r => r.arrayBuffer()), text(prefix + "-OFL.txt")]);
       return { name, license, url: "data:font/woff2;base64," + base64(new Uint8Array(bytes)) };
     })),
+  ]);
+  let css = page + "\n" + visuals;
+  for (const { name, url } of faces) css = css.replaceAll("fonts/" + name + ".woff2", url);
+  if (/<\/style/i.test(css)) throw Error("Unexpected reader stylesheet. Reload and retry.");
+  return { css, licenses: faces.map(f => f.license).join("\n\n") };
+}
+
+// data: modules don't have a directory. Map the shared modules to bare
+// specifiers, leaving their executable source and dependency graph intact.
+async function bundle() {
+  const imports = {};
+  const [styles,files]=await Promise.all([
+    packagedStyles(),Promise.all(modules.map(async name => (await load("./" + name)).text())),
   ]);
   modules.forEach((name, i) => {
     const source = files[i].replace(/\bfrom\s+["']\.\/([^"']+)["']/g, (_, dep) => {
@@ -62,10 +71,7 @@ async function bundle() {
     });
     imports["canvas/" + name] = "data:text/javascript;base64," + base64(new TextEncoder().encode(source));
   });
-  let css = page + "\n" + visuals;
-  for (const { name, url } of faces) css = css.replaceAll("fonts/" + name + ".woff2", url);
-  if (/<\/style/i.test(css)) throw Error("Unexpected reader stylesheet. Reload and retry.");
-  return { imports, css, licenses: faces.map(f => f.license).join("\n\n") };
+  return { imports, ...styles };
 }
 
 // This function is embedded verbatim. It receives only validated page data

@@ -60,15 +60,38 @@ impl ToolOutput {
             }
         }
 
-        let single_block = result.content.len() == 1;
-        let text = if result.content.is_empty() {
+        // The WebMCP bridge preserves image blocks as JSON. Promote only
+        // Canvas's explicit PNG envelope, never ordinary JSON tool data.
+        let mut content = result.content;
+        let mut png = None;
+        if !failed
+            && result.tool_name == "canvas_capture"
+            && !has_schema
+            && let [
+                ToolContentBlock::Text { .. },
+                ToolContentBlock::Json { data },
+            ] = content.as_slice()
+            && data["type"] == "image"
+            && data["mimeType"] == "image/png"
+            && let Some(encoded) = data["data"].as_str()
+        {
+            if encoded.len() > 4_000_000
+                || !super::base64_decode_simple(encoded)
+                    .is_ok_and(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+            {
+                return Err("Invalid Canvas PNG.".into());
+            }
+            png = Some(encoded.to_owned());
+            content.pop();
+        }
+        let single_block = content.len() == 1;
+        let text = if content.is_empty() {
             result
                 .error
                 .or_else(|| structured.as_ref().or(raw.as_ref()).map(pretty))
                 .unwrap_or_else(|| "OK".into())
         } else {
-            result
-                .content
+            content
                 .into_iter()
                 .map(|block| match block {
                     ToolContentBlock::Text { text } => text,
@@ -94,7 +117,7 @@ impl ToolOutput {
         Ok(Self {
             text,
             structured,
-            png: None,
+            png,
         })
     }
 }
@@ -139,6 +162,21 @@ mod tests {
             error: None,
             duration_ms: 0,
         }
+    }
+
+    #[test]
+    fn canvas_capture_delivers_png_without_base64_in_text() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        let mut result = page(None, "viewport");
+        result.tool_name = "canvas_capture".into();
+        result.content.push(ToolContentBlock::Json {
+            data: json!({"type":"image","mimeType":"image/png","data":png}),
+        });
+        let wire =
+            serde_json::to_value(ToolOutput::page(result, false).unwrap().into_mcp()).unwrap();
+        assert_eq!(wire["content"][0]["text"], "viewport");
+        assert_eq!(wire["content"][1]["type"], "image");
+        assert_eq!(wire["content"][1]["data"], png);
     }
 
     #[test]

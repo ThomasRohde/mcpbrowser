@@ -20,6 +20,10 @@ The [Canvas home page](https://thomasrohde.github.io/ternlet/canvas/) opens even
 
 Choose **New canvas** to write, sketch or import data. **Import JSON** opens a copy of an exported document. Choose **Your canvases** to continue a saved file. From the editor, use **Canvas → Home** to return here.
 
+Each tile under **Make Ternlet yours** creates a new saved copy. Choose **Customize Home**, uncheck a template such as **Mission Control**, then choose **Save changes** to hide it in this browser. Check it again to restore it. This leaves saved canvases and installed apps intact.
+
+To delete a saved copy, open **Your canvases**, select the trash icon beside its name and confirm **Delete canvas**. This permanently deletes the document, history, snapshots and proposals. Use **Manage apps** separately for installed copies and grants.
+
 ![Canvas home with a working ferry model and five more illustrated examples](screenshots/gallery.png)
 
 ## Open a link

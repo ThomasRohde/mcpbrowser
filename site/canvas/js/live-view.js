@@ -83,12 +83,12 @@ function readSite(runtime,id,live,area) {
 function collection(runtime,block,ctx,wrap) {
   const {id,props:p}=block, spec=p.live;
   const raw=runtime.rows(id,spec);
-  const indices=ctx.model.tables[id]?.indices;
+  const {indices,matches:taskMatches}=ctx.model.tables[id];
   const records=p.rows.map((cells,i)=>({cells,row:raw[indices?.[i]??i]})).filter(r=>!!r.row);
   const results=el("div",{class:"cv-results"});
   function paint() {
     const query=(runtime.queries.get(id)??"").toLocaleLowerCase().trim();
-    const matches=query?records.filter(r=>r.cells.some(v=>String(v??"").toLocaleLowerCase().includes(query))):records;
+    const matches=query && taskMatches===undefined?records.filter(r=>r.cells.some(v=>String(v??"").toLocaleLowerCase().includes(query))):records;
     const groups=new Map();
     for(const entry of matches.slice(0,spec.limit??200)) {
       const key=spec.groupBy?String(entry.row[spec.groupBy]||"Other"):"";
@@ -129,13 +129,20 @@ function collection(runtime,block,ctx,wrap) {
       results.append(list);
     }
     const limit=spec.limit??200;
-    if (matches.length>limit && spec.search) results.append(el("small",{class:"cv-live-note",text:"Showing "+limit+" of "+matches.length+". Search to narrow the list."}));
+    const total=taskMatches??matches.length;
+    if (total>limit && spec.search) results.append(el("small",{class:"cv-live-note",text:"Showing "+limit+" of "+total+". Search to narrow the list."}));
   }
   if (spec.search) {
     const placeholder="Search "+(p.caption||sources[spec.source]).toLocaleLowerCase();
     const input=el("input",{type:"search",placeholder,"aria-label":placeholder,maxlength:150,autocomplete:"off"});
     input.value=runtime.queries.get(id)??"";
-    input.oninput=()=>{runtime.queries.set(id,input.value);paint();};
+    input.oninput=()=>{
+      runtime.queries.set(id,input.value);
+      if (taskMatches===undefined) return paint();
+      const {selectionStart,selectionEnd}=input;
+      runtime.repaint();
+      if (document.activeElement?.type==="search") document.activeElement.setSelectionRange(selectionStart,selectionEnd);
+    };
     wrap.append(el("label",{class:"cv-query"},icon("search",17),input));
   }
   wrap.append(results);

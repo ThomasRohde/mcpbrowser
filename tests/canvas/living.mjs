@@ -450,6 +450,76 @@ async function smoke() {
   await expect(invoke("browser_inspect_dom")).rejects.toThrow(/CDP/);
   console.log("Bundled editor, MCP discovery, read-only preference preview and CDP denial passed");
 }
+async function library() {
+  await smoke();
+  const p=pages().find(p=>p.url().startsWith(origin));
+  await click(p,"Browser Designer");
+  await click(p,"Canvases and files");
+  await click(p,"Canvas home");
+  await click(p,"Mission Control");
+  await click(p,"Canvases and files");
+  await shot(p,"library");
+  await click(p,"Delete Mission Control");
+  const confirm=p.getByRole("dialog",{name:"Confirm change"});
+  await expect(confirm).toContainText("Mission Control");
+  await confirm.getByRole("button",{name:"Delete canvas"}).click();
+  await expect(p.locator("#home")).toBeVisible();
+  await p.reload();
+  await expect(p.locator("#home")).toBeVisible();
+  await click(p,"Your canvases");
+  await expect(p.getByRole("dialog")).not.toContainText("Mission Control");
+  await expect(p.getByRole("dialog")).toContainText("Browser Designer");
+  await click(p,"Close");
+  await expect(p.getByRole("button",{name:"Mission Control",exact:true})).toBeVisible();
+  await click(p,"Customize Home");
+  await shot(p,"customize");
+  await p.getByRole("checkbox",{name:"Mission Control"}).uncheck();
+  await click(p,"Save changes");
+  await p.reload();
+  await expect(p.locator("#home")).toBeVisible();
+  await expect(p.getByRole("button",{name:"Mission Control",exact:true})).toHaveCount(0);
+  await expect(p.getByRole("button",{name:"Browser Designer",exact:true})).toBeVisible();
+  await p.locator(".home-apps").scrollIntoViewIfNeeded();
+  await shot(p,"hidden");
+  await click(p,"Your canvases");
+  await click(p,"Delete Browser Designer");
+  await click(p,"Delete canvas");
+  await expect(p.getByRole("dialog")).toHaveCount(0);
+  await click(p,"Your canvases");
+  await expect(p.getByRole("dialog")).toContainText("No canvases saved here yet");
+  await click(p,"Close");
+  await click(p,"Customize Home");
+  await p.getByRole("checkbox",{name:"Mission Control"}).check();
+  await click(p,"Save changes");
+  await expect(p.getByRole("button",{name:"Mission Control",exact:true})).toBeVisible();
+  console.log("Deleted saved copies in the editor and from Home, hid a template across reload and restored it.");
+}
+async function feedback() {
+  await smoke();
+  const p=pages().find(p=>p.url().startsWith(origin));
+  await author("my-ternlet");
+  expect((await invoke("canvas_context")).capabilities.canvas_capture.liveData).toBe(false);
+  async function capture(name,args={}) {
+    await expect(invoke("browser_capture_screenshot",{includeImage:false})).rejects.toThrow(/CDP/);
+    const result=await client.callTool({name:"canvas_capture",arguments:args});
+    const [summary,image]=result.content;
+    expect(image,summary.text.slice(0,200)).toMatchObject({type:"image",mimeType:"image/png"});
+    const bytes=Buffer.from(image.data,"base64");
+    const meta=JSON.parse(summary.text);
+    expect(meta.width).toBe(bytes.readUInt32BE(16));
+    expect(meta.height).toBe(bytes.readUInt32BE(20));
+    await writeFile(join(run.directory,name+".png"),bytes);
+    return image.data;
+  }
+  const before=await capture("disconnected",{id:"saved"});
+  await connect(p,false);
+  await expect(block(p,"saved")).toContainText("Coast archive");
+  expect(await capture("connected",{id:"saved"})===before).toBe(true);
+  await capture("editor");
+  await click(p,"Presentation (Ctrl+Enter)");
+  await capture("present");
+  console.log("Canvas PNG available over MCP in both modes. Connected favorites did not change the captured pixels.");
+}
 async function broken() {
   await smoke();
   await switchTab(await tabByTitle("Harbor Books"));
@@ -536,6 +606,8 @@ try {
   await client.connect(transport);
   const phase=process.argv[2]||"smoke";
   if(phase==="smoke") await smoke();
+  else if(phase==="feedback") await feedback();
+  else if(phase==="library") await library();
   else if(phase==="install") await install();
   else if(phase==="conversation") await conversation();
   else if(phase==="restart") await restart();

@@ -190,6 +190,12 @@ body[data-mode=app] #appOptions { position:absolute; width:42px; height:42px; z-
 body[data-mode=app] #appOptions:is(:hover,:focus-visible) { opacity:1; background:color-mix(in srgb,currentColor 8%,transparent); }
 #appOptions:not([data-gutter]) ~ #page { padding-top:max(48px,var(--edge)); }
 .home-apps { margin-block:36px 32px; }
+.home-apps .home-section-title { flex-wrap:wrap; gap:12px; }
+.home-apps .home-section-title p { margin-top:4px; }
+.template-choice { display:flex; align-items:center; gap:12px; min-height:44px; padding:6px 10px; border-radius:8px; cursor:pointer; font-weight:550; }
+.template-choice:hover { background:var(--ui-fill); }
+.template-choice input { width:17px; height:17px; accent-color:var(--blue); }
+.template-choice + .row { justify-content:flex-end; }
 .app-collection { display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr)); }
 .app-collection .btn { height:auto; text-align:left; justify-content:flex-start; gap:9px; padding:10px 4px; }
 .app-collection strong,.app-collection small { display:block; white-space:normal; }

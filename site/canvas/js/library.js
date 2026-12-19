@@ -50,19 +50,26 @@ export async function files(ui) {
   if (native) d.append(button("expand","Open web library",e=>{
     if (e.isTrusted) window.open("https://thomasrohde.github.io/ternlet/canvas/#library","_blank","noopener");
   },"Open web library"));
-  if (!ui.s.atHome) d.append(
-    row(button("copy","Make a copy",async()=>{await ui.s.create(null,{...active,title:active.title+" copy"});d.close();},"Make a copy"),
-      button("trash","Delete canvas",async()=>{
-        const rev = active.id + ":" + active.updatedAt;
-        const note=native?" Installed copies and grants will remain in Canvas apps. Remove or revoke them separately.":"";
-        if (await confirmAction("Permanently remove “"+active.title+"”, its history, snapshots and proposals from this browser?"+note,"Delete canvas")) {
-          await ui.s.remove(rev); d.close();
-        }
-      },"Delete canvas","danger")));
+  if (!ui.s.atHome) d.append(row(
+    button("copy","Make a copy",async()=>{await ui.s.create(null,{...active,title:active.title+" copy"});d.close();},"Make a copy")));
   for (const item of list) {
     const b = button(item.id===active.id?"check":"files","Open " + item.title,async()=>{await ui.s.open(item.id);d.close();},item.title);
     b.append(el("small",{text:item.blocks + (item.blocks===1?" block":" blocks")}));
-    items.append(b);
+    const remove=button("trash","Delete "+item.title,async()=>{
+      const note=native?" Installed copies and grants stay in Manage apps.":"";
+      if (!await confirmAction("Permanently delete the saved canvas “"+item.title+"”, its history, snapshots and proposals?"+note+
+        " To hide a template, choose Customize Home instead.","Delete canvas")) return;
+      try {
+        await ui.s.remove(item);
+        ui.savedDrafts?.delete(item.id);
+        d.close();
+        toast("Deleted “"+item.title+"” from Your canvases.");
+      } catch (error) {
+        d.close();
+        toast("Could not delete “"+item.title+"”. "+error.message);
+      }
+    },"","danger");
+    items.append(el("div",{class:"file-entry"},b,remove));
   }
 }
 

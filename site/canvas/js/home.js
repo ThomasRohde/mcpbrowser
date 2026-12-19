@@ -1,6 +1,6 @@
 // The front page is independent of the user's saved documents. Its miniature
 // uses the real example and formula engine, but never edits the gallery source.
-import { $, el, button, icon, modal } from "./ui.js";
+import { $, el, button, icon, modal, row, hint } from "./ui.js";
 import { fromExport } from "./model.js";
 import { calculate } from "./calc.js";
 import { gallery, pickFile } from "./library.js";
@@ -92,17 +92,45 @@ export function home(ui) {
         "Windows downloads",icon("expand",16))));
 }
 
+const tileKey=id=>"canvas-hide-template:"+id;
 function browserApps(ui) {
-  return el("section",{class:"home-apps","aria-labelledby":"app-collection"},
-    el("div",{class:"home-section-title"},
-      el("h2",{id:"app-collection",text:"Make Ternlet yours"}),
-      native ? button("install","Manage apps","manage","Manage apps") :
-        handoffAvailable ? openButton(ui) : el("p",{text:"Explore editable designs. Live connections require Ternlet’s built-in Canvas."})),
-    handoffAvailable && el("p",{class:"web-library-help",text:"Preview these designs here or start in the built-in editor for live data. Find saved web documents in Your canvases."}),
-    el("div",{class:"app-collection"},APPS.map(app=>{
+  const tiles=el("div",{class:"app-collection"});
+  function refresh() {
+    const visible=APPS.filter(app=>localStorage.getItem(tileKey(app.id))!=="yes");
+    tiles.replaceChildren(...visible.map(app=>{
       const card=button(null,app.title,()=>ui.s.create(null,app),"","app-example");
       card.append(el("span",{class:"app-symbol",style:"color:"+app.theme.accent+";background:"+app.theme.background},icon(app.icon,23)),
         el("span",{},el("strong",{text:app.title}),el("small",{text:app.description})));
       return card;
-    })));
+    }));
+    tiles.hidden=!visible.length;
+  }
+  function customize() {
+    const d=modal("Customize Home",hint("Choose which templates appear on this Home page. Hiding a template keeps your saved canvases and installed apps."));
+    const choices=APPS.map(app=>{
+      const input=el("input",{type:"checkbox",checked:localStorage.getItem(tileKey(app.id))!=="yes"});
+      d.append(el("label",{class:"template-choice"},input,icon(app.icon),app.title));
+      return {id:app.id,input};
+    });
+    d.append(row(button(null,"Cancel",()=>d.close(),"Cancel"),button("check","Save changes",()=>{
+      for (const {id,input} of choices) {
+        if (input.checked===input.defaultChecked) continue;
+        if (input.checked) localStorage.removeItem(tileKey(id));
+        else localStorage.setItem(tileKey(id),"yes");
+      }
+      refresh();
+      d.close();
+    },"Save changes","primary")));
+  }
+  refresh();
+  return el("section",{class:"home-apps","aria-labelledby":"app-collection"},
+    el("div",{class:"home-section-title"},
+      el("div",{},el("h2",{id:"app-collection",text:"Make Ternlet yours"}),
+        el("p",{text:"Each template opens as a new saved canvas."})),
+      row(button("control","Customize Home",customize,"Customize Home"),
+        native ? button("install","Manage apps","manage","Manage apps") :
+          handoffAvailable && openButton(ui))),
+    !native && !handoffAvailable && el("p",{class:"web-library-help",text:"Live connections require Ternlet’s built-in Canvas."}),
+    handoffAvailable && el("p",{class:"web-library-help",text:"Preview these designs here or start in the built-in editor for live data. Find saved web documents in Your canvases."}),
+    tiles);
 }

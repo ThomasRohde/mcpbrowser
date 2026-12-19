@@ -7,6 +7,7 @@ import {
 } from "./model.js";
 import { changeDiff, prepare, revision } from "./commands.js";
 import { calculate } from "./calc.js";
+import { displayFeedback } from "./feedback.js";
 import { discussion, moveAnchors, patchThreads, previewProposal, proposalData, proposedReplies, recoverProposals } from "./review.js";
 
 const conflict = () => Object.assign(Error("The canvas changed. Read the current context and retry against its revision."), { code: "stale" });
@@ -183,13 +184,15 @@ export class Session {
     });
   }
 
-  remove(expected) {
-    return this.run(() => this.guard(async () => {
-      this.check(expected);
-      await store.deleteDoc(this.doc.id, this.doc.updatedAt);
-      this.announce();
-      return this.startNow();
-    }));
+  remove({id,updatedAt}) {
+    return this.run(async () => {
+      // The library may be open on Home or over a different document.
+      // Delete only the exact revision shown when the user chose this row.
+      await store.deleteDoc(id,updatedAt);
+      this.announce(id);
+      if (this.doc.id===id) this.startNow();
+      else this.onChange({library:true});
+    });
   }
 
   // The host can cancel up to the durable commit boundary. Once a transaction
@@ -255,6 +258,7 @@ export class Session {
         result.formulaErrorCount = Object.keys(model.errors).length;
         result.formulasValid = result.formulaErrorCount === 0;
         if (mode === "validate" || options.observe) result.values = observations(model,options.observe);
+        if (mode === "validate") Object.assign(result,displayFeedback(tx,model,options.observe));
       }
       if (mode === "validate") return { ...result, valid:result.formulasValid, structureValid:true,
         diff: changeDiff({ ops: tx.ops, inverse: tx.inverse() }) };

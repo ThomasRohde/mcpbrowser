@@ -139,6 +139,7 @@ export function validateConnections(doc, byId, report) {
 }
 
 export const CONNECTION_GUIDE = {
+  tasks:"On task lists and tiles, formulas count the rows shown after filter, search and limit. Use the same table id for a warning and its list. Use a separate source view for totals independent of search.",
   first:"Check canvas_context.environment before building. Having browser tools does not give a canvas native access. Follow recommendedAction first. Keep existing work and never navigate the original away.",
   sources:FIELDS,
   preferenceValues:CHOICES,

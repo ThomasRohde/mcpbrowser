@@ -296,7 +296,10 @@ export class Runtime {
       const p=b.props;
       if (p.live) {
         const rows=this.rows(b.id,p.live).map(row=>p.columns.map(k=>row[k]??null));
-        return {...b,props:{...p,rows}};
+        // Task lists drive warnings and counters. Keep the transient search
+        // on this projection only, never on a saved document or grant.
+        const tasks=p.live.source==="tasks" && ["list","tiles"].includes(p.live.view);
+        return {...b,props:{...p,rows,...(tasks && {taskQuery:this.queries.get(b.id)??""})}};
       }
       if (b.type==="control") {
         const value=this.inputs.get(b.id)??this.data.preferences?.[0]?.[p.preference];

@@ -166,6 +166,8 @@ body[data-mode=edit]:not(.previewing) .cv-block.selected { outline:2px solid #45
 .modal.gallery-modal { width:min(990px,94vw); }
 .file-list,.command-list,.hotkeys { max-height:47vh; overflow:auto; padding:4px; margin:12px -4px 0; scrollbar-width:thin; }
 .layer-list { margin-top:10px; }
+.file-entry { display:grid; grid-template-columns:minmax(0,1fr) 38px; gap:4px; }
+.file-entry .btn.danger { justify-content:center; }
 :where(.file-list,.layer-list,.command-list) .btn { width:100%; justify-content:flex-start; text-align:left; min-height:38px; }
 :where(.file-list,.layer-list,.command-list) .btn span { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
 :where(.file-list,.command-list,.hotkeys) :where(kbd,small) { margin-left:auto; color:var(--ui-muted); white-space:nowrap; }

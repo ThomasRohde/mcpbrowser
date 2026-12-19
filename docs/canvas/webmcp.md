@@ -1,6 +1,6 @@
 # Agent interface
 
-The editor registers fourteen authoring tools when the host exposes WebMCP. A compatible web tab also registers `canvas_request_handoff`. Start with `canvas_context`. Use the host’s own names if it adds a suffix. Some hosts return a JSON string and some decode the object. Discover tools again after navigation. Installed views and standalone exports have no editing tools.
+The editor registers fifteen authoring tools when the host exposes WebMCP. A compatible web tab also registers `canvas_request_handoff`. Start with `canvas_context`. Use the host’s own names if it adds a suffix. Some hosts return a JSON string and some decode the object. Discover tools again after navigation. Installed views and standalone exports have no editing tools.
 
 ## Check the editor before building
 
@@ -94,12 +94,15 @@ When `canvas_context` reports `mode: "home"`, its ID and revision refer to a fre
 | --- | --- |
 | `canvas_context` | Read the document ID, revision, visible IDs, selection, focused block, active edit, highlighted text, chart point or board region, recent history, errors, open notes and pending proposals. |
 | `canvas_guide` | Omit arguments for a starter batch. Supply `types` for component fields and examples. A `topic` can request `formulas`, `layout`, `examples` or `connections`. |
+| `canvas_capture` | Request `{}` for a viewport PNG or `{"id":"plan"}` for a block, including one below the fold. See `canvas_context.capabilities.canvas_capture`. |
 | `canvas_inspect` | Read raw control and figure values plus the current trend. Long text values are shortened to 400 characters unless you request `model`. Narrow by `ids`, `type`, `parent`, `related` or `query`. Request any combination of `props`, `data`, `model`, `geometry` and `notes` in `include`. |
 | `canvas_history` | Get recent changes or ask for one `seq` to see a field diff. Sequence numbers can have gaps because all documents in this browser share the sequence generator. |
 | `canvas_files` | List canvases, snapshots and example IDs. Pass a `snapshot` ID to compare against the open page. |
 | `canvas_export` | Request `format` of `json` or `html`. Returns the artifact to the caller. Use the UI for a direct download or if the host limits large results. |
 
 Search matches all supplied words across element IDs, properties, values and attached threads. Use `related` to traverse grouping, filters and calculation relationships. This is a lexical and structural search. Outline pages default to 30 elements, with `offset` and `limit` up to 100 per call. `row` skips filtered rows and `data` returns up to 50 at a time. The `indices` are zero-based in the original `source` table. Diffs include `row:2` alongside the human label `Row 3`. Use the numeric `row` for cell edits. Chart points can refer to multiple underlying rows. Bounds are in viewport pixels and include overlap and overflow diagnostics.
+
+Use `{"query":"**","literal":true,"include":["props"]}` for exact, case-sensitive substrings in authored property values, including formula source, nested arrays and table cells. Literal search preserves whitespace and punctuation. It skips IDs outside props, calculated results and notes. Request `data` for table rows.
 
 For a highlighted passage, `start` and `end` are UTF-16 offsets into the indicated source field, with an exclusive end. The quote is limited to 2,000 characters. When formatting or formulas make the source mapping ambiguous, you may get rendered offsets or just the quote. Inspect the source before applying a change. A dirty inline draft withholds its highlight. Wait for the author to finish editing that field.
 
@@ -109,7 +112,9 @@ During proposal preview, inspection reads the saved model but geometry reflects 
 
 Use `canvas_scroll` to bring a block into view for a screenshot. Pass exactly one of `{"id":"plan"}`, `{"y":0}` or `{"by":500}`. An ID can include `align` set to `start`, `center`, `end` or `nearest`. Negative `by` moves up. The result includes `viewport.scrollY`, `maxScrollY`, visible IDs and, for an ID, the target bounds. Save the original `scrollY` from context and pass it back as `y` to return.
 
-This changes the human’s view. In Present an ID can reveal another slide. The selection, document and history stay intact. The call leaves folded tables closed and external media unloaded. Use the host’s screenshot facility for the image.
+This changes the human’s view. In Present an ID can reveal another slide. The selection, document and history stay intact. The call leaves folded tables closed and external media unloaded.
+
+`canvas_capture` renders saved content using the Canvas renderer in isolation. It returns revision, mode and dimensions as text plus an inline PNG for image-capable MCP clients. Text-only direct clients receive metadata. Editor controls, proposal previews, uncommitted inputs and remote media are excluded. Captures may scale down large areas. For canvases with bindings the viewport starts at the top of a disconnected preview, keeping live rows, inputs and scroll geometry private. Use an ID for lower blocks. The image can differ from a connected screen. In Present, switch frames or return to the editor to capture hidden blocks.
 
 Use `canvas_select` with `{"ids":["orders","mix"]}` to select up to 50 distinct blocks. The last ID becomes the focus. Pass `reveal:false` to keep the current scroll position or `ids:[]` to clear. Selection is temporary. Request `openEditor:true` only when the author wants to leave Present or Focus. An active input, drawing or review can block selection.
 
@@ -125,6 +130,12 @@ Use `canvas_select` with `{"ids":["orders","mix"]}` to select up to 50 distinct 
 | `canvas_snapshot` | With a revision and name, `save` creates a checkpoint. By default `fork` creates a background copy of the document or a saved `snapshot`. Pass `open:true` to switch the author to the copy. |
 
 Use **validate** for structural checks, calculation errors, values and a bounded diff. It saves nothing. **Propose** stores a previewable transaction on this revision. **Apply** writes directly when allowed. Deleting a block or enabling **Review all agent edits** routes agent edits to review. A returned proposal ID means nothing has been committed to the document. The author accepts or rejects. An independent edit can leave a proposal ready for review. Read `pending[].rebased` and `stale` in context. A conflict includes a `reason` and requires a fresh proposal or undoing the conflict. Acceptance always checks the revision the author previewed.
+
+Check `rendered[id].text` and `warnings` even when `valid` is true. Validation previews up to 50 affected blocks, prioritizing `observe` IDs, with 800 characters per text field. Look for `renderedTruncated`, `truncated`, `warningCount` and `warningsTruncated` (50 warnings maximum). Previews use authored defaults and empty live sources. A dependent stat displays an em dash until data is available. Where connected text handling differs, `connectedText` shows how the same sample would display with the connection active. Use `hiddenInPresent` to check a visibility condition against those defaults.
+
+Text and callout bodies support Markdown. Heading and quote text, list items and local table cells support inline bold, italic, code and links. Connected canvases keep interpolated text and table cells plain to prevent live values from creating links. Titles, labels and stat fields also display plain text. Use `=COUNT(tabs)` in a stat and `{{COUNT(tabs)}}` in a text body. A warning leaves the authored string intact.
+
+For task lists and tiles, the authored filter, search and row limit apply to both the list and calculations. Reference the displayed table in the warning, for example `{{SUM(tasks.IsFailed)}}` where `IsFailed` computes `IF(status == 'Failed', 1, 0)`. Use a separate source view for totals that should stay independent of the visible list.
 
 For a fork, `id` and `forkRevision` describe the copy. `currentId` and `revision` identify the document the human is looking at. Check `opened` before editing. Existing callers that rely on switching to the fork must now pass `open:true`.
 

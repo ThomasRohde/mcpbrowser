@@ -307,7 +307,7 @@ impl BrowserApp {
                 "first":"Check this tab and canvas_context.environment before building. Browser tools do not enable native bindings. Preserve the web original. Never navigate it away.",
                 "open":"For a fresh start use Ctrl+K → Open Canvas in Ternlet. Existing web documents stay in the web library.",
                 "transfer":"If handoffAvailable, offer canvas_request_handoff with the current revision, then end this turn. The user opens a new tab. There, rediscover browser_get_page_info with waitForTool canvas_context and read the new id and revision. If unsupported, follow canvas_context guidance.",
-                "author":["canvas_context","canvas_guide","canvas_create","canvas_edit","canvas_inspect"],
+                "author":["canvas_context","canvas_guide","canvas_create","canvas_edit","canvas_inspect","canvas_capture"],
                 "sources":["tabs","favorites","tasks","preferences","tools","website"],
                 "actions":["activate","openFavorite","open","pin","surface","refresh","preferences","restore","invoke"],
                 "surfaces":["newTab","dashboard","sidebar"],
