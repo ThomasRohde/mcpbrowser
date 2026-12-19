@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-19
+
+### Added
+
+- **Parallel Agents** gives each regular tab its own conversation, provider, draft, model choices and activity indicator. Run several sessions with the same provider or mix providers, then open **Agents** (`Ctrl+Shift+K`) to check progress, review requests, retry, stop one task or confirm stopping them all.
+- **Settings → Parallel Agents** sets a limit of one to eight simultaneous tasks (three by default), an idle timeout, the default provider and background notifications. Prompts wait in order. Blocked requests can give up a slot and rejoin the queue.
+- Tab restoration now reconnects conversations by a durable ID. Interrupted work stays stopped. Older messages move into chat history with a recoverable backup.
+
+### Changed
+
+- Each embedded turn has an isolated browser connection. Requests, responses, diagnostics and approvals stay with the requesting tab across selection changes. The Canvas handoff offers a fresh draft in the destination editor.
+- Saving a stale tool definition or deleting a tool another agent changed requires a fresh review. Site and global skill updates preserve concurrent lessons. InPrivate chat content stays out of session and chat files.
+
 ## [1.18.0] - 2026-12-19
 
 ### Added

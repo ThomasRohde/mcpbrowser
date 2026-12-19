@@ -10,8 +10,12 @@ use std::path::PathBuf;
 use std::process::Stdio;
 mod codex;
 mod preferences;
+mod process;
+mod usage;
 pub use preferences::AgentPreferences;
 
+#[cfg(not(windows))]
+use agent_client_protocol::AcpAgent;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
@@ -22,13 +26,13 @@ use agent_client_protocol::v1::schema::{
     SessionConfigSelectOptions, SessionModeState, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
 };
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent};
+use agent_client_protocol::{AcpAgentConfig, Agent};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub mod anthropic;
 mod claude_cli;
@@ -315,9 +319,23 @@ pub enum AgentEvent {
         transport_note: String,
         selectors: Vec<SessionSelector>,
     },
+    /// Terminal startup failure. Replace stale preferences with this live
+    /// catalog (possibly empty) and return the unsent prompt for review.
+    /// Only Disconnected follows. Resending needs a new connection.
+    SettingsRejected {
+        message: String,
+        selectors: Vec<SessionSelector>,
+    },
     SelectorsUpdated(Vec<SessionSelector>),
     TextDelta(String),
     ThoughtDelta(String),
+    /// Add each report once to the current turn. API loops can report
+    /// several completed requests. No cost is estimated from token counts.
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_usd: Option<f64>,
+    },
     ToolCallStarted {
         tool_call_id: String,
         title: String,
@@ -335,11 +353,19 @@ pub enum AgentEvent {
 }
 
 enum SessionCommand {
-    Prompt { text: String, hub: Option<mcp_hub::McpHubHandle> },
-    SetMode { mode_id: String },
-    SetConfigOption { config_id: String, value_id: String },
+    Prompt {
+        text: String,
+        hub: Option<mcp_hub::McpHubHandle>,
+        events: Option<mpsc::UnboundedSender<AgentEvent>>,
+    },
+    SetMode {
+        mode_id: String,
+    },
+    SetConfigOption {
+        config_id: String,
+        value_id: String,
+    },
     Cancel,
-    Shutdown,
 }
 
 /// Handle to a live embedded agent session running on the Tokio runtime.
@@ -348,9 +374,47 @@ pub struct AgentSessionHandle {
     fixed_endpoint: bool,
     kind: AgentKind,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+    shutdown: watch::Sender<bool>,
 }
 
 impl AgentSessionHandle {
+    fn new(
+        kind: AgentKind,
+        fixed_endpoint: bool,
+    ) -> (Self, mpsc::UnboundedReceiver<SessionCommand>) {
+        let (cmd_tx, commands) = mpsc::unbounded_channel();
+        let shutdown = watch::channel(false).0;
+        (
+            Self {
+                kind,
+                fixed_endpoint,
+                cmd_tx,
+                shutdown,
+            },
+            commands,
+        )
+    }
+
+    /// Shutdown must interrupt the entire provider future, including an
+    /// unresponsive handshake, a blocked stdin write, or an unanswered
+    /// permission. The last handle dropping closes the same signal.
+    fn run(
+        &self,
+        events: mpsc::UnboundedSender<AgentEvent>,
+        provider: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let mut shutdown = self.shutdown.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => {},
+                _ = events.closed() => return,
+                _ = provider => {},
+            }
+            let _ = events.send(AgentEvent::Disconnected);
+        });
+    }
+
     pub fn kind(&self) -> AgentKind {
         self.kind
     }
@@ -361,16 +425,41 @@ impl AgentSessionHandle {
     }
 
     pub fn send_prompt(&self, text: String) -> Result<()> {
-        self.prompt(text, None)
+        self.prompt(text, None, None)
     }
 
     pub fn send_bound_prompt(&self, text: String, hub: mcp_hub::McpHubHandle) -> Result<()> {
-        self.prompt(text, Some(hub))
+        self.prompt(text, Some(hub), None)
     }
 
-    fn prompt(&self, text: String, hub: Option<mcp_hub::McpHubHandle>) -> Result<()> {
+    /// A reusable provider keeps its own conversation and connection events.
+    /// Only this prompt's output is sent to `events`. ACP fixes the endpoint
+    /// at startup and instead uses a fresh connection for each bound turn.
+    pub fn send_bound_turn(
+        &self,
+        text: String,
+        hub: mcp_hub::McpHubHandle,
+        events: mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !self.fixed_endpoint,
+            "Reconnect the adapter for a new browser task."
+        );
+        self.prompt(text, Some(hub), Some(events))
+    }
+
+    fn prompt(
+        &self,
+        text: String,
+        hub: Option<mcp_hub::McpHubHandle>,
+        events: Option<mpsc::UnboundedSender<AgentEvent>>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !*self.shutdown.borrow(),
+            "agent session is no longer running"
+        );
         self.cmd_tx
-            .send(SessionCommand::Prompt { text, hub })
+            .send(SessionCommand::Prompt { text, hub, events })
             .context("agent session is no longer running")
     }
 
@@ -390,7 +479,7 @@ impl AgentSessionHandle {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.cmd_tx.send(SessionCommand::Shutdown);
+        self.shutdown.send_replace(true);
     }
 }
 
@@ -480,16 +569,10 @@ pub fn spawn_agent_session_with_preferences(
     }
 
     let config = build_acp_config(kind, &mcp_endpoint_url, custom_profile.as_ref())?;
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
+    let (handle, mut cmd_rx) = AgentSessionHandle::new(kind, true);
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
 
-    let handle = AgentSessionHandle {
-        fixed_endpoint: true,
-        kind,
-        cmd_tx: cmd_tx.clone(),
-    };
-
-    tokio::spawn(async move {
+    handle.run(ev_tx.clone(), async move {
         let _ = ev_tx.send(AgentEvent::Status(format!(
             "Spawning {}...",
             kind.display_name()
@@ -504,26 +587,67 @@ pub fn spawn_agent_session_with_preferences(
                     let _ = ev_tx.send(AgentEvent::Error(
                         "Cannot verify Codex CLI. Check CODEX_PATH and codex --version.".into(),
                     ));
-                    let _ = ev_tx.send(AgentEvent::Disconnected);
                     return;
                 }
                 config = config.env("CODEX_PATH", bin.to_string_lossy().to_string());
             }
         }
+        #[cfg(not(windows))]
         let agent = AcpAgent::new(config);
+        #[cfg(windows)]
+        let (mut process, agent) = match process::AcpProcess::start(&config) {
+            Ok(started) => started,
+            Err(error) => {
+                let _ = ev_tx.send(AgentEvent::Error(format!(
+                    "Failed to start {}: {error}",
+                    kind.display_name()
+                )));
+                return;
+            }
+        };
+        let (ready, ready_rx) = oneshot::channel::<()>();
+        let (turn, active) = watch::channel(None);
+        let notifications = active.clone();
+        let (cost_tx, costs) = watch::channel(None);
+        let (failure_tx, failures) = watch::channel(None::<String>);
+        let reset_failure = failure_tx.clone();
         let ev_for_notif = ev_tx.clone();
         let (selector_tx, mut selector_rx) = mpsc::unbounded_channel();
         let ev_for_perm = ev_tx.clone();
         let ev_for_connect = ev_tx.clone();
-        let run_result = agent_client_protocol::Client
+        let endpoint_for_errors = mcp_endpoint_url.clone();
+        let connect = agent_client_protocol::Client
             .v1()
             .name("ternlet")
             .on_receive_notification(
                 async move |notification: SessionNotification, _cx| {
                     if let SessionUpdate::ConfigOptionUpdate(update) = notification.update {
-                        let _ = selector_tx.send(update.config_options);
-                    } else {
-                        forward_session_update(&ev_for_notif, notification.update);
+                        let _ = selector_tx.send((notification.session_id, update.config_options));
+                    } else if notifications.borrow().as_ref() == Some(&notification.session_id) {
+                        match notification.update {
+                            SessionUpdate::UsageUpdate(update) => {
+                                if let Some(cost) = update.cost.filter(|c| {
+                                    c.currency.eq_ignore_ascii_case("USD") && c.amount >= 0.0 && c.amount.is_finite()
+                                }) {
+                                    cost_tx.send_replace(Some(cost.amount));
+                                }
+                            }
+                            SessionUpdate::AgentMessageChunk(chunk) if kind == AgentKind::GitHubCopilot => {
+                                if let ContentBlock::Text(text) = chunk.content {
+                                    copilot_message(&ev_for_notif, &failure_tx, text.text);
+                                }
+                            }
+                            SessionUpdate::AgentMessageChunk(chunk) if kind == AgentKind::Antigravity => {
+                                if let ContentBlock::Text(text) = chunk.content {
+                                    if antigravity_quota(&text.text) {
+                                        failure_tx.send_replace(Some(text.text.trim().to_owned()));
+                                    } else {
+                                        let _ = ev_for_notif.send(AgentEvent::TextDelta(text.text));
+                                    }
+                                }
+                            }
+                            update => forward_session_update(&ev_for_notif, update),
+                        }
                     }
                     Ok(())
                 },
@@ -531,7 +655,19 @@ pub fn spawn_agent_session_with_preferences(
             )
             .on_receive_request(
                 async move |request: RequestPermissionRequest, responder, _connection| {
-                    responder.respond(permission_response(request, &ev_for_perm).await)
+                    // A late question from an old turn or another session
+                    // may never enter the current tab's approval queue.
+                    let mut current = active.clone();
+                    let denied = RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled);
+                    if current.borrow_and_update().as_ref() != Some(&request.session_id) {
+                        return responder.respond(denied);
+                    }
+                    let response = tokio::select! {
+                        biased;
+                        _ = current.changed() => denied,
+                        answer = permission_response(request, &ev_for_perm) => answer,
+                    };
+                    responder.respond(response)
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -591,8 +727,10 @@ pub fn spawn_agent_session_with_preferences(
                         session_resp.modes.as_ref(),
                         session_resp.config_options.as_deref(),
                     );
-                    while let Ok(options) = selector_rx.try_recv() {
-                        update_selectors(&mut live_selectors, &options);
+                    while let Ok((id, options)) = selector_rx.try_recv() {
+                        if id == session_id {
+                            update_selectors(&mut live_selectors, &options);
+                        }
                     }
 
                     // Set model first, then validate effort against its updated menu.
@@ -612,11 +750,16 @@ pub fn spawn_agent_session_with_preferences(
                         // intermediate notifications from the previous switch over it.
                         while selector_rx.try_recv().is_ok() {}
                     } else if let Err(error) = restored {
-                        let _ = ev_tx.send(AgentEvent::Error(format!(
-                            "Could not restore the agent settings. {error} Check the model and effort before sending."
-                        )));
+                        // Do not enter the command loop, even if a caller has
+                        // already enqueued a prompt during the handshake.
+                        let error = transport_diagnostic(&error.to_string(), &mcp_url);
+                        return Ok(Some(AgentEvent::SettingsRejected {
+                            message: format!("Could not restore the agent settings. {error} Check the model and effort before sending."),
+                            selectors: live_selectors,
+                        }));
                     }
 
+                    let _ = ready.send(());
                     let _ = ev_tx.send(AgentEvent::SessionReady {
                         agent: kind,
                         agent_name,
@@ -625,10 +768,12 @@ pub fn spawn_agent_session_with_preferences(
                         selectors: live_selectors.clone(),
                     });
 
+                    let mut last_cost = 0.0;
                     loop {
                         let cmd = tokio::select! {
                             biased;
-                            Some(options) = selector_rx.recv() => {
+                            Some((id, options)) = selector_rx.recv() => {
+                                if id != session_id { continue; }
                                 update_selectors(&mut live_selectors, &options);
                                 let _ = ev_tx.send(AgentEvent::SelectorsUpdated(live_selectors.clone()));
                                 continue;
@@ -644,7 +789,13 @@ pub fn spawn_agent_session_with_preferences(
                                     session_id.clone(),
                                     mode_id.clone(),
                                 );
-                                match connection.send_request(req).block_task().await {
+                                let Ok(result) = tokio::time::timeout(
+                                    std::time::Duration::from_secs(30),
+                                    connection.send_request(req).block_task(),
+                                ).await else {
+                                    return Ok(Some(AgentEvent::Error("Agent mode change timed out. Reconnect and try again.".into())));
+                                };
+                                match result {
                                     Ok(_) => {
                                         for sel in &mut live_selectors {
                                             if sel.is_mode {
@@ -671,7 +822,13 @@ pub fn spawn_agent_session_with_preferences(
                                     config_id.clone(),
                                     value_id.as_str(),
                                 );
-                                match connection.send_request(req).block_task().await {
+                                let Ok(result) = tokio::time::timeout(
+                                    std::time::Duration::from_secs(30),
+                                    connection.send_request(req).block_task(),
+                                ).await else {
+                                    return Ok(Some(AgentEvent::Error("Agent setting change timed out. Reconnect and try again.".into())));
+                                };
+                                match result {
                                     Ok(resp) => {
                                         while selector_rx.try_recv().is_ok() {}
                                         update_selectors(&mut live_selectors, &resp.config_options);
@@ -686,7 +843,7 @@ pub fn spawn_agent_session_with_preferences(
                                     }
                                 }
                             }
-                            SessionCommand::Prompt { text, hub } => {
+                            SessionCommand::Prompt { text, hub, .. } => {
                                 if hub.as_ref().is_some_and(|h| h.endpoint_url() != mcp_url) {
                                     let _ = ev_tx.send(AgentEvent::Error("Browser task expired. Reconnect the adapter.".into()));
                                     continue;
@@ -701,6 +858,8 @@ pub fn spawn_agent_session_with_preferences(
                                     session_id.clone(),
                                     vec![ContentBlock::Text(TextContent::new(text))],
                                 );
+                                reset_failure.send_replace(None);
+                                turn.send_replace(Some(session_id.clone()));
                                 let sent = connection.send_request(prompt_req).block_task();
 
                                 tokio::pin!(sent);
@@ -712,9 +871,10 @@ pub fn spawn_agent_session_with_preferences(
                                                 let _ = ev_tx.send(AgentEvent::Warning("Wait for the current agent turn to finish.".into()));
                                                 continue;
                                             }
+                                            turn.send_replace(None);
                                             let _ = connection.send_notification(CancelNotification::new(session_id.clone()));
                                             if !matches!(command, Some(SessionCommand::Cancel)) {
-                                                return Ok(());
+                                                return Ok(None);
                                             }
                                             // Drain the cancelled turn before accepting a new prompt.
                                             match tokio::time::timeout(std::time::Duration::from_secs(5), &mut sent).await {
@@ -723,39 +883,80 @@ pub fn spawn_agent_session_with_preferences(
                                                     break None;
                                                 }
                                                 Err(_) => {
-                                                    let _ = ev_tx.send(AgentEvent::Error("Agent did not acknowledge Stop. Reconnect to continue.".into()));
-                                                    return Ok(());
+                                                    return Ok(Some(AgentEvent::Error("Agent did not acknowledge Stop. Reconnect to continue.".into())));
                                                 }
                                             }
                                         }
                                     }
                                 };
+                                turn.send_replace(None);
                                 let Some(result) = result else { continue };
                                 let event = match result {
-                                    Ok(resp) => codex::prompt_result(resp),
+                                    Ok(resp) => {
+                                        // ACP distinguishes cumulative cost from context size.
+                                        // Context size alone is not billable token usage.
+                                        let cost_usd = (*costs.borrow()).map(|cost| {
+                                            let delta = (cost - last_cost).max(0.0);
+                                            last_cost = cost;
+                                            delta
+                                        });
+                                        if resp.usage.is_some() || cost_usd.is_some() {
+                                            let _ = ev_tx.send(AgentEvent::Usage {
+                                                input_tokens: resp.usage.as_ref().map_or(0, |u| u.input_tokens),
+                                                output_tokens: resp.usage.as_ref().map_or(0, |u| u.output_tokens),
+                                                cost_usd,
+                                            });
+                                        }
+                                        let failure = failures.borrow().clone();
+                                        failure.map(AgentEvent::Error).unwrap_or_else(|| codex::prompt_result(resp))
+                                    }
                                     Err(err) => AgentEvent::Error(codex::message(&format!("Prompt failed: {err}"))),
                                 };
-                                let _ = ev_tx.send(event);
+                                let _ = ev_tx.send(match event {
+                                    AgentEvent::Error(error) => AgentEvent::Error(transport_diagnostic(&error, &mcp_url)),
+                                    other => other,
+                                });
                             }
                             SessionCommand::Cancel => {}
-                            SessionCommand::Shutdown => {
-                                break;
-                            }
                         }
                     }
 
-                    Ok(())
+                    Ok(None)
                 }
-            })
-            .await;
+            });
 
-        if let Err(err) = run_result {
-            let _ = ev_tx.send(AgentEvent::Error(format!(
-                "{} session error: {err}",
-                kind.display_name()
-            )));
+        // The deadline applies to handshake and restoring settings only.
+        // Longer prompts and waits for explicit user consent stay supported.
+        let session = async {
+            tokio::pin!(connect);
+            let result = tokio::select! {
+                result = &mut connect => result,
+                ready = tokio::time::timeout(std::time::Duration::from_secs(90), ready_rx) => {
+                    if ready.is_err() {
+                        let _ = ev_tx.send(AgentEvent::Error("Agent connection timed out. Check the adapter and try again.".into()));
+                        return;
+                    }
+                    connect.await
+                }
+            };
+            let terminal = result.unwrap_or_else(|err| {
+                let message = transport_diagnostic(&err.to_string(), &endpoint_for_errors);
+                Some(AgentEvent::Error(format!("{} session error: {message}", kind.display_name())))
+            });
+            if let Some(event) = terminal {
+                let _ = ev_tx.send(event);
+            }
+        };
+
+        #[cfg(not(windows))]
+        session.await;
+        #[cfg(windows)]
+        tokio::select! {
+            _ = session => {},
+            message = process.exit(&config, &endpoint_for_errors) => {
+                let _ = ev_tx.send(AgentEvent::Error(format!("{} {message}", kind.display_name())));
+            }
         }
-        let _ = ev_tx.send(AgentEvent::Disconnected);
     });
 
     Ok((handle, ev_rx))
@@ -957,6 +1158,7 @@ fn parse_claude_stream_event(
             }
         }
         Some("result") => {
+            usage::report(ev_tx, &val["usage"], val["total_cost_usd"].as_f64());
             if val.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
                 if let Some(err) = val.get("result").and_then(|v| v.as_str()) {
                     let _ = ev_tx.send(AgentEvent::Error(err.to_string()));
@@ -982,16 +1184,10 @@ fn spawn_codex_cli_session(
     preferences: AgentPreferences,
 ) -> Result<(AgentSessionHandle, mpsc::UnboundedReceiver<AgentEvent>)> {
     let bin = codex::binary().context("Could not find 'codex' in PATH")?;
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
+    let (handle, mut cmd_rx) = AgentSessionHandle::new(AgentKind::OpenAiCodex, false);
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
 
-    let handle = AgentSessionHandle {
-        fixed_endpoint: false,
-        kind: AgentKind::OpenAiCodex,
-        cmd_tx,
-    };
-
-    tokio::spawn(async move {
+    handle.run(ev_tx.clone(), async move {
         let mut selectors: Vec<_> = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             codex::models(&bin, &cwd),
@@ -1003,9 +1199,11 @@ fn spawn_codex_cli_session(
         .collect();
         match codex::restore_model(&mut selectors, &preferences) {
             Err(error) => {
-                let _ = ev_tx.send(AgentEvent::Error(format!(
-                    "{error} Check the Codex settings before sending."
-                )));
+                let _ = ev_tx.send(AgentEvent::SettingsRejected {
+                    message: format!("{error} Check the Codex settings before sending."),
+                    selectors,
+                });
+                return;
             }
             Ok(()) if selectors.is_empty() => {
                 let _ = ev_tx.send(AgentEvent::Warning(
@@ -1028,7 +1226,8 @@ fn spawn_codex_cli_session(
 
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Prompt { text, hub } => {
+                SessionCommand::Prompt { text, hub, events } => {
+                    let ev_tx = events.as_ref().unwrap_or(&ev_tx);
                     let mcp_endpoint_url = hub.as_ref().map(|h| h.endpoint_url()).unwrap_or(&mcp_endpoint_url);
                     if let Some(error) = codex::invalid_model(&selectors) {
                         let _ = ev_tx.send(AgentEvent::Error(error));
@@ -1058,12 +1257,11 @@ fn spawn_codex_cli_session(
                     let mut command = make_tokio_command(&bin, &args);
                     command
                         .current_dir(&cwd)
-                        .kill_on_drop(true)
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped());
 
-                    let mut child = match command.spawn() {
+                    let (mut child, _job) = match process::spawn(&mut command) {
                         Ok(c) => c,
                         Err(err) => {
                             let _ = ev_tx
@@ -1072,6 +1270,7 @@ fn spawn_codex_cli_session(
                         }
                     };
 
+                    let diagnostics = process::Diagnostics::drain(child.stderr.take());
                     // Keep browser-controlled text out of argv and Windows command interpreters.
                     if let Some(mut stdin) = child.stdin.take() {
                         use tokio::io::AsyncWriteExt;
@@ -1082,21 +1281,6 @@ fn spawn_codex_cli_session(
                         }
                     }
                     let stdout = child.stdout.take();
-                    let stderr = child.stderr.take();
-                    let stderr_task = tokio::spawn(async move {
-                        let mut buf = String::new();
-                        if let Some(se) = stderr {
-                            let mut reader = BufReader::new(se).lines();
-                            while let Ok(Some(line)) = reader.next_line().await {
-                                if !buf.is_empty() {
-                                    buf.push('\n');
-                                }
-                                buf.push_str(&line);
-                            }
-                        }
-                        buf
-                    });
-
                     let mut turn = CodexTurn::default();
                     let mut cancelled = false;
 
@@ -1110,7 +1294,7 @@ fn spawn_codex_cli_session(
                                             if let Ok(val) = serde_json::from_str::<Value>(&line) {
                                                 parse_codex_jsonl_event(
                                                     &val,
-                                                    &ev_tx,
+                                                    ev_tx,
                                                     &mut thread_id,
                                                     &mut turn,
                                                 );
@@ -1131,9 +1315,8 @@ fn spawn_codex_cli_session(
                                             let _ = child.kill().await;
                                             break;
                                         }
-                                        Some(SessionCommand::Shutdown) | None => {
+                                        None => {
                                             let _ = child.kill().await;
-                                            let _ = ev_tx.send(AgentEvent::Disconnected);
                                             return;
                                         }
                                         Some(SessionCommand::Prompt { .. })
@@ -1146,14 +1329,18 @@ fn spawn_codex_cli_session(
                     }
 
                     let status = child.wait().await;
-                    let stderr_text = stderr_task.await.unwrap_or_default();
+                    let stderr_text = diagnostics.text();
 
                     if cancelled {
                         let _ = ev_tx.send(AgentEvent::TurnCompleted {
                             stop_reason: "Cancelled".to_string(),
                         });
                     } else {
-                        let _ = ev_tx.send(turn.finish(status.map(|s| s.success()), &stderr_text));
+                        let event = turn.finish(status.map(|s| s.success()), &stderr_text);
+                        let _ = ev_tx.send(match event {
+                            AgentEvent::Error(error) => AgentEvent::Error(transport_diagnostic(&error, mcp_endpoint_url)),
+                            other => other,
+                        });
                     }
                 }
                 SessionCommand::SetConfigOption {
@@ -1168,11 +1355,8 @@ fn spawn_codex_cli_session(
                     }
                 }
                 SessionCommand::Cancel | SessionCommand::SetMode { .. } => {}
-                SessionCommand::Shutdown => break,
             }
         }
-
-        let _ = ev_tx.send(AgentEvent::Disconnected);
     });
 
     Ok((handle, ev_rx))
@@ -1268,7 +1452,12 @@ fn parse_codex_jsonl_event(
                 }
             }
         }
-        Some("turn.completed") => turn.completed = true,
+        Some("turn.completed") => {
+            if !turn.completed {
+                usage::report(ev_tx, &val["usage"], val["total_cost_usd"].as_f64());
+                turn.completed = true;
+            }
+        }
         Some("turn.failed") => {
             turn.failure = Some(
                 val.pointer("/error/message")
@@ -1294,7 +1483,7 @@ fn make_tokio_command(resolved: &PathBuf, args: &[String]) -> Command {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let mut cmd = if cfg!(windows) && (ext == "cmd" || ext == "bat") {
+    if cfg!(windows) && (ext == "cmd" || ext == "bat") {
         let mut c = Command::new("cmd.exe");
         c.arg("/C").arg(resolved).args(args);
         c
@@ -1302,15 +1491,46 @@ fn make_tokio_command(resolved: &PathBuf, args: &[String]) -> Command {
         let mut c = Command::new(resolved);
         c.args(args);
         c
-    };
-
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
     }
+}
 
-    cmd
+// The CLI can emit a quota banner followed by a normal ACP EndTurn.
+// Match only its standalone notification, never discussions of quotas.
+fn antigravity_quota(text: &str) -> bool {
+    let message = text.trim();
+    message.starts_with(
+        "⚠ Individual quota reached. Please upgrade your subscription to increase your limits.",
+    ) && !message.contains('\n')
+}
+
+/// Some Copilot ACP versions send their own diagnostic as a message
+/// chunk and then return EndTurn. Keep ordinary replies and quotes intact.
+fn copilot_message(
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    failure: &watch::Sender<Option<String>>,
+    text: String,
+) {
+    const WARNING: &str = "Warning: Connected Connectors could not be loaded; existing local and self-hosted MCP servers remain available.";
+    let mut body = text.as_str();
+    if let Some(rest) = body.strip_prefix(WARNING) {
+        let _ = tx.send(AgentEvent::Warning(WARNING.into()));
+        body = rest.trim_start();
+        if body.is_empty() {
+            return;
+        }
+    }
+    if body.starts_with("Error: You have no quota") {
+        failure.send_replace(Some(
+            "Copilot has no quota available. Check your Copilot plan or choose another provider."
+                .into(),
+        ));
+    } else if let Some(error) = body.strip_prefix("Error: Execution failed: ") {
+        failure.send_replace(Some(format!(
+            "Copilot could not complete the request. {error}"
+        )));
+    } else {
+        let _ = tx.send(AgentEvent::TextDelta(body.to_owned()));
+    }
 }
 
 fn forward_session_update(tx: &mpsc::UnboundedSender<AgentEvent>, update: SessionUpdate) {
@@ -1433,6 +1653,13 @@ fn provider_diagnostic(text: &str, key: Option<&str>) -> String {
     safe.trim().chars().take(512).collect()
 }
 
+/// HTTP and the stdio bridge carry the same random capability on different
+/// ports. Strip the token even if an adapter only echoes the path or key.
+fn transport_diagnostic(text: &str, endpoint: &str) -> String {
+    let token = endpoint.split_once("/mcp/").map(|(_, token)| token);
+    provider_diagnostic(text, token)
+}
+
 fn provider_http_error(provider: &str, status: reqwest::StatusCode, body: &[u8], key: Option<&str>) -> String {
     let title = format!("{provider} HTTP {status}");
     if matches!(status.as_u16(), 401 | 403) {
@@ -1454,31 +1681,44 @@ fn provider_http_error(provider: &str, status: reqwest::StatusCode, body: &[u8],
 }
 
 /// Keep Stop responsive both while connecting and while a provider streams a body.
-async fn direct_response(request: reqwest::RequestBuilder, key: Option<&str>) -> Result<Value, String> {
-    let mut resp = request.send().await
+async fn direct_response(
+    request: reqwest::RequestBuilder,
+    key: Option<&str>,
+    events: &mpsc::UnboundedSender<AgentEvent>,
+) -> Result<Value, String> {
+    let mut resp = request
+        .send()
+        .await
         .map_err(|e| format!("Direct API request failed: {}", e.without_url()))?;
     let status = resp.status();
     if !status.is_success() {
         let mut bytes = Vec::new();
         if !matches!(status.as_u16(), 401 | 403) {
             while let Ok(Some(chunk)) = resp.chunk().await {
-                if bytes.len() + chunk.len() > 16 * 1024 { break; }
+                if bytes.len() + chunk.len() > 16 * 1024 {
+                    break;
+                }
                 bytes.extend_from_slice(&chunk);
             }
         }
         return Err(provider_http_error("Direct API", status, &bytes, key));
     }
-    let raw = resp.text().await
+    let raw = resp
+        .text()
+        .await
         .map_err(|e| format!("Direct API response failed: {}", e.without_url()))?;
-    let parsed: Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("Invalid JSON from Direct API: {e}"))?;
+    let parsed: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON from Direct API: {e}"))?;
+    usage::report(events, &parsed["usage"], parsed["total_cost_usd"].as_f64());
     let message = &parsed["choices"][0]["message"];
     if !message.is_object() {
         return Err("Direct API response missing choices[0].message".into());
     }
     let calls = message["tool_calls"].as_array();
     if calls.is_none_or(Vec::is_empty)
-        && message["content"].as_str().is_none_or(|s| s.trim().is_empty())
+        && message["content"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
     {
         return Err("Direct API returned an empty answer. Check the model and try again.".into());
     }
@@ -1510,16 +1750,10 @@ fn spawn_direct_api_session(
         anyhow::bail!("Direct API Model cannot be empty");
     }
 
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
+    let (handle, mut cmd_rx) = AgentSessionHandle::new(AgentKind::DirectApi, false);
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
 
-    let handle = AgentSessionHandle {
-        fixed_endpoint: false,
-        kind: AgentKind::DirectApi,
-        cmd_tx,
-    };
-
-    tokio::spawn(async move {
+    handle.run(ev_tx.clone(), async move {
         let client = match reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(90))
@@ -1528,7 +1762,6 @@ fn spawn_direct_api_session(
             Ok(c) => c,
             Err(err) => {
                 let _ = ev_tx.send(AgentEvent::Error(format!("HTTP client error: {err}")));
-                let _ = ev_tx.send(AgentEvent::Disconnected);
                 return;
             }
         };
@@ -1555,7 +1788,8 @@ fn spawn_direct_api_session(
 
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                SessionCommand::Prompt { text, hub } => {
+                SessionCommand::Prompt { text, hub, events } => {
+                    let ev_tx = events.as_ref().unwrap_or(&ev_tx);
                     let mcp_hub = hub.as_ref().unwrap_or(&mcp_hub);
                     let turn_start = messages.len();
                     messages.push(serde_json::json!({
@@ -1595,7 +1829,7 @@ fn spawn_direct_api_session(
                             req = req.bearer_auth(key);
                         }
 
-                        let response = direct_response(req, api_key.as_deref());
+                        let response = direct_response(req, api_key.as_deref(), ev_tx);
                         tokio::pin!(response);
                         let msg = loop {
                             tokio::select! {
@@ -1605,10 +1839,7 @@ fn spawn_direct_api_session(
                                         cancelled = true;
                                         break 'steps;
                                     }
-                                    Some(SessionCommand::Shutdown) | None => {
-                                        let _ = ev_tx.send(AgentEvent::Disconnected);
-                                        return;
-                                    }
+                                    None => return,
                                     Some(_) => {}
                                 },
                                 result = &mut response => match result {
@@ -1697,10 +1928,7 @@ fn spawn_direct_api_session(
                                     biased;
                                     maybe_cmd = cmd_rx.recv() => match maybe_cmd {
                                         Some(SessionCommand::Cancel) => break None,
-                                        Some(SessionCommand::Shutdown) | None => {
-                                            let _ = ev_tx.send(AgentEvent::Disconnected);
-                                            return;
-                                        }
+                                        None => return,
                                         Some(SessionCommand::Prompt { .. })
                                         | Some(SessionCommand::SetMode { .. })
                                         | Some(SessionCommand::SetConfigOption { .. }) => {}
@@ -1752,11 +1980,8 @@ fn spawn_direct_api_session(
                 SessionCommand::Cancel
                 | SessionCommand::SetMode { .. }
                 | SessionCommand::SetConfigOption { .. } => {}
-                SessionCommand::Shutdown => break,
             }
         }
-
-        let _ = ev_tx.send(AgentEvent::Disconnected);
     });
 
     Ok((handle, ev_rx))
@@ -1964,6 +2189,10 @@ mod tests {
         let short = provider_diagnostic(&long, Some(key));
         assert_eq!(short.len(), 512);
         assert!(!short.ends_with("te"));
+
+        let endpoint = "http://127.0.0.1:9000/mcp/turn-key";
+        let stderr = format!("Could not open {endpoint} or 127.0.0.1:9001/turn-key");
+        assert!(!transport_diagnostic(&stderr, endpoint).contains("turn-key"));
     }
 
     #[tokio::test]
@@ -2117,6 +2346,47 @@ mod tests {
         assert!(!DirectApiConfig::same_origin("http://localhost:1", "http://localhost:2"));
         let custom = DirectApiConfig { base_url: "http://localhost:1".into(), api_key: "explicit".into(), ..Default::default() };
         assert_eq!(custom.effective_api_key().as_deref(), Some("explicit"));
+    }
+
+    #[test]
+    fn antigravity_quota_banner_is_a_failure_even_with_a_normal_end_turn() {
+        let banner = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 11h40m51s.";
+        assert!(antigravity_quota(&format!("\n{banner}\n")));
+        assert!(!antigravity_quota(&format!("The warning was {banner}")));
+        assert!(!antigravity_quota(&format!(
+            "{banner}\nThis is just an example."
+        )));
+        assert!(!antigravity_quota("Individual quota reached"));
+    }
+
+    #[test]
+    fn copilot_error_chunks_override_success_without_treating_normal_quotes_as_failures() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (failure, state) = watch::channel(None);
+        copilot_message(
+            &tx,
+            &failure,
+            "The log says Error: Execution failed: Example".into(),
+        );
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::TextDelta(_))));
+        assert!(state.borrow().is_none());
+        copilot_message(&tx, &failure, "Warning: Connected Connectors could not be loaded; existing local and self-hosted MCP servers remain available.Error: Execution failed: Model is unavailable.".into());
+        assert!(matches!(rx.try_recv(), Ok(AgentEvent::Warning(_))));
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .contains("Model is unavailable")
+        );
+        copilot_message(
+            &tx,
+            &failure,
+            "Error: You have no quota (Request ID: omitted)".into(),
+        );
+        assert!(state.borrow().as_ref().unwrap().contains("no quota"));
+        assert!(!state.borrow().as_ref().unwrap().contains("Request ID"));
     }
 
     #[test]

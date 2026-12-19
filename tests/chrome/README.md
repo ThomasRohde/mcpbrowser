@@ -28,7 +28,7 @@ python tests/chrome/native.py --agent --bar 11
 
 - `native.py` creates a new run under `reports\chrome\native-*`, verifies the Ternlet window belongs to the launched PID and targets it with Win32 messages. It leaves the profile and logs for inspection. Pass `--exe target/debug/ternlet.exe` to use a local debug build.
 - The bar count excludes one extra off-bar favorite when the count is nonzero. Checks cover title search, Escape during drag, reorder, the star, editing by stable ID, switching bar membership by keyboard, middle-closing an inactive page, and a real second launch. This suite checks persistence for each size. Use the resize and End checks below to inspect the overflow list itself.
-- `--agent` uses `agent.mjs` as a scripted local Direct API provider. It waits during a tab move and switch. Ternlet performs two actual tool calls, and the fixture checks their replies for the working page, attached page and exclusion of another same-origin page. The script clicks Return and checks which tab became active. Only the provider’s replies are scripted.
+- `--agent` uses `agent.mjs` as a scripted local Direct API provider. It waits during a tab move and switch. The test cancels close requests for the attached and working pages. Ternlet performs two actual tool calls, and the fixture checks their replies for the working page, attached page and exclusion of another same-origin page. The test opens the unread result in **Agents** and verifies the selected tab and conversation.
 - Win32 messages exercise the real app and its GPUI controls. Cross-process drag transfer, system focus and WebView2 link handling require separate real input checks.
 
 ## Pointer and keyboard checks

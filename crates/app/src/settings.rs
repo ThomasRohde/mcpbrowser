@@ -196,6 +196,37 @@ impl DockLayout {
     }
 }
 
+/// Shared policy. Individual tabs retain their provider and model selections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ParallelAgents {
+    pub max_running: usize,
+    pub idle_minutes: u64,
+    pub notify_completion: bool,
+    pub notify_attention: bool,
+}
+
+impl Default for ParallelAgents {
+    fn default() -> Self {
+        Self {
+            max_running: 3,
+            idle_minutes: 15,
+            notify_completion: true,
+            notify_attention: true,
+        }
+    }
+}
+
+impl ParallelAgents {
+    pub fn limit(self) -> usize {
+        self.max_running.clamp(1, 8)
+    }
+
+    pub fn idle_timeout(self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.idle_minutes.clamp(1, 120) * 60)
+    }
+}
+
 /// Persistent user settings & origin-scoped permission memory stored in `%LOCALAPPDATA%\Ternlet\Profiles\<profile>\settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -243,11 +274,19 @@ pub struct AppSettings {
     pub denied_origins: BTreeSet<String>,
     #[serde(default = "default_agent_kind")]
     pub selected_agent: AgentKind,
+    #[serde(default)]
+    pub parallel_agents: ParallelAgents,
     /// Menus and last confirmed choices for this profile, never permissions or modes.
     #[serde(default, deserialize_with = "load_pickers", skip_serializing_if = "HashMap::is_empty")]
     agent_pickers: HashMap<AgentKind, AgentPreferences>,
     #[serde(default)]
     pub custom_agent: CustomAgentProfile,
+    /// Opaque profile revisions let restored chats detect a changed recipient
+    /// without writing URLs, commands, arguments or credentials into chats.
+    #[serde(default = "uuid::Uuid::new_v4")]
+    pub custom_generation: uuid::Uuid,
+    #[serde(default = "uuid::Uuid::new_v4")]
+    pub direct_generation: uuid::Uuid,
     #[serde(default)]
     pub direct_api: DirectApiConfig,
     /// Model and Effort picker values for the Claude Code CLI agent.
@@ -416,8 +455,11 @@ impl Default for AppSettings {
             approved_origins: BTreeSet::new(),
             denied_origins: BTreeSet::new(),
             selected_agent: default_agent_kind(),
+            parallel_agents: ParallelAgents::default(),
             agent_pickers: HashMap::new(),
             custom_agent: CustomAgentProfile::default(),
+            direct_generation: uuid::Uuid::new_v4(),
+            custom_generation: uuid::Uuid::new_v4(),
             direct_api: DirectApiConfig::default(),
             claude_cli: ClaudeCliOptions::default(),
             auto_update: AutoUpdateConfig::default(),
@@ -428,20 +470,33 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    #[cfg(test)]
     pub fn cached_agent_selectors(&self) -> Vec<SessionSelector> {
-        if self.selected_agent.uses_claude_cli() {
+        self.selectors_for(self.selected_agent)
+    }
+
+    pub fn selectors_for(&self, kind: AgentKind) -> Vec<SessionSelector> {
+        if kind.uses_claude_cli() {
             return self.claude_cli.selectors();
         }
         self.agent_pickers
-            .get(&self.selected_agent)
+            .get(&kind)
             .map(AgentPreferences::selectors)
             .unwrap_or_default()
     }
 
     /// Record only validated menu choices, and avoid rewriting settings on
     /// every notification from an adapter.
+    #[cfg(test)]
     pub fn remember_agent_selectors(&mut self, selectors: &[SessionSelector]) -> bool {
-        let kind = self.selected_agent;
+        self.remember_selectors_for(self.selected_agent, selectors)
+    }
+
+    pub fn remember_selectors_for(
+        &mut self,
+        kind: AgentKind,
+        selectors: &[SessionSelector],
+    ) -> bool {
         if kind == AgentKind::DirectApi {
             return false;
         }
@@ -472,10 +527,19 @@ impl AppSettings {
     pub fn set_custom_agent(&mut self, profile: CustomAgentProfile) -> bool {
         let changed = !self.matches_custom_agent(&profile);
         if changed {
+            self.custom_generation = uuid::Uuid::new_v4();
             self.agent_pickers.remove(&AgentKind::CustomAcp);
         }
         self.custom_agent = profile;
         changed
+    }
+
+    pub fn set_direct_api(&mut self, config: DirectApiConfig) {
+        if self.direct_api.base_url != config.base_url || self.direct_api.api_key != config.api_key
+        {
+            self.direct_generation = uuid::Uuid::new_v4();
+        }
+        self.direct_api = config;
     }
 
     pub fn default_path() -> PathBuf {

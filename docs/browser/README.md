@@ -55,6 +55,8 @@ Select the icon at the left of the address to inspect the **current page**, even
 
 Click the tab count or press **Ctrl+Shift+A**. Type part of a title or site. A second occurrence of the same regular URL gets a **Duplicate** label. The active tab, pins, audio and agent activity have separate indicators. Use **↑/↓** to select and **Enter** to switch. Use the row menu for the same commands as the strip. **Ctrl+H** in the finder switches between open and recently closed tabs.
 
+Open **Agents** or press **Ctrl+Shift+K** to review work across tabs. Moving a tab keeps its conversation, draft and pending reviews together. Duplicating it opens a fresh conversation beside the original. Bulk close skips tabs with running or queued work and the tabs attached to those tasks. See the [Parallel Agents guide](../agent-tasks.md).
+
 ![Finding two matching pages among fifty tabs](images/find-tabs.png)
 
 - Small pinned groups stay visible as ordinary tabs scroll. With many pins the whole strip can scroll. Use the arrows, mouse wheel or finder. Drag toward a scrolling edge to reach a distant position. Pins and ordinary tabs stay in their own regions. Use the context menu to change regions.
@@ -80,6 +82,7 @@ Click the tab count or press **Ctrl+Shift+A**. Type part of a title or site. A s
 | Ctrl+Shift+Tab · Ctrl+PageUp | Previous tab |
 | Ctrl+1 through Ctrl+8 · Ctrl+9 | Tab by position · Last tab |
 | Ctrl+Shift+A · Ctrl+H inside the finder | Search tabs · Switch to or from recently closed |
+| Ctrl+Shift+K | Open the Agents overview |
 | ↑/↓ · PageUp/PageDown · Ctrl+Home/End in a list | Move by one, by several, or to either end |
 | Delete with an empty tab search · Shift+Delete with a query | Close the selected result |
 | Ctrl+Shift+T | Reopen the last closed regular page |

@@ -1,7 +1,7 @@
 //! A one-way copy. The web tab receives only a gesture challenge and a final
 //! acknowledgement. The private payload is consumed by one new controller in
 //! this BrowserApp (and therefore this profile), never by a URL or an MCP tool.
-use super::super::{AgentTask, BrowserApp, ChatEntry, TabId, TabState, Uuid};
+use super::super::{BrowserApp, ChatEntry, TabId, TabState, Uuid};
 use super::library::valid_doc;
 use gpui_kit::{Context, Window};
 use serde::Deserialize;
@@ -379,18 +379,18 @@ impl BrowserApp {
                 tab.ready = true;
                 tab.title = "Ternlet Canvas".into();
                 self.tabs.push(tab);
-                if self.agent_task.as_ref().and_then(AgentTask::id) == Some(source) {
-                    self.stop_agent_turn(window, cx);
+                // A gesture belongs to the source document, even if the user
+                // switched away before the recipient acknowledged the copy.
+                if self.agents.sessions.get(&source).is_some_and(|s| s.busy()) {
+                    self.stop_agent(source, window, cx);
                     self.push_chat_entry(
+                        source,
                         ChatEntry::Notice {
                             text: "The canvas opened in a new tab. I stopped the turn on the web original. Continue in the built-in editor.".into(),
                             is_error: false,
                         },
                         cx,
                     );
-                }
-                if self.last_work_tab == Some(source) {
-                    self.last_work_tab = None;
                 }
                 if self.active_tab_id == source {
                     self.switch_tab(id, window, cx);

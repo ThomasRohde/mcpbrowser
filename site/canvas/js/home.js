@@ -87,6 +87,7 @@ export function home(ui) {
       el("img",{src:"mark.svg",alt:"",width:48,height:48}),
       el("div",{},el("h2",{text:"Ternlet for Windows"}),
         el("p",{text:"With Ternlet v1.17.0 or later, open a web canvas in the built-in editor and connect it to your browser data."})),
+      ...(!native ? [el("a",{href:"../parallel-agents/"},"Parallel Agents")] : []),
       el("a",{href:"https://github.com/ThomasRohde/ternlet/releases/latest",target:"_blank",rel:"noopener noreferrer"},
         "Windows downloads",icon("expand",16))));
 }

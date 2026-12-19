@@ -18,7 +18,6 @@ pub(super) struct Strip {
     scrolling: bool,
     frozen: usize,
     step: f32,
-    completed: Option<TabId>,
 }
 
 #[derive(Clone, Copy)]
@@ -92,36 +91,31 @@ impl Strip {
 }
 
 impl BrowserApp {
-    pub(in crate::browser) fn agent_finished_on_tab(&mut self) {
-        self.chrome.strip.completed = self
-            .agent_task
-            .as_ref()
-            .and_then(AgentTask::id)
-            .filter(|&id| id != self.active_tab_id);
-    }
-
-    pub(in crate::browser) fn mark_tab_seen(&mut self, id: TabId) {
-        if self.chrome.strip.completed == Some(id) {
-            self.chrome.strip.completed = None;
-        }
-    }
-
     pub(super) fn tab_activity(&self, tab: &TabState) -> Option<&'static str> {
+        if let Some(state) = self.agent_activity(tab.id) {
+            return Some(match state {
+                Activity::Working => "Agent working",
+                Activity::Completed => "Agent finished · unread",
+                Activity::Approval => "Approval needed",
+                _ => state.label(),
+            });
+        }
         if tab.pending_hitl.is_some()
-            || self.pending_approvals.iter().any(|a| a.tab_id == tab.id)
             || self
-                .agent_task
-                .as_ref()
-                .and_then(|a| a.paused.as_ref())
-                .is_some_and(|s| s.id == tab.id)
+                .pending_approvals
+                .iter()
+                .any(|a| a.tab_id == tab.id && !a.action.is_abandoned())
         {
             Some("Approval needed")
         } else if self.working_on(tab.id) || tab.in_flight_call_id.is_some() {
-            Some("Agent working")
-        } else if self.chrome.strip.completed == Some(tab.id) && self.last_work_tab == Some(tab.id)
+            Some("In use by a tool or attached agent")
+        } else if !tab.is_inprivate
+            && self
+                .agents
+                .sessions
+                .get(&tab.id)
+                .is_some_and(|s| !s.entries.is_empty())
         {
-            Some("Agent finished")
-        } else if self.last_work_tab == Some(tab.id) {
             Some("Agent conversation")
         } else {
             None
@@ -329,6 +323,15 @@ impl BrowserApp {
         let audio = tab.is_muted || tab.is_playing_audio;
         let replace_icon = audio && (pinned || width < 142.);
         let activity = self.tab_activity(tab);
+        let indicator = self.agent_indicator(id, cx);
+        let (pin_indicator, regular_indicator) = if pinned {
+            (indicator, None)
+        } else {
+            (None, indicator)
+        };
+        let status_dot = activity.filter(|note| {
+            pin_indicator.is_none() && regular_indicator.is_none() && *note != "Agent conversation"
+        });
         let accent = if tab.is_inprivate {
             if self.settings.dark_mode {
                 rgb(0xc5acff).into()
@@ -462,26 +465,36 @@ impl BrowserApp {
                                 ),
                         )
                     })
-                    .when_some(activity, |d, note| {
-                        d.when(note != "Agent conversation", |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(-1.))
-                                    .right(px(-3.))
-                                    .size(px(8.))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(theme.background)
-                                    .bg(match note {
-                                        "Approval needed" => theme.warning,
-                                        "Agent working" => theme.primary,
-                                        _ => theme.success,
-                                    }),
-                            )
-                        })
+                    .when_some(pin_indicator, |d, icon| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom(px(-3.))
+                                .left(px(-9.))
+                                .rounded_full()
+                                .bg(theme.background)
+                                .child(icon),
+                        )
+                    })
+                    .when_some(status_dot, |d, note| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom(px(-1.))
+                                .right(px(-3.))
+                                .size(px(8.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.background)
+                                .bg(if note == "Approval needed" {
+                                    theme.warning
+                                } else {
+                                    theme.primary
+                                }),
+                        )
                     }),
             )
+            .children(regular_indicator)
             .when(!pinned, |d| {
                 d.child(
                     div()

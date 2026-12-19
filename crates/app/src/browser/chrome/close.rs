@@ -11,18 +11,21 @@ pub(super) enum Scope {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Candidate {
     id: TabId,
     document: u64,
     epoch: Uuid,
     pinned: bool,
     agent: bool,
+    // A close decision cannot authorize interruption of a replacement task.
+    // Include explicit attachments as well as the owning session.
+    turns: Vec<Uuid>,
     download: bool,
     private: bool,
 }
 impl Candidate {
-    fn busy(self) -> bool {
+    fn busy(&self) -> bool {
         self.agent || self.download
     }
 }
@@ -86,32 +89,49 @@ impl BrowserApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.chrome.closing.waiting.is_some_and(|t| t.id == id) && self.active_tab_id != id {
+        if self
+            .chrome
+            .closing
+            .waiting
+            .as_ref()
+            .is_some_and(|t| t.id == id)
+            && self.active_tab_id != id
+        {
             self.chrome.closing.resume = Some(self.active_tab_id);
             self.switch_tab(id, window, cx);
         }
     }
 
+    fn turns_for_tab(&self, id: TabId) -> impl Iterator<Item = Uuid> + '_ {
+        self.agents
+            .sessions
+            .iter()
+            .filter_map(move |(&owner, session)| {
+                let task = session.task.as_ref()?;
+                (owner == id || task.targets.attached.iter().any(|s| s.id == id))
+                    .then_some(task.turn)
+            })
+    }
+
     pub(super) fn working_on(&self, id: TabId) -> bool {
-        self.agent_task.as_ref().is_some_and(|task| {
-            task.id() == Some(id)
-                || task.targets.attached.iter().any(|s| s.id == id)
-                || task.authorized.as_ref().is_some_and(|s| s.id == id)
-        })
+        self.turns_for_tab(id).next().is_some()
     }
 
     fn close_candidate(&self, tab: &TabState) -> Candidate {
         let id = tab.id;
+        let mut turns: Vec<_> = self.turns_for_tab(id).collect();
+        turns.sort_unstable();
         Candidate {
             id,
             document: tab.evidence.document,
             epoch: tab.binding_epoch,
             pinned: tab.pinned,
             private: tab.is_inprivate,
-            agent: self.working_on(id)
+            agent: !turns.is_empty()
                 || tab.pending_hitl.is_some()
                 || tab.in_flight_call_id.is_some()
                 || self.pending_approvals.iter().any(|a| a.tab_id == id),
+            turns,
             download: self
                 .downloads
                 .iter()
@@ -119,11 +139,11 @@ impl BrowserApp {
         }
     }
 
-    fn unchanged(&self, target: Candidate) -> bool {
+    fn unchanged(&self, target: &Candidate) -> bool {
         self.tabs
             .iter()
             .find(|t| t.id == target.id)
-            .is_some_and(|t| self.close_candidate(t) == target)
+            .is_some_and(|t| &self.close_candidate(t) == target)
     }
 
     fn plan_close(&self, id: TabId, scope: Scope) -> Option<ClosePrompt> {
@@ -199,7 +219,7 @@ impl BrowserApp {
 
     fn start_closing(&mut self, plan: ClosePrompt, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tabs.iter().any(|t| t.id == plan.anchor)
-            || plan.items.iter().any(|&item| !self.unchanged(item))
+            || plan.items.iter().any(|item| !self.unchanged(item))
         {
             self.set_status_toast("Tabs changed. Review them before closing.", false, cx);
             return;
@@ -227,7 +247,7 @@ impl BrowserApp {
     fn next_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Right-to-left disposal preserves original restore positions.
         while let Some(item) = self.chrome.closing.pending.pop() {
-            if !self.unchanged(item)
+            if !self.unchanged(&item)
                 || self
                     .chrome
                     .closing
@@ -252,7 +272,7 @@ impl BrowserApp {
                     return;
                 };
                 self.publish_closures(cx);
-                self.chrome.closing.waiting = Some(item);
+                self.chrome.closing.waiting = Some(item.clone());
                 cx.spawn_in(window, async move |this, cx| {
                     let timeout = cx
                         .background_executor()
@@ -262,7 +282,7 @@ impl BrowserApp {
                         _ = timeout => CloseDecision::Stay,
                     };
                     let _ = this.update_in(cx, |this, window, cx| {
-                        if this.chrome.closing.waiting != Some(item) {
+                        if this.chrome.closing.waiting.as_ref() != Some(&item) {
                             return;
                         }
                         this.chrome.closing.waiting = None;
@@ -270,7 +290,7 @@ impl BrowserApp {
                             this.unavailable(item, window, cx);
                             return;
                         }
-                        if outcome == CloseDecision::Stay || !this.unchanged(item) {
+                        if outcome == CloseDecision::Stay || !this.unchanged(&item) {
                             this.chrome.closing = Default::default();
                             this.set_status_toast("Tab kept open", false, cx);
                             return;
@@ -299,7 +319,7 @@ impl BrowserApp {
     fn unavailable(&mut self, item: Candidate, window: &mut Window, cx: &mut Context<Self>) {
         self.publish_closures(cx);
         self.chrome.closing = Default::default();
-        if !self.unchanged(item) {
+        if !self.unchanged(&item) {
             return;
         }
         self.prepare_panel(window, cx);
@@ -446,7 +466,29 @@ impl BrowserApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Scope, in_scope};
+    use super::{Candidate, Scope, TabId, Uuid, in_scope};
+
+    #[test]
+    fn a_close_confirmation_only_covers_the_exact_tasks_seen() {
+        let visible = Candidate {
+            id: TabId(4),
+            document: 2,
+            epoch: Uuid::new_v4(),
+            pinned: false,
+            agent: true,
+            turns: vec![Uuid::new_v4()],
+            download: false,
+            private: false,
+        };
+        assert!(visible.busy());
+        let mut current = visible.clone();
+        current.turns[0] = Uuid::new_v4();
+        assert_ne!(current, visible);
+        current.turns = visible.turns.clone();
+        current.turns.push(Uuid::new_v4());
+        assert_ne!(current, visible);
+    }
+
     #[test]
     fn context_scopes_always_use_the_clicked_anchor() {
         for (scope, expected) in [

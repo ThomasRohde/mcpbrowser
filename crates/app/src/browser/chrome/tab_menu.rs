@@ -33,7 +33,11 @@ impl BrowserApp {
         let private = tab.is_inprivate;
         let current = id == self.active_tab_id;
         let live = page && tab.webview_created && tab.creation_error.is_none();
-        let agent = self.working_on(id) || self.last_work_tab == Some(id);
+        let agent = self
+            .agents
+            .sessions
+            .get(&id)
+            .is_some_and(|s| s.busy() || !s.entries.is_empty());
         let favorite = self.is_url_bookmarked(&tab.url);
         let mut details = vec![action(10, "Site information", true)];
         if !private {

@@ -4,13 +4,13 @@
 
 # Ternlet
 
-**A Windows browser where you and your AI agent work on the same page.**
+**A Windows browser where you and your agents work together across tabs.**
 
 [Windows downloads](https://github.com/ThomasRohde/ternlet/releases/latest) · [Try Ternlet Canvas](https://thomasrohde.github.io/ternlet/) · [WebMCP](https://webmachinelearning.github.io/webmcp/)
 
 Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** (reusing the system Evergreen runtime — no bundled Chromium).
 
-[![Version 1.18.0](https://img.shields.io/badge/Version-1.18.0-22C55E)](#windows-installer--release)
+[![Version 1.19.0](https://img.shields.io/badge/Version-1.19.0-22C55E)](#windows-installer--release)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white)](#windows-installer--release)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white)](#building-from-source)
 [![GPUI + gpui-kit](https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit%201.0-3B82F6)](#architecture)
@@ -19,11 +19,23 @@ Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** 
 
 <br />
 
-<img src="docs/screenshots/hero-dark.png" alt="Ternlet Dark Theme showing the native New Tab Start Page and embedded AI Agent sidebar" width="100%" />
+**New in v1.19.0 · Parallel Agents** · [Take the tour](https://thomasrohde.github.io/ternlet/parallel-agents/) · [How it works](docs/agent-tasks.md)
+
+<img src="site/parallel-agents/reviews.png" alt="Two agents waiting for separate tool approvals and two more working while a fourth site stays open" width="100%" />
+
+<small>Ternlet for Windows with local sample sites and a simulated provider.</small>
 
 </div>
 
 ---
+
+## Parallel Agents
+
+Ask Codex to compare Saturday trains in one tab and Claude to check museum opening times in another. Let a third agent propose an itinerary in Canvas. You can keep reading a harbor guide while they work.
+
+Open **Agents** in the toolbar or press **Ctrl+Shift+K**. Review a proposed action on its original tab, visit a result or stop an individual task. A separate confirmation protects **Stop all agents**. Every tab keeps its own draft and conversation, including two copies of the same website.
+
+[See the queue](site/parallel-agents/queue.png) · [See restored conversations](site/parallel-agents/restart.png) · [Permissions and recovery](docs/agent-tasks.md)
 
 ## Why Ternlet?
 
@@ -121,7 +133,7 @@ The website is static and needs no account or build. Documents, revisions, snaps
 
 ### Universal AI Browsing & Embedded Multi-Agent Workspace (`agent-host` + `mcp-hub`)
 
-Each browser profile remembers the last agent you used and keeps its model and effort choices separately for each agent. You can pick from the saved menu while offline. For a new agent, open the model menu in the composer and choose **Connect to load models**. You can also choose **Refresh models** to update a saved menu. Neither action sends a chat message.
+Choose the default provider for new chats under **Settings → Parallel Agents**. Each regular tab keeps its own provider and available model and reasoning choices. The profile also keeps a menu of choices for each provider. You can pick from the saved menu while offline. For a new agent, open the model menu in the composer and choose **Connect to load models**. You can also choose **Refresh models** to update a saved menu. Neither action sends a chat message.
 
 When you start a chat, Ternlet checks the saved model against the agent’s current options, then checks the available effort levels for that model. If the agent rejects a choice, your message stays unsent so you can review the new options and retry. The cache excludes permission settings and session modes. The available controls depend on the agent.
 
@@ -141,13 +153,12 @@ Direct API reads `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY` only
 - **Multi-tab context and saved chats.** Attach tabs from the composer `+` menu. The agent can read attached tabs without selecting them. Reopening a saved chat restores the transcript and starts a fresh agent session on the next prompt. Include any earlier details the agent will need.
 - **Human-in-the-Loop (HITL) Safety & Origin Memory:** Mutating WebMCP tools show inline approval cards (**Allow Once**, **Always Allow Origin**, **Deny**, **Block Origin**) persisted per profile, with optional auto-approval for `readOnlyHint: true` tools.
 
-### Browse while the agent works
+### Browse while your agents work
 
-Send a prompt on one tab, then keep browsing in another. **Working on** in the agent panel and a dot on the tab identify the working page. Click the label to visit it, including after the turn finishes. **Page tools** stays on the page you are viewing. Each new prompt starts on the tab you are viewing when you send it.
-
-- **Active Tab Only** keeps the agent on the original tab plus tabs you explicitly attached when sending. **All Tabs (Namespaced)** also allows explicit requests to other regular tabs. External MCP clients still follow the visible tab. InPrivate tabs stay hidden.
-- Check the destination on each approval. Tools and site skills go to that site's scope, even when you approve from another tab. A reload refreshes the available tools. Changing origin or moving between scopes such as Google Docs and Sheets pauses browser access until you choose **Continue** or **Stop**.
-- Closing the working tab stops the task. **Retry** uses the original tab if it is still available in the same scope. After a restart, review the prompt before resending. Site dialogs may require you to visit the working tab yourself.
+- **Settings → Parallel Agents** starts with three simultaneous tasks. Pick one to eight, set the idle timeout and choose when to receive notifications. Extra prompts wait in order. A task waiting for review normally frees a slot, then rejoins the queue after you answer.
+- **Active Tab Only** gives the agent its original regular tab plus tabs you explicitly attach. **All Tabs (Namespaced)** also allows explicit requests to other regular tabs. External MCP clients follow the visible tab. InPrivate pages stay hidden.
+- **Review** opens the requesting conversation. Check the target site on the card, especially for attachments. Changing site scope pauses access until you choose whether to continue. Confirming a new destination grants no tool approval.
+- **Restore previous tabs on startup** brings back conversations, drafts and interrupted status. Review the current page before retrying. No request or approval runs automatically.
 
 See [browser task isolation](docs/agent-tasks.md) for provider behavior, lifecycle and security details.
 
@@ -215,6 +226,7 @@ Browser shortcuts work in the native window and when focus is inside a WebView2 
 | `Ctrl+J` | Toggle Downloads bar |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom In / Zoom Out / Reset Zoom |
 | `Ctrl+I` | Focus Agent Chat composer |
+| `Ctrl+Shift+K` | Open Agents. Use ↑ and ↓ to choose a task, Enter to visit and Esc to dismiss. |
 | `Ctrl+Shift+I` | Open the Page tools drawer (WebMCP Tools Inspector) |
 | `Ctrl+B` | Toggle AI side panel |
 | `F12` | Open Edge DevTools |
@@ -232,6 +244,7 @@ flowchart LR
         WV["webview-host\n(Edge WebView2 COM, SSO, Cookies,\nFavicons, Audio, Downloads, CDP)"]
         EDGE["edge-import\n(Edge Bookmarks, History, DPAPI v10,\nJSON & cookies.txt)"]
         HUB["mcp-hub\n(rmcp HTTP, --mcp-stdio-bridge,\n/handoff endpoint)"]
+        SESS["Per-tab sessions + FIFO queue"]
         AGT["agent-host\n(ACP / CLI / Direct API)"]
     end
 
@@ -249,7 +262,9 @@ flowchart LR
     WV <-->|"PostWebMessageAsJson /\nWebMessageReceived"| JS
     UI <--> HUB
     HUB <-->|"Streamable HTTP or\nstdio-bridge"| AGT
-    UI <--> AGT
+    UI <--> SESS
+    SESS <-->|"Owner + turn"| AGT
+    SESS <-->|"Private snapshots"| HUB
 ```
 
 ### Workspace Layout

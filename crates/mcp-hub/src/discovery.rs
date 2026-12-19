@@ -1,6 +1,6 @@
 //! Describe what the current tab exposes without treating an empty registry as
 //! evidence that a site lacks WebMCP. Page hints never grant access.
-use super::{BrowserSnapshot, SharedHubState};
+use super::{BrowserSnapshot, SharedHubState, TabExposurePolicy, active_tool_alias};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
@@ -97,6 +97,9 @@ pub(super) async fn page_info(shared: &SharedHubState, args: Value) -> Result<St
             } else {
                 snap.active_tab
             };
+            let namespaced = id == snap.active_tab
+                && (shared.agent.is_some()
+                    || snap.exposure_policy == TabExposurePolicy::AllTabsNamespaced);
             let targeted;
             let snap = if id != snap.active_tab {
                 let tab = snap
@@ -129,9 +132,16 @@ pub(super) async fn page_info(shared: &SharedHubState, args: Value) -> Result<St
             let exposed = explicit || snap.tabs.iter().any(|t| t.id == snap.active_tab);
             let pending = exposed
                 && ((wait.wait_for_ready && snap.discovery.loading)
-                    || tool.is_some_and(|name| !snap.active_tools.iter().any(|t| t.name == name)));
+                    || tool.is_some_and(|name| {
+                        !snap.active_tools.iter().any(|t| {
+                            active_tool_alias(snap, &t.name, namespaced)
+                                .as_deref()
+                                .unwrap_or(&t.name)
+                                == name
+                        })
+                    }));
             if !pending || Instant::now() >= deadline {
-                Some(describe(snap, exposed, pending))
+                Some(describe(snap, exposed, pending, namespaced))
             } else {
                 None
             }
@@ -143,7 +153,7 @@ pub(super) async fn page_info(shared: &SharedHubState, args: Value) -> Result<St
     }
 }
 
-fn describe(snap: &BrowserSnapshot, exposed: bool, timed_out: bool) -> Value {
+fn describe(snap: &BrowserSnapshot, exposed: bool, timed_out: bool, namespaced: bool) -> Value {
     let (tools, discovery) = if exposed {
         (snap.active_tools.as_slice(), snap.discovery)
     } else {
@@ -172,7 +182,8 @@ fn describe(snap: &BrowserSnapshot, exposed: bool, timed_out: bool) -> Value {
         "nativeToolCount": discovery.native_count,
         "toolHint": discovery.guidance(custom),
         "webmcpTools": tools.iter().map(|t| json!({
-            "name": t.name, "description": t.description, "source": t.source,
+            "name": active_tool_alias(snap, &t.name, namespaced).as_deref().unwrap_or(&t.name),
+            "description": t.description, "source": t.source,
             "isCustom": t.source.is_custom(), "readOnly": t.is_read_only(),
         })).collect::<Vec<_>>(),
     })
@@ -239,14 +250,14 @@ mod tests {
     #[test]
     fn distinguishes_opt_in_custom_override_and_registered_tools() {
         let mut snap = page();
-        assert_eq!(describe(&snap, true, false)["toolHint"], Value::Null);
+        assert_eq!(describe(&snap, true, false, false)["toolHint"], Value::Null);
         snap.discovery.has_site_tools_control = true;
-        let info = describe(&snap, true, false);
+        let info = describe(&snap, true, false, false);
         assert!(info["toolHint"].as_str().unwrap().contains("Site tools"));
         assert_eq!(info["webmcpTools"], json!([]));
         snap.active_tools = vec![descriptor("customCached")];
         snap.discovery.native_count = 38;
-        let info = describe(&snap, true, false);
+        let info = describe(&snap, true, false, false);
         assert_eq!(info["nativeToolCount"], 38);
         assert_eq!(info["toolMode"], "custom");
         assert!(
@@ -258,7 +269,7 @@ mod tests {
         assert_eq!(info["webmcpTools"].as_array().unwrap().len(), 1);
         snap.active_tools = vec![descriptor("imperativeDocument")];
         snap.discovery.native_count = 1;
-        let info = describe(&snap, true, false);
+        let info = describe(&snap, true, false, false);
         assert_eq!(info["toolHint"], Value::Null);
         assert_eq!(info["toolMode"], "native");
     }
@@ -285,10 +296,12 @@ mod tests {
             (CanvasEnvironment::Restricted, false, false, false),
         ] {
             snap.discovery.canvas = Some(host);
-            let info = describe(&snap, true, false);
-            assert_eq!(info["canvas"]["nativeConnections"], native);
-            assert_eq!(info["canvas"]["handoffAvailable"], handoff);
-            assert_eq!(info["canvas"]["installationAvailable"], install);
+            for namespaced in [false, true] {
+                let info = describe(&snap, true, false, namespaced);
+                assert_eq!(info["canvas"]["nativeConnections"], native);
+                assert_eq!(info["canvas"]["handoffAvailable"], handoff);
+                assert_eq!(info["canvas"]["installationAvailable"], install);
+            }
         }
     }
 
@@ -302,7 +315,7 @@ mod tests {
             canvas: Some(CanvasEnvironment::BuiltIn),
         };
         snap.active_tools = vec![descriptor("customCached")];
-        let info = describe(&snap, false, false);
+        let info = describe(&snap, false, false, false);
         assert_eq!(info["webmcpTools"], json!([]));
         assert!(info["canvas"].is_null());
         assert_eq!(info["hasSiteToolsControl"], false);

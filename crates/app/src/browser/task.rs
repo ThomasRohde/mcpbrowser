@@ -11,7 +11,7 @@ pub(super) struct Site {
 }
 
 impl Site {
-    fn compatible(&self, next: &Self) -> bool {
+    pub fn compatible(&self, next: &Self) -> bool {
         self.id == next.id
             && (self.url == next.url
                 || (!self.origin.is_empty()
@@ -28,6 +28,14 @@ pub(super) struct PromptTargets {
 }
 
 impl PromptTargets {
+    pub fn belongs_to(&self, owner: TabId, private: bool) -> bool {
+        if private {
+            self.active.is_none() && self.attached.is_empty() && !self.all_tabs
+        } else {
+            self.active.as_ref().is_some_and(|site| site.id == owner)
+        }
+    }
+
     pub fn capture(
         active: Option<&TabState>,
         tabs: &[TabState],
@@ -57,11 +65,17 @@ impl PromptTargets {
 }
 
 pub(super) struct AgentTask {
+    pub turn: Uuid,
+    pub tool_revision: u64,
     pub targets: PromptTargets,
     pub authorized: Option<Site>,
     pub paused: Option<Site>,
     pub requested: Option<String>,
     pub calls: HashSet<String>,
+    // A provider can submit another tool call before the UI receives its
+    // first approval request. Recheck the stamp on admission, never run it
+    // while another session owns this slot.
+    pub deferred: std::collections::VecDeque<McpCommand>,
     pub history: String,
 }
 
@@ -70,7 +84,7 @@ impl AgentTask {
         self.targets.active.as_ref().map(|s| s.id)
     }
 
-    fn observe(&mut self, next: Site) {
+    pub fn observe(&mut self, next: Site) {
         if self.id() != Some(next.id) {
             self.targets
                 .attached
@@ -116,7 +130,7 @@ impl AgentTask {
 }
 
 impl BrowserApp {
-    fn site(&self, id: TabId) -> Option<Site> {
+    pub(super) fn site(&self, id: TabId) -> Option<Site> {
         let tab = self.tabs.iter().find(|t| t.id == id && !t.is_inprivate)?;
         Some(Site {
             id,
@@ -126,17 +140,23 @@ impl BrowserApp {
         })
     }
 
-    pub(super) fn capture_task(&self, reconnect: bool, mut targets: PromptTargets) -> AgentTask {
+    pub(super) fn capture_task(
+        &self,
+        owner: TabId,
+        reconnect: bool,
+        mut targets: PromptTargets,
+    ) -> AgentTask {
         targets.all_tabs &=
             self.settings.tab_exposure_policy == TabExposurePolicy::AllTabsNamespaced;
         // ACP fixes servers at session creation. Carry a bounded text history
         // across the new session, never replay old tool actions or permissions.
         let mut history = String::new();
         if reconnect {
-            let recent: Vec<_> = self
-                .chat_entries
+            let session = &self.agents[owner];
+            let recent: Vec<_> = session
+                .entries
                 .iter()
-                .skip(self.agent_history_start)
+                .skip(session.history_start)
                 .rev()
                 .skip(1)
                 .filter_map(|e| match e {
@@ -152,11 +172,14 @@ impl BrowserApp {
             }
         }
         AgentTask {
+            turn: Uuid::new_v4(),
+            tool_revision: self.tool_versions.revision(),
             authorized: targets.active.clone(),
             targets,
             paused: None,
             requested: None,
             calls: HashSet::new(),
+            deferred: Default::default(),
             history,
         }
     }
@@ -169,65 +192,89 @@ impl BrowserApp {
         cx: &mut Context<Self>,
     ) {
         let available = targets.as_ref().is_some_and(|t| {
-            t.active
+            t.belongs_to(
+                self.active_tab_id,
+                self.active_tab().is_some_and(|t| t.is_inprivate),
+            ) && t
+                .active
                 .iter()
                 .chain(&t.attached)
                 .all(|s| self.site(s.id).is_some_and(|live| s.compatible(&live)))
         });
         if !available {
-            if self.prompt_input.read(cx).value().is_empty() {
-                self.prompt_input
-                    .update(cx, |input, cx| input.set_value(prompt, window, cx));
-            }
-            self.set_status_toast(
-                "The original tab or site is unavailable. Check your tab before sending a new prompt.",
-                true,
-                cx,
-            );
+            let input = self.agent().composer.clone();
+            let current = input.read(cx).value().to_string();
+            let notice = if current.is_empty() || current.trim() == prompt {
+                input.update(cx, |input, cx| {
+                    input.set_value(prompt, window, cx);
+                    input.focus(window, cx);
+                });
+                self.schedule_chat_save(cx);
+                "Review the restored prompt and current tabs, then press Enter to send."
+            } else {
+                "Draft kept. Clear the editor and retry to load the previous prompt for review."
+            };
+            self.set_status_toast(notice, false, cx);
             return;
         }
-        self.submit_prompt(Some(prompt), targets, window, cx);
+        let clear = self.agent().composer.read(cx).value().trim() == prompt;
+        self.submit_prompt((!clear).then_some(prompt), targets, window, cx);
     }
 
-    pub(super) fn prepare_channel(&mut self) -> Result<(), String> {
-        if self.agent_channel.is_none() {
+    pub(super) fn prepare_channel(&mut self, owner: TabId) -> Result<(), String> {
+        if self.agents[owner].channel.is_none() {
             let _guard = self.runtime.enter();
-            self.agent_channel = Some(
+            self.agents[owner].channel = Some(
                 self.mcp_hub
                     .agent_channel()
                     .map_err(|e| format!("Cannot start private browser connection: {e}"))?,
             );
         }
-        if let Some(id) = self.agent_task.as_ref().and_then(AgentTask::id) {
-            if self.tabs.iter().any(|t| t.id == id && t.loading) {
-                self.agent_channel.as_ref().unwrap().invalidate();
-            }
+        let session = &self.agents[owner];
+        if let Some(task) = &session.task
+            && (task.paused.is_some()
+                || self
+                    .tabs
+                    .iter()
+                    .any(|t| Some(t.id) == task.id() && t.loading))
+        {
+            session.channel.as_ref().unwrap().invalidate();
         }
-        self.sync_agent_hub();
+        self.publish_agent(owner);
         Ok(())
     }
 
-    pub(super) fn sync_agent_hub(&self) {
-        let (Some(task), Some(channel)) = (&self.agent_task, &self.agent_channel) else {
+    pub(super) fn publish_agent(&self, owner: TabId) {
+        self.publish_agent_with_skills(owner, &mut HashMap::new());
+    }
+
+    pub(super) fn publish_agent_with_skills(
+        &self,
+        owner: TabId,
+        skills: &mut HashMap<String, bool>,
+    ) {
+        let session = &self.agents[owner];
+        let (Some(task), Some(channel)) = (&session.task, &session.channel) else {
             return;
         };
-        if task.paused.is_some() {
+        if task.paused.is_some()
+            || (!self.agents.scheduler.executing(owner) && !self.agents.scheduler.parked(owner))
+        {
             return;
         }
-        if let Some(id) = task.id() {
-            if !self
+        if let Some(id) = task.id()
+            && !self
                 .tabs
                 .iter()
                 .any(|t| t.id == id && !t.is_inprivate && !t.loading)
-            {
-                return;
-            }
+        {
+            return;
         }
-        channel.publish(self.snapshot_for(task.id().unwrap_or(TabId(0)), Some(task)));
+        channel.publish(self.snapshot_for(task.id().unwrap_or(TabId(0)), Some(task), skills));
     }
 
-    pub(super) fn task_context(&self) -> String {
-        let Some(task) = &self.agent_task else {
+    pub(super) fn task_context(&self, owner: TabId) -> String {
+        let Some(task) = &self.agents[owner].task else {
             return String::new();
         };
         let active = self.tabs.iter().find(|t| Some(t.id) == task.id());
@@ -245,20 +292,11 @@ impl BrowserApp {
         prefix
     }
 
-    pub(super) fn dispatch_when_ready(&mut self, cx: &mut Context<Self>) {
-        if self.agent_connected_name.is_some()
-            && self.agent_task.as_ref().is_some_and(|a| a.paused.is_none())
-        {
-            if let Some(pending) = self.queued_prompt.take() {
-                self.dispatch_prompt_now(&pending.text, cx);
-            }
-        }
-    }
-
-    fn retire_operations(&mut self, reason: &str, cx: &mut Context<Self>) {
-        self.agent_permissions.clear();
-        self.cancel_agent_approvals(reason);
-        if let Some(task) = self.agent_task.as_mut() {
+    fn retire_operations(&mut self, owner: TabId, reason: &str, cx: &mut Context<Self>) {
+        self.agents[owner].permissions.clear();
+        self.cancel_agent_approvals(owner, reason);
+        if let Some(task) = self.agents[owner].task.as_mut() {
+            task.deferred.clear();
             for id in std::mem::take(&mut task.calls) {
                 self.pending_cdp_calls.remove(&id);
                 self.cancel_tool_call(&id, reason, cx);
@@ -266,34 +304,56 @@ impl BrowserApp {
         }
     }
 
-    pub(super) fn release_task(&mut self, cx: &mut Context<Self>) {
-        self.agent_channel.take();
-        self.retire_operations("Browser task ended", cx);
-        if let Some(task) = self.agent_task.take() {
-            self.canvas.end_task("Stopped");
-            self.last_work_tab = task.id();
+    pub(super) fn release_task(&mut self, owner: TabId, cx: &mut Context<Self>) {
+        self.agents.scheduler.remove(owner);
+        self.retire_operations(owner, "Browser task ended", cx);
+        let session = &mut self.agents[owner];
+        session.channel = None;
+        if session
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.fixed_endpoint())
+        {
+            // Terminal ACP updates belong to this turn, even if the adapter
+            // exits after completion or sends a late permission request.
+            session.disconnect_provider();
         }
+        session.task = None;
+        session.pending = None;
+        session.stream_update = None;
+        session.elapsed = session.elapsed();
+        session.started = None;
+        interrupt_pending_cards(&mut session.entries);
+        self.sync_taskbar_attention(false);
+        self.schedule_chat_save(cx);
     }
 
     pub(super) fn restrict_task(&mut self, cx: &mut Context<Self>) {
-        if self.settings.tab_exposure_policy == TabExposurePolicy::ActiveTabOnly {
-            if let Some(task) = self.agent_task.as_mut().filter(|a| a.targets.all_tabs) {
+        if self.settings.tab_exposure_policy != TabExposurePolicy::ActiveTabOnly {
+            return;
+        }
+        for owner in self.agents.active() {
+            if let Some(task) = self.agents[owner]
+                .task
+                .as_mut()
+                .filter(|a| a.targets.all_tabs)
+            {
                 task.targets.all_tabs = false;
-                if let Some(ch) = &self.agent_channel {
+                if let Some(ch) = &self.agents[owner].channel {
                     ch.invalidate();
                 }
-                self.retire_operations("Tab access changed", cx);
+                self.retire_operations(owner, "Tab access changed", cx);
             }
         }
     }
 
     // A user-approved save can refine the scope of the existing document.
     pub(super) fn refresh_task_scope(&mut self, id: TabId) {
-        if self.agent_task.is_none() {
-            return;
-        }
         let Some(site) = self.site(id) else { return };
-        if let Some(task) = &mut self.agent_task {
+        for session in self.agents.sessions.values_mut() {
+            let Some(task) = &mut session.task else {
+                continue;
+            };
             for prior in task
                 .authorized
                 .iter_mut()
@@ -313,53 +373,77 @@ impl BrowserApp {
         new_document: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.agent_task.is_none() {
-            return;
-        }
         let Some(site) = self.site(id) else { return };
-        let task = self.agent_task.as_mut().unwrap();
-        let previous = task.paused.as_ref().or(task.authorized.as_ref());
-        let changed = previous != Some(&site);
-        let was_paused = task.paused.is_some();
-        task.observe(site);
-        if task.id() != Some(id) {
-            if let Some(channel) = &mut self.agent_channel {
-                channel.invalidate_tab(id);
+        for owner in self.agents.active() {
+            let session = &mut self.agents[owner];
+            let task = session.task.as_mut().unwrap();
+            let previous = task.paused.as_ref().or(task.authorized.as_ref());
+            let changed = previous != Some(&site);
+            let was_paused = task.paused.is_some();
+            let secondary =
+                task.targets.attached.iter().any(|s| s.id == id) || task.targets.all_tabs;
+            task.observe(site.clone());
+            if task.id() != Some(id) {
+                if secondary && let Some(ch) = &mut session.channel {
+                    ch.invalidate_tab(id);
+                }
+                continue;
             }
-            return;
+            let paused = task.paused.is_some();
+            if new_document || (changed && (was_paused || paused)) {
+                if let Some(channel) = &session.channel {
+                    channel.invalidate();
+                }
+                self.retire_operations(owner, "The working page changed", cx);
+                if paused && (!was_paused || changed) {
+                    self.request_attention(owner);
+                }
+            }
+            self.publish_agent(owner);
         }
-        let paused = task.paused.is_some();
-        if new_document || (changed && (was_paused || paused)) {
-            if let Some(channel) = &self.agent_channel {
-                channel.invalidate();
-            }
-            self.retire_operations("The working page changed", cx);
-            if paused {
-                self.show_agent_panel();
-                self.notify_agent_attention(true, true);
-            }
+        // Do not feed an idle provider's context from a previous site into the
+        // new page. The transcript stays readable and a new prompt starts fresh.
+        if let Some(s) = self.agents.sessions.get_mut(&id)
+            && !s.busy()
+            && s.context_scope
+                .as_ref()
+                .is_some_and(|scope| scope != &site.scope || scope.is_empty())
+        {
+            s.disconnect();
+            s.history_start = s.entries.len();
+            s.context_scope = None;
+            self.schedule_chat_save(cx);
         }
-        self.sync_agent_hub();
-        self.dispatch_when_ready(cx);
     }
 
-    pub(super) fn resume_task(&mut self, site: &Site, cx: &mut Context<Self>) {
+    pub(super) fn resume_task(&mut self, site: &Site, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = self.active_tab_id;
         if self.site(site.id).as_ref() == Some(site)
-            && self.agent_task.as_mut().is_some_and(|a| a.confirm(site))
+            && self.agents[owner]
+                .task
+                .as_mut()
+                .is_some_and(|a| a.confirm(site))
         {
-            self.sync_agent_hub();
-            self.dispatch_when_ready(cx);
+            self.agents[owner].context_scope = Some(site.scope.clone());
+            self.publish_agent(owner);
+            self.drive_agents(window, cx);
             self.sync_taskbar_attention(false);
             cx.notify();
         }
     }
 
     pub(super) fn accepts_command(&self, stamp: mcp_hub::TurnStamp, id: TabId) -> bool {
-        self.agent_channel
+        let Some(owner) = self.agents.owner(stamp) else {
+            return false;
+        };
+        let session = &self.agents[owner];
+        session
+            .channel
             .as_ref()
             .is_some_and(|ch| ch.accepts(stamp, id))
-            && self.agent_task.as_ref().is_some_and(|a| {
-                a.paused.is_none()
+            && session.task.as_ref().is_some_and(|a| {
+                a.id() == Some(owner)
+                    && a.paused.is_none()
                     && (id == TabId(0)
                         || self
                             .tabs
@@ -393,11 +477,14 @@ mod tests {
             storage::default_site_scope_from_url(&t.url)
         });
         AgentTask {
+            turn: Uuid::new_v4(),
+            tool_revision: 0,
             authorized: targets.active.clone(),
             targets,
             paused: None,
             requested: None,
             calls: HashSet::new(),
+            deferred: Default::default(),
             history: String::new(),
         }
     }
@@ -408,6 +495,9 @@ mod tests {
         let first = task(&tabs, 0, TabExposurePolicy::ActiveTabOnly, &[]);
         let next = task(&tabs, 1, TabExposurePolicy::ActiveTabOnly, &[]);
         assert!(first.allows(&tabs[0]) && !first.allows(&tabs[1]));
+        assert!(first.targets.belongs_to(tabs[0].id, false));
+        assert!(!first.targets.belongs_to(tabs[1].id, false));
+        assert!(!first.targets.belongs_to(tabs[0].id, true));
         assert!(next.allows(&tabs[1]) && !next.allows(&tabs[0]));
         assert_eq!(first.id(), Some(TabId(10)));
         let destination = first.targets.active.as_ref().unwrap();

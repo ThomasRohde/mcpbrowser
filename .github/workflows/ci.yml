@@ -30,8 +30,8 @@ jobs:
         with:
           node-version: 24
 
-      - name: Test injected WebMCP bridge
-        run: node --test tests/webmcp/bridge.test.mjs
+      - name: Test injected WebMCP bridge and Parallel Agents fixtures
+        run: node --test tests/webmcp/bridge.test.mjs tests/parallel/fixture.test.mjs
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

@@ -203,6 +203,27 @@ pub enum McpCommand {
     },
 }
 
+impl McpCommand {
+    /// Whitelist of commands available through a private turn. The browser
+    /// checks the same destination at dispatch and when an approval returns.
+    /// Tab zero denotes a browser-wide operation, never a document.
+    pub fn embedded_target(&self) -> Option<TabId> {
+        match self {
+            Self::Describe { .. } => Some(TabId(0)),
+            Self::RunCdp { tab_id, .. }
+            | Self::InvokePageTool { tab_id, .. }
+            | Self::SaveCustomTools { tab_id, .. }
+            | Self::DeleteCustomTools { tab_id, .. }
+            | Self::Navigate { tab_id, .. }
+            | Self::GetSiteSkill { tab_id, .. } => Some(*tab_id),
+            Self::GetAuthoringSkill { tab_id, .. } | Self::ProposeSkillUpdate { tab_id, .. } => {
+                Some(tab_id.unwrap_or(TabId(0)))
+            }
+            _ => None,
+        }
+    }
+}
+
 struct SharedHubState {
     agent: Option<tokio::sync::watch::Sender<turn::Gate>>,
     snapshot: RwLock<BrowserSnapshot>,
@@ -444,7 +465,11 @@ pub async fn start_mcp_hub() -> Result<(McpHubHandle, mpsc::UnboundedReceiver<Mc
     });
 
     // 1. Dedicated ephemeral HTTP server for `/mcp` (never shared with the well-known handoff port).
-    let mcp_router = mcp_router(shared.clone(), "/mcp");
+    let mcp_router = mcp_router(
+        shared.clone(),
+        "/mcp",
+        StreamableHttpServerConfig::default(),
+    );
     let mcp_listener = TcpListener::bind("127.0.0.1:0")
         .await
         .context("failed to bind local MCP HTTP listener")?;
@@ -511,9 +536,7 @@ pub async fn start_mcp_hub() -> Result<(McpHubHandle, mpsc::UnboundedReceiver<Mc
         loop {
             match tcp_listener.accept().await {
                 Ok((stream, _peer)) => {
-                    let handler = McpHubHandler {
-                        shared: shared_for_tcp.clone(),
-                    };
+                    let handler = McpHubHandler::new(shared_for_tcp.clone());
                     tokio::spawn(async move {
                         match handler.serve(stream).await {
                             Ok(running) => {
@@ -550,15 +573,15 @@ pub async fn start_mcp_hub() -> Result<(McpHubHandle, mpsc::UnboundedReceiver<Mc
     ))
 }
 
-fn mcp_router(shared_for_factory: Arc<SharedHubState>, route: &str) -> Router {
+fn mcp_router(
+    shared_for_factory: Arc<SharedHubState>,
+    route: &str,
+    config: StreamableHttpServerConfig,
+) -> Router {
     let service = StreamableHttpService::new(
-        move || {
-            Ok(McpHubHandler {
-                shared: shared_for_factory.clone(),
-            })
-        },
+        move || Ok(McpHubHandler::new(shared_for_factory.clone())),
         Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
+        config,
     );
 
     Router::new().nest_service(route, service)
@@ -902,6 +925,18 @@ pub async fn run_stdio_bridge(addr: &str) -> Result<()> {
 #[derive(Clone)]
 struct McpHubHandler {
     shared: Arc<SharedHubState>,
+    // Dropping the last per-client handler stops its notification worker,
+    // even if no tools change again and the parent turn stays alive.
+    lifetime: tokio::sync::watch::Sender<()>,
+}
+
+impl McpHubHandler {
+    fn new(shared: Arc<SharedHubState>) -> Self {
+        Self {
+            shared,
+            lifetime: tokio::sync::watch::channel(()).0,
+        }
+    }
 }
 
 impl ServerHandler for McpHubHandler {
@@ -936,16 +971,18 @@ impl ServerHandler for McpHubHandler {
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
         let peer = context.peer.clone();
         let mut rx = self.shared.tools_changed_tx.subscribe();
+        let mut disconnected = self.lifetime.subscribe();
         tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if peer.notify_tool_list_changed().await.is_err() {
-                            break;
-                        }
+            let notifications = async {
+                while let Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) = rx.recv().await {
+                    if peer.notify_tool_list_changed().await.is_err() {
+                        break;
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
+            };
+            tokio::select! {
+                _ = disconnected.changed() => {},
+                _ = notifications => {}
             }
         });
     }
@@ -985,17 +1022,25 @@ impl ServerHandler for McpHubHandler {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
+        if let Some(gate) = &self.shared.agent {
+            let mut gate = gate.subscribe();
+            tokio::select! {
+                _ = context.ct.cancelled() => return Ok(ListToolsResult::default()),
+                _ = gate.wait_for(|g| !g.parked()) => {}
+            }
+        }
         let snap = self
             .shared
             .snapshot
             .read()
             .expect("snapshot lock poisoned")
             .clone();
-        let mut result = ListToolsResult::default();
-        result.tools = collect_exposed_rmcp_tools(&snap, self.shared.agent.is_some());
-        Ok(result)
+        Ok(ListToolsResult {
+            tools: collect_exposed_rmcp_tools(&snap, self.shared.agent.is_some()),
+            ..Default::default()
+        })
     }
 
     async fn call_tool(
@@ -1032,11 +1077,18 @@ fn collect_exposed_rmcp_tools(snap: &BrowserSnapshot, embedded: bool) -> Vec<Too
     if embedded {
         tools.retain(|t| t.name != "browser_switch_tab");
     }
-    for desc in snap.active_tools.iter().filter(|d| d.name != "ternlet_describe") {
-        tools.push(to_rmcp_tool(desc, None));
+    let namespaced = embedded || snap.exposure_policy == TabExposurePolicy::AllTabsNamespaced;
+    for desc in snap
+        .active_tools
+        .iter()
+        .filter(|d| d.name != "ternlet_describe")
+    {
+        let alias =
+            active_tool_alias(snap, &desc.name, namespaced).map(|name| (name, String::new()));
+        tools.push(to_rmcp_tool(desc, alias));
     }
 
-    if embedded || snap.exposure_policy == TabExposurePolicy::AllTabsNamespaced {
+    if namespaced {
         for tab in &snap.all_tab_tools {
             if tab.id == snap.active_tab {
                 continue;
@@ -1052,6 +1104,21 @@ fn collect_exposed_rmcp_tools(snap: &BrowserSnapshot, embedded: bool) -> Vec<Too
     tools
 }
 
+// A page is free to register a literal name like "tab2__save". It must
+// never shadow the explicit destination for another tab.
+pub fn page_tool_name(active: TabId, target: TabId, name: &str, namespaced: bool) -> String {
+    if target != active || (namespaced && parse_namespaced_tool(name).is_some()) {
+        format!("tab{}__{name}", target.0)
+    } else {
+        name.to_string()
+    }
+}
+
+fn active_tool_alias(snap: &BrowserSnapshot, name: &str, namespaced: bool) -> Option<String> {
+    (namespaced && parse_namespaced_tool(name).is_some())
+        .then(|| page_tool_name(snap.active_tab, snap.active_tab, name, true))
+}
+
 fn parse_namespaced_tool(name: &str) -> Option<(TabId, &str)> {
     let rest = name.strip_prefix("tab")?;
     let (digits, tool_name) = rest.split_once("__")?;
@@ -1062,6 +1129,16 @@ fn parse_namespaced_tool(name: &str) -> Option<(TabId, &str)> {
     Some((TabId(id), tool_name))
 }
 
+// Two turns can inspect the same explicitly shared tab on the same clock tick.
+fn screenshot_filename(tab: TabId, time: chrono::DateTime<chrono::Utc>) -> String {
+    format!(
+        "tab{}-{}-{}.png",
+        tab.0,
+        time.format("%Y%m%d-%H%M%S-%f"),
+        Uuid::new_v4().simple()
+    )
+}
+
 async fn route_tool(
     shared: &turn::Call<'_>,
     name: &str,
@@ -1070,8 +1147,9 @@ async fn route_tool(
     let builtin = match name {
         "ternlet_describe" => {
             let (response_tx, response_rx) = oneshot::channel();
-            shared.send(McpCommand::Describe { args, response_tx })
-                .map_err(|_| "Browser UI is no longer running".to_string())?;
+            shared
+                .send(McpCommand::Describe { args, response_tx })
+                .await?;
             match tokio::time::timeout(Duration::from_secs(5), response_rx).await {
                 Ok(Ok(reply)) => reply,
                 _ => Err("Browser discovery expired or this turn lost access".into()),
@@ -1105,11 +1183,12 @@ async fn route_tool(
                 }
             }
             let (response_tx, response_rx) = oneshot::channel();
-            shared.send(McpCommand::SwitchTab {
+            shared
+                .send(McpCommand::SwitchTab {
                     tab_id: target_id,
                     response_tx,
                 })
-                .map_err(|_| "Browser UI is no longer running".to_string())?;
+                .await?;
             match tokio::time::timeout(Duration::from_secs(10), response_rx).await {
                 Ok(Ok(Ok(msg))) => Ok(msg),
                 Ok(Ok(Err(err))) => Err(err),
@@ -1122,12 +1201,13 @@ async fn route_tool(
             };
             let (response_tx, response_rx) = oneshot::channel();
             let tab_id = resolve_target_tab_id(shared, &args)?;
-            shared.send(McpCommand::Navigate {
+            shared
+                .send(McpCommand::Navigate {
                     tab_id,
                     url: url.to_string(),
                     response_tx,
                 })
-                .map_err(|_| "Browser UI is no longer running".to_string())?;
+                .await?;
             match tokio::time::timeout(Duration::from_secs(15), response_rx).await {
                 Ok(Ok(Ok(final_url))) => Ok(format!("Navigated {tab_id} to {final_url}")),
                 Ok(Ok(Err(err))) => Err(err),
@@ -1247,15 +1327,12 @@ async fn route_tool(
                 .map(|d| data_root(std::path::Path::new(&d)).join("screenshots"))
                 .unwrap_or_else(|_| std::env::temp_dir().join("Ternlet-screenshots"));
             let _ = std::fs::create_dir_all(&shot_dir);
-            let file_path = shot_dir.join(format!(
-                "tab{}-{}.png",
-                tab_id.0,
-                chrono::Utc::now().format("%Y%m%d-%H%M%S-%f")
-            ));
+            let file_path = shot_dir.join(screenshot_filename(tab_id, chrono::Utc::now()));
             let decoded = base64_decode_simple(&b64).map_err(|e| format!("PNG decode failed: {e}"))?;
             if !decoded.starts_with(b"\x89PNG\r\n\x1a\n") {
                 return Err("The browser did not return a PNG screenshot.".into());
             }
+            shared.ensure_current()?;
             std::fs::write(&file_path, &decoded)
                 .map_err(|e| format!("Failed to save screenshot: {e}"))?;
             let metadata = serde_json::json!({
@@ -1373,14 +1450,15 @@ async fn route_tool(
             validate_custom_tool_specs(&parsed)?;
 
             let (response_tx, response_rx) = oneshot::channel();
-            shared.send(McpCommand::SaveCustomTools {
+            shared
+                .send(McpCommand::SaveCustomTools {
                     tab_id,
                     path_prefix,
                     replace_all,
                     tools: parsed,
                     response_tx,
                 })
-                .map_err(|_| "Browser UI is no longer running".to_string())?;
+                .await?;
             match await_with_approval_timeout(shared, response_rx).await {
                 Ok(Ok(Ok(msg))) => Ok(msg),
                 Ok(Ok(Err(err))) => Err(err),
@@ -1402,13 +1480,14 @@ async fn route_tool(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             let (response_tx, response_rx) = oneshot::channel();
-            shared.send(McpCommand::DeleteCustomTools {
+            shared
+                .send(McpCommand::DeleteCustomTools {
                     tab_id,
                     path_prefix,
                     tool_name,
                     response_tx,
                 })
-                .map_err(|_| "Browser UI is no longer running".to_string())?;
+                .await?;
             match await_with_approval_timeout(shared, response_rx).await {
                 Ok(Ok(Ok(msg))) => Ok(msg),
                 Ok(Ok(Err(err))) => Err(err),
@@ -1425,11 +1504,12 @@ async fn route_tool(
                 resolve_target_tab_id(shared, &args).ok()
             };
             let (response_tx, response_rx) = oneshot::channel();
-            shared.send(McpCommand::GetAuthoringSkill {
+            shared
+                .send(McpCommand::GetAuthoringSkill {
                     tab_id,
                     response_tx,
                 })
-                .map_err(|_| "Browser UI is no longer running".to_string())?;
+                .await?;
             match tokio::time::timeout(Duration::from_secs(10), response_rx).await {
                 Ok(Ok(Ok(skill))) => Ok(skill),
                 Ok(Ok(Err(err))) => Err(err),
@@ -1439,11 +1519,12 @@ async fn route_tool(
         "browser_get_site_skill" => {
             let tab_id = resolve_target_tab_id(shared, &args)?;
             let (response_tx, response_rx) = oneshot::channel();
-            shared.send(McpCommand::GetSiteSkill {
+            shared
+                .send(McpCommand::GetSiteSkill {
                     tab_id,
                     response_tx,
                 })
-                .map_err(|_| "Browser UI is no longer running".to_string())?;
+                .await?;
             match tokio::time::timeout(Duration::from_secs(10), response_rx).await {
                 Ok(Ok(Ok(skill))) => Ok(skill),
                 Ok(Ok(Err(err))) => Err(err),
@@ -1501,7 +1582,8 @@ async fn route_tool(
                 return Err("Skill update 'ruleMarkdown' must be <= 4096 bytes.".to_string());
             }
             let (response_tx, response_rx) = oneshot::channel();
-            shared.send(McpCommand::ProposeSkillUpdate {
+            shared
+                .send(McpCommand::ProposeSkillUpdate {
                     tab_id,
                     scope,
                     path_prefix,
@@ -1510,7 +1592,7 @@ async fn route_tool(
                     rule_markdown,
                     response_tx,
                 })
-                .map_err(|_| "Browser UI is no longer running".to_string())?;
+                .await?;
             match await_with_approval_timeout(shared, response_rx).await {
                 Ok(Ok(Ok(msg))) => Ok(msg),
                 Ok(Ok(Err(err))) => Err(err),
@@ -1533,50 +1615,58 @@ async fn execute_page_tool(
     // Resolve target tab + WebMCP tool (either active tab or namespaced background tab)
     let (tab_id, registration) = {
         let guard = shared.snapshot.read().expect("snapshot lock poisoned");
-        if let Some(found) = guard.active_tools.iter().find(|t| t.name == name) {
-            discovery::check_container_args(found, &args)?;
-            (guard.active_tab, Box::new(found.clone()))
-        } else if shared.agent.is_some() || guard.exposure_policy == TabExposurePolicy::AllTabsNamespaced {
-            let Some((target_tab_id, raw_tool_name)) = parse_namespaced_tool(name) else {
-                return Err(format!(
-                    "WebMCP tool '{name}' is not registered on the active page ({}). Check browser_get_page_info for toolHint and current registrations.",
-                    guard.active_url
-                ));
-            };
-            let Some(tab_snap) = guard.all_tab_tools.iter().find(|t| t.id == target_tab_id) else {
-                return Err(format!("Tab {} is not open.", target_tab_id.0));
-            };
-            let Some(found) = tab_snap.tools.iter().find(|t| t.name == raw_tool_name) else {
-                return Err(format!(
-                    "WebMCP tool '{raw_tool_name}' is not registered on tab {}.",
-                    target_tab_id.0
-                ));
-            };
-            discovery::check_container_args(found, &args)?;
-            (target_tab_id, Box::new(found.clone()))
+        let namespaced =
+            shared.agent.is_some() || guard.exposure_policy == TabExposurePolicy::AllTabsNamespaced;
+        let (target, raw_name) = if namespaced {
+            parse_namespaced_tool(name).unwrap_or((guard.active_tab, name))
         } else {
-            return Err(format!(
+            (guard.active_tab, name)
+        };
+        let found = if target == guard.active_tab {
+            guard.active_tools.iter().find(|t| t.name == raw_name).ok_or_else(|| format!(
                 "WebMCP tool '{name}' is not registered on the active page ({}). Check browser_get_page_info for toolHint and current registrations.",
                 guard.active_url
-            ));
-        }
+            ))?
+        } else {
+            let tab = guard
+                .all_tab_tools
+                .iter()
+                .find(|t| t.id == target)
+                .ok_or_else(|| format!("Tab {} is not open.", target.0))?;
+            tab.tools
+                .iter()
+                .find(|t| t.name == raw_name)
+                .ok_or_else(|| {
+                    format!(
+                        "WebMCP tool '{raw_name}' is not registered on tab {}.",
+                        target.0
+                    )
+                })?
+        };
+        discovery::check_container_args(found, &args)?;
+        (target, Box::new(found.clone()))
     };
 
     let call_id = Uuid::new_v4().to_string();
     let (response_tx, response_rx) = oneshot::channel();
 
     let has_schema = registration.output_schema.is_some();
-    shared.send(McpCommand::InvokePageTool {
-            call_id,
+    let tool_name = registration.name.clone();
+    shared
+        .send(McpCommand::InvokePageTool {
+            call_id: call_id.clone(),
             tab_id,
-            tool_name: registration.name.clone(),
+            tool_name: tool_name.clone(),
             arguments: args,
             registration,
             response_tx,
         })
-        .map_err(|_| "Browser UI is no longer running".to_string())?;
+        .await?;
 
     match await_with_approval_timeout(shared, response_rx).await {
+        Ok(Ok(Ok(res))) if res.call_id != call_id || res.tool_name != tool_name => {
+            Err("Discarded a response for a different tool call.".into())
+        }
         Ok(Ok(Ok(res))) => ToolOutput::page(res, has_schema),
         Ok(Ok(Err(err))) => Err(err),
         Ok(Err(_)) => Err("Tool call was cancelled before completing".to_string()),
@@ -2012,14 +2102,15 @@ async fn run_cdp_method(
     params_json: String,
 ) -> Result<String, String> {
     let (response_tx, response_rx) = oneshot::channel();
-    shared.send(McpCommand::RunCdp {
+    shared
+        .send(McpCommand::RunCdp {
             tab_id,
             tool_name: tool_name.to_string(),
             method: method.to_string(),
             params_json,
             response_tx,
         })
-        .map_err(|_| "Browser UI is no longer running".to_string())?;
+        .await?;
     match await_with_approval_timeout(shared, response_rx).await {
         Ok(Ok(Ok(raw))) => Ok(raw),
         Ok(Ok(Err(err))) => Err(err),
@@ -2131,6 +2222,50 @@ fn value_to_json_object(value: Value) -> JsonObject {
 mod tests {
     use super::*;
     use webmcp_protocol::{ToolAnnotations as WebAnn, ToolSource};
+
+    #[test]
+    fn simultaneous_screenshots_of_one_tab_do_not_share_a_file() {
+        let tick = chrono::Utc::now();
+        let first = screenshot_filename(TabId(7), tick);
+        let second = screenshot_filename(TabId(7), tick);
+        assert_ne!(first, second);
+        assert!(first.starts_with("tab7-") && first.ends_with(".png"));
+    }
+
+    #[tokio::test]
+    async fn disconnect_releases_tool_notifications_even_when_the_turn_stays_open() {
+        use tokio::io::AsyncWriteExt;
+
+        let (public, _) = start_mcp_hub().await.unwrap();
+        let turn = public.agent_channel().unwrap();
+        let hub = turn.hub();
+        let (address, key) = hub.stdio_bridge_addr().split_once('/').unwrap();
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(key.as_bytes()).await.unwrap();
+        let initialize = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion":"2025-11-25","capabilities":{},
+                       "clientInfo":{"name":"test","version":"1"}}
+        });
+        let ready = serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        stream
+            .write_all(format!("{initialize}\n{ready}\n").as_bytes())
+            .await
+            .unwrap();
+        let subscriptions = &hub.shared.tools_changed_tx;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while subscriptions.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("client did not subscribe");
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(3), subscriptions.closed())
+            .await
+            .expect("a disconnected client retained a tool notification worker");
+        drop(turn);
+    }
 
     #[test]
     fn approval_wait_label_formats_minutes_and_seconds() {

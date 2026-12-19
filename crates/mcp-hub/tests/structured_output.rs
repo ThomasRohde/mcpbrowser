@@ -1,10 +1,13 @@
 //! Exercise the same JSON-RPC endpoint used by --mcp-stdio-bridge.
 use std::time::Duration;
 
-use mcp_hub::{BrowserSnapshot, McpCommand, TabExposurePolicy, TabToolsSnapshot, start_mcp_hub};
+use mcp_hub::{
+    AgentChannel, BrowserSnapshot, McpCommand, TabExposurePolicy, TabToolsSnapshot, start_mcp_hub,
+};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
 use webmcp_protocol::{TabId, ToolContentBlock, ToolDescriptor, ToolInvocationResult};
 
 async fn send(stream: &mut BufReader<TcpStream>, msg: Value) {
@@ -225,6 +228,30 @@ async fn embedded_stdio_advertises_only_the_bound_inventory() {
     assert!(has("original") && !has("visible") && !has("browser_switch_tab"));
 }
 
+async fn initialize_http(address: &str, route: &str, status: &str) -> BufReader<TcpStream> {
+    let mut stream = BufReader::new(TcpStream::connect(address).await.unwrap());
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}
+    }})
+    .to_string();
+    let request = format!(
+        "POST /{route} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .get_mut()
+        .write_all(request.as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(line.starts_with(&format!("HTTP/1.1 {status} ")), "{line}");
+    stream
+}
+
 #[tokio::test]
 async fn embedded_http_needs_the_private_path() {
     let (public, _) = start_mcp_hub().await.unwrap();
@@ -237,24 +264,158 @@ async fn embedded_http_needs_the_private_path() {
         .split_once('/')
         .unwrap();
     for (route, status) in [("mcp", "404"), (path, "200")] {
-        let mut stream = BufReader::new(TcpStream::connect(address).await.unwrap());
-        let body = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-            "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}
-        }}).to_string();
-        let request = format!(
-            "POST /{route} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .get_mut()
-            .write_all(request.as_bytes())
-            .await
-            .unwrap();
-        let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(3), stream.read_line(&mut line))
+        initialize_http(address, route, status).await;
+    }
+}
+
+fn lookup_snapshot() -> BrowserSnapshot {
+    let mut snap = BrowserSnapshot::default();
+    snap.active_tools.push(
+        serde_json::from_value(json!({
+            "name":"lookup", "description":"Inspect", "source":"imperativeDocument"
+        }))
+        .unwrap(),
+    );
+    snap
+}
+
+async fn park_lookup(
+    turn: &AgentChannel,
+    commands: &mut mpsc::UnboundedReceiver<McpCommand>,
+) -> (
+    BufReader<TcpStream>,
+    oneshot::Sender<Result<ToolInvocationResult, String>>,
+) {
+    turn.publish(lookup_snapshot());
+    let mut stream = connect(turn.hub().stdio_bridge_addr()).await;
+    send(
+        &mut stream,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"lookup","arguments":{}}}),
+    )
+    .await;
+    let Some(McpCommand::Agent { stamp, command }) =
+        tokio::time::timeout(Duration::from_secs(3), commands.recv())
             .await
             .unwrap()
-            .unwrap();
-        assert!(line.starts_with(&format!("HTTP/1.1 {status} ")), "{line}");
+    else {
+        panic!("missing embedded command")
+    };
+    assert!(turn.owns(stamp));
+    let McpCommand::InvokePageTool { response_tx, .. } = *command else {
+        panic!("expected a lookup")
+    };
+    turn.set_parked(true);
+    (stream, response_tx)
+}
+
+#[tokio::test]
+async fn provider_disconnect_retires_only_its_own_approval() {
+    let (public, mut commands) = start_mcp_hub().await.unwrap();
+    public.set_approval_timeout(None);
+    let a = public.agent_channel().unwrap();
+    let b = public.agent_channel().unwrap();
+    let (first, mut abandoned) = park_lookup(&a, &mut commands).await;
+    let (mut second, pending) = park_lookup(&b, &mut commands).await;
+    // The browser has not yet been told to close A and the provider never
+    // sent notifications/cancelled. Both requests have the same JSON-RPC id.
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        abandoned.closed().await;
+        assert!(matches!(
+            commands.recv().await,
+            Some(McpCommand::PruneAbandonedApprovals)
+        ));
+    })
+    .await
+    .expect("disconnected provider still awaiting approval");
+    assert!(!pending.is_closed());
+    pending.send(Err("Denied for B".into())).unwrap();
+    b.set_parked(false);
+    assert_eq!(
+        response(&mut second, 2).await["content"][0]["text"],
+        "Denied for B"
+    );
+}
+
+#[tokio::test]
+async fn ending_one_turn_closes_connected_transports_and_leaves_another_usable() {
+    let (public, mut commands) = start_mcp_hub().await.unwrap();
+    let a = public.agent_channel().unwrap();
+    let b = public.agent_channel().unwrap();
+    b.publish(lookup_snapshot());
+    let a_hub = a.hub();
+    let mut second = connect(b.hub().stdio_bridge_addr()).await;
+    let (bridge, _) = a_hub.stdio_bridge_addr().split_once('/').unwrap();
+    let mut handshake = TcpStream::connect(bridge).await.unwrap();
+    let (http, path) = a_hub
+        .endpoint_url()
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once('/')
+        .unwrap();
+    let mut web = initialize_http(http, path, "200").await;
+    // A provider can pause mid-request during shutdown. Wait for the
+    // server's HTTP handshake so the body read is definitely in progress.
+    let mut partial = BufReader::new(TcpStream::connect(http).await.unwrap());
+    let headers = format!(
+        "POST /{path} HTTP/1.1\r\nHost: {http}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nExpect: 100-continue\r\nContent-Length: 100\r\n\r\n"
+    );
+    partial
+        .get_mut()
+        .write_all(headers.as_bytes())
+        .await
+        .unwrap();
+    let mut status = String::new();
+    tokio::time::timeout(Duration::from_secs(3), partial.read_line(&mut status))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.starts_with("HTTP/1.1 100 "), "{status}");
+
+    let (mut first, mut response_tx) = park_lookup(&a, &mut commands).await;
+    drop(a);
+
+    // Keep an old in-process handle alive. It must not keep any listeners,
+    // accepted HTTP sessions, or partially authenticated bridge sockets alive.
+    async fn closed(stream: &mut (impl tokio::io::AsyncRead + Unpin)) {
+        let mut bytes = Vec::new();
+        if let Err(error) = stream.read_to_end(&mut bytes).await {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ),
+                "{error}"
+            );
+        }
     }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        response_tx.closed().await;
+        closed(&mut first).await;
+        closed(&mut web).await;
+        closed(&mut handshake).await;
+        closed(&mut partial).await;
+    })
+    .await
+    .expect("a private transport survived its turn");
+    assert!(
+        a_hub
+            .execute_tool_direct("lookup", json!({}))
+            .await
+            .is_err()
+    );
+    send(
+        &mut second,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+    )
+    .await;
+    let list = response(&mut second, 2).await;
+    assert!(
+        list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "lookup")
+    );
 }

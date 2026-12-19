@@ -1,0 +1,137 @@
+@font-face {
+  font-family: "Instrument Sans";
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("../canvas/fonts/instrument-sans.woff2") format("woff2");
+}
+@font-face {
+  font-family: Newsreader;
+  font-weight: 200 800;
+  font-display: swap;
+  src: url("../canvas/fonts/newsreader.woff2") format("woff2");
+}
+
+:root {
+  color-scheme: light dark;
+  --paper: #fffdf9;
+  --ink: #161519;
+  --muted: #635e5b;
+  --rule: #e4ddd4;
+  --accent: #b52918;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #19191d;
+    --ink: #fff8ee;
+    --muted: #c6c1bd;
+    --rule: #39383f;
+    --accent: #ff8c76;
+  }
+}
+* { box-sizing: border-box }
+body {
+  margin: 0 auto;
+  padding-inline: clamp(20px, 6vw, 104px);
+  max-width: 1424px;
+  color: var(--ink);
+  background: var(--paper);
+  font: 16px/1.53 "Instrument Sans", system-ui, sans-serif;
+}
+header, footer, .brand { display: flex; align-items: center }
+header { min-height: 76px; gap: 18px; border-bottom: 1px solid var(--rule) }
+header span { color: var(--muted) }
+.brand {
+  gap: 8px;
+  color: var(--ink);
+  text-decoration: none;
+  font: 700 30px/1 Newsreader, Georgia, serif;
+  letter-spacing: -.055em;
+  padding-top: 5px;
+}
+.brand img { margin-top: -5px }
+a { color: var(--accent); font-weight: 600; text-underline-offset: 4px }
+a:hover { text-decoration-thickness: 2px }
+a:focus-visible, input:focus-visible + label { outline: 3px solid var(--accent); outline-offset: 3px }
+.canvas { margin-left: auto }
+.download { display: inline-block; margin-top: 1em }
+.intro, section {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1.65fr) minmax(280px, 1fr);
+  gap: 5%;
+  margin: clamp(36px, 5vw, 74px) 0;
+}
+h1, h2, p, figure, fieldset { margin: 0 }
+h1 {
+  font-size: clamp(36px, 4vw, 60px);
+  line-height: 1.04;
+  font-weight: 630;
+  letter-spacing: -.052em;
+  text-wrap: balance;
+}
+h1 span, h2 {
+  display: block;
+  font: 480 1.14em/1.05 Newsreader, Georgia, serif;
+  letter-spacing: -.045em;
+  margin-top: .08em;
+}
+p { color: var(--muted); text-wrap: pretty; font-size: clamp(16px, 1.3vw, 19px) }
+strong { color: var(--ink); font-weight: 640 }
+fieldset { position: relative; border: 0; padding: 0; min-width: 0 }
+legend, input { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden }
+label {
+  display: inline-block;
+  color: var(--muted);
+  cursor: pointer;
+  margin: 0 1.5em 16px 0;
+  padding: 10px 0 7px;
+  font-weight: 620;
+  border-bottom: 3px solid transparent;
+}
+label:last-of-type { margin-right: 0 }
+label:hover { color: var(--ink) }
+input:checked + label { color: var(--accent); border-color: currentColor }
+figure { display: none }
+#assign:checked ~ .assign,
+#review:checked ~ .review,
+#restore:checked ~ .restore { display: block }
+figure a { display: block; cursor: zoom-in; border-radius: 12px }
+figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: inherit;
+  box-shadow: 0 0 0 1px var(--rule), 0 8px 26px #341a0e10;
+}
+figcaption { margin-top: 18px; max-width: 72ch; color: var(--muted) }
+section {
+  align-items: start;
+  border-top: 1px solid var(--rule);
+  padding-top: 40px;
+  grid-template-columns: 2fr 3fr;
+}
+h2 { font-size: clamp(34px, 3.3vw, 46px); text-wrap: balance }
+section p + p { margin-top: 1em }
+kbd { font-family: inherit; color: var(--ink); font-weight: 600 }
+footer { flex-wrap: wrap; gap: 20px; border-top: 1px solid var(--rule); padding: 28px 0 48px }
+footer p { flex: 1 1 58ch; font-size: 15px; max-width: 75ch; margin-right: auto }
+@media (max-width: 840px) {
+  .intro, section { grid-template-columns: auto; gap: 18px }
+  .intro p { max-width: 56ch }
+  h1 { font-size: clamp(34px, 6.8vw, 52px) }
+}
+@media (max-width: 610px) {
+  header { gap: 10px; min-height: 68px; font-size: 14px }
+  header span { margin-left: auto; text-align: right }
+  .canvas { display: none }
+  .brand { font-size: 26px; gap: 4px }
+  .brand img { width: 34px; height: auto }
+  .intro { margin-bottom: 18px }
+  /* Keep the native flyout legible. A tap opens the complete window. */
+  figure a { overflow: hidden; aspect-ratio: 1 / 1.02; box-shadow: 0 0 0 1px var(--rule) }
+  figure img { width: 305%; margin-left: -205%; border-radius: 0; box-shadow: none }
+  fieldset { font-size: 0 }
+  label { font-size: clamp(12px, 3.5vw, 16px); margin-right: 3vw }
+  figcaption { font-size: 15px }
+  section { padding-top: 28px }
+}

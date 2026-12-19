@@ -11,6 +11,9 @@ use tokio::{
 };
 use webmcp_protocol::{TabId, ToolContentBlock, ToolInvocationResult};
 
+#[path = "agent_turn/parallel.rs"]
+mod parallel;
+
 fn page(id: u64) -> TabToolsSnapshot {
     let origin = format!("https://site{id}.example");
     TabToolsSnapshot{
@@ -180,7 +183,7 @@ async fn attachments_and_all_tabs_allow_explicit_targets_without_switching() {
         TabExposurePolicy::ActiveTabOnly,
         TabExposurePolicy::AllTabsNamespaced,
     ] {
-        let mut channel = public.agent_channel().unwrap();
+        let channel = public.agent_channel().unwrap();
         let hub = channel.hub();
         let mut snap = snapshot(1, &[2]);
         snap.exposure_policy = policy;
@@ -214,6 +217,14 @@ async fn attachments_and_all_tabs_allow_explicit_targets_without_switching() {
         channel.invalidate_tab(TabId(2));
         assert!(!channel.accepts(stamp, TabId(2)));
         assert!(channel.accepts(stamp, TabId(1)));
+        assert!(
+            !hub.list_effective_tools()
+                .iter()
+                .any(|t| t.name == "tab2__lookup")
+        );
+        let mut fresh = snapshot(1, &[2]);
+        fresh.exposure_policy = policy;
+        channel.publish(fresh);
         for (name, expected) in [("lookup", 1), ("tab2__lookup", 2)] {
             let (_, cmd, result) = call(&hub, &mut rx, name, json!({})).await;
             let McpCommand::InvokePageTool {

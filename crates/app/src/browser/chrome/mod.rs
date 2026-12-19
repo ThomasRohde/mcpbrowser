@@ -151,6 +151,7 @@ impl BrowserApp {
         if self.chrome.panel.is_some()
             || self.omnibox.open
             || self.command_palette_open
+            || self.overview.is_open()
             || self.chrome.drag.dragging()
         {
             return;
@@ -178,6 +179,7 @@ impl BrowserApp {
     }
 
     fn prepare_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_agents_overview(window, cx);
         self.clear_hint(cx);
         if let Some(host) = &self.webview_host {
             host.focus_host_window();

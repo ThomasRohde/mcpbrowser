@@ -23,7 +23,7 @@ pub(super) struct CanvasHost {
     foreground: Option<TabId>,
     showing_sidebar: bool,
     pending: HashMap<TabId, runtime::SiteCall>,
-    current: Option<Activity>,
+    current: HashMap<TabId, Activity>,
     recent: Vec<Activity>,
 }
 
@@ -52,24 +52,28 @@ struct Activity {
 
 impl CanvasHost {
     pub(super) fn start_task(&mut self, tab: Option<TabId>, provider: AgentKind) {
-        self.current = tab.map(|tab| Activity {
-            id: Uuid::new_v4(),
+        let Some(tab) = tab else { return };
+        self.current.insert(
             tab,
-            provider,
-            status: "Running",
-            steps: 0,
-            started: chrono::Local::now(),
-        });
+            Activity {
+                id: Uuid::new_v4(),
+                tab,
+                provider,
+                status: "Running",
+                steps: 0,
+                started: chrono::Local::now(),
+            },
+        );
     }
 
-    pub(super) fn task_step(&mut self) {
-        if let Some(task) = &mut self.current {
+    pub(super) fn task_step(&mut self, tab: TabId) {
+        if let Some(task) = self.current.get_mut(&tab) {
             task.steps += 1;
         }
     }
 
-    pub(super) fn end_task(&mut self, status: &'static str) {
-        if let Some(mut task) = self.current.take() {
+    pub(super) fn end_task(&mut self, tab: TabId, status: &'static str) {
+        if let Some(mut task) = self.current.remove(&tab) {
             task.status = status;
             self.recent.insert(0, task);
             self.recent.truncate(30);
@@ -136,14 +140,15 @@ fn tab_rows(tabs: &[&TabState], active: TabId) -> Vec<Value> {
 
 impl BrowserApp {
     fn activity_rows(&self, tabs: &[&TabState]) -> Vec<Value> {
-        self.canvas.current.iter().chain(&self.canvas.recent).filter_map(|a|{
+        self.canvas.current.values().chain(&self.canvas.recent).filter_map(|a|{
             let tab = tabs.iter().find(|t| t.id == a.tab)?;
-            let state = match a.status {
-                "Running" if self.agent_task.as_ref().is_some_and(|t| t.paused.is_some()) => "Paused",
-                "Running" if self.queued_prompt.is_some() => "Connecting",
-                "Running" if !self.agent_permissions.is_empty() || self.pending_approvals.iter().any(|p| p.turn.is_some()) => "Needs approval",
-                other => other,
-            };
+            let state = if a.status == "Running" && self.agents.sessions.contains_key(&a.tab) {
+                match self.session_state(a.tab) {
+                    super::Activity::Working => "Running",
+                    super::Activity::Approval => "Needs approval",
+                    other => other.label(),
+                }
+            } else { a.status };
             Some(json!({"id":a.id.to_string(),"tabId":a.tab.0,"title":safe_title(&tab.title,&tab.url),
                 "domain":domain(&tab.url), "provider":a.provider.short_label(), "status":state,
                 "running":a.status=="Running","calls":a.steps,"started":a.started.format("%H:%M").to_string()}))
@@ -182,14 +187,20 @@ impl BrowserApp {
         ToolDiscovery { canvas: self.canvas_environment(tab), ..tab.discovery() }
     }
 
-    pub(super) fn describe_ternlet(&self, args: Value, embedded: bool) -> Result<Value, String> {
+    pub(super) fn describe_ternlet(
+        &self,
+        args: Value,
+        owner: Option<TabId>,
+    ) -> Result<Value, String> {
         let q: Query = serde_json::from_value(args).map_err(|_| "Invalid discovery query")?;
         let topic = q.topic.as_deref().unwrap_or("overview");
         if q.preview.is_some() && topic != "settings" {
             return Err("Use preview with topic settings".into());
         }
+        let embedded = owner.is_some();
+        let session = &self.agents[owner.unwrap_or(self.active_tab_id)];
         let task = if embedded {
-            Some(self.agent_task.as_ref().ok_or("Turn ended")?)
+            Some(session.task.as_ref().ok_or("Turn ended")?)
         } else {
             None
         };
@@ -200,7 +211,7 @@ impl BrowserApp {
         let tabs: Vec<_> = self
             .tabs
             .iter()
-            .filter(|t| !t.is_inprivate && task.is_none_or(|a| a.allows(t)))
+            .filter(|t| !t.is_inprivate && task.is_none_or(|a| !t.loading && a.allows(t)))
             .filter(|t| q.tab_id.is_none_or(|id| id == t.id.0))
             .collect();
         if q.tab_id.is_some() && tabs.is_empty() {
@@ -239,7 +250,13 @@ impl BrowserApp {
             "workspace" => page(&q, tab_rows(&tabs, active)),
             "tasks" => page(&q, self.activity_rows(&tabs)),
             "agents" => {
-                let current = self.settings.selected_agent;
+                let visible = embedded || self.active_tab().is_some_and(|t| !t.is_inprivate);
+                let current = if visible {
+                    session.kind
+                } else {
+                    self.settings.selected_agent
+                };
+                let connected = visible && session.connected.is_some();
                 let choices = [
                     AgentKind::Antigravity,
                     AgentKind::GitHubCopilot,
@@ -249,9 +266,9 @@ impl BrowserApp {
                     AgentKind::DirectApi,
                     AgentKind::CustomAcp,
                 ];
-                json!({"selected":current,"connected":self.agent_connected_name.is_some(),
+                json!({"selected":current,"connected":connected,
                     "providers":choices.map(|p|json!({"id":p, "label":p.display_name(),
-                        "status":if p==current && self.agent_connected_name.is_some() {"connected"}
+                        "status":if p==current && connected {"connected"}
                         else if matches!(p,AgentKind::DirectApi|AgentKind::CustomAcp) {"requires configuration"}
                         else if p.is_installed() {"available"} else {"unavailable"}}))})
             }
@@ -275,7 +292,9 @@ impl BrowserApp {
                                 .settings
                                 .denied_origins
                                 .contains(&storage::split_scope_key(&t.origin).0);
-                        tools.push(json!({"tabId":tab.id.0,"name":clipped(&t.name),"source":t.source,
+                        let namespaced = embedded || policy == TabExposurePolicy::AllTabsNamespaced;
+                        let name = mcp_hub::page_tool_name(active, tab.id, &t.name, namespaced);
+                        tools.push(json!({"tabId":tab.id.0,"name":clipped(&name),"source":t.source,
                             "origin":clipped(&t.origin),"readOnly":t.is_read_only(),
                             "status":if blocked {"disabled"} else if self.settings.approved_origins.contains(&t.origin)
                                 || (t.is_read_only() && self.settings.auto_approve_readonly) {"available"} else {"approval required"}}));
@@ -334,12 +353,16 @@ mod tests {
     fn no_private_or_duplicate_task_records() {
         let mut host = CanvasHost::default();
         host.start_task(None, AgentKind::OpenAiCodex);
-        host.end_task("Stopped");
+        host.end_task(TabId(2), "Stopped");
         assert!(host.recent.is_empty());
         host.start_task(Some(TabId(2)), AgentKind::OpenAiCodex);
-        host.task_step();
-        host.end_task("Completed");
-        host.end_task("Stopped");
+        host.start_task(Some(TabId(3)), AgentKind::GitHubCopilot);
+        host.task_step(TabId(2));
+        host.task_step(TabId(3));
+        host.task_step(TabId(3));
+        host.end_task(TabId(2), "Completed");
+        assert_eq!(host.current[&TabId(3)].steps, 2);
+        host.end_task(TabId(2), "Stopped");
         assert_eq!(host.recent.len(), 1);
         assert_eq!(host.recent[0].steps, 1);
         assert_eq!(host.recent[0].status, "Completed");
@@ -383,5 +406,33 @@ mod tests {
                 .all(|t| t.is_new_tab() && t.is_inprivate)
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A background agent may inspect an attached Canvas. It must not replace
+/// the document the user is currently looking at.
+pub(super) fn changes_visible_document(tool: &str, args: &serde_json::Value) -> bool {
+    matches!(tool, "canvas_open" | "canvas_create")
+        || (tool == "canvas_snapshot" && args.get("open").and_then(|v| v.as_bool()) == Some(true))
+}
+
+#[cfg(test)]
+mod document_switch_tests {
+    use super::changes_visible_document;
+    use serde_json::json;
+
+    #[test]
+    fn opening_a_fork_changes_the_visible_document_but_saving_does_not() {
+        assert!(changes_visible_document("canvas_create", &json!({})));
+        assert!(changes_visible_document("canvas_open", &json!({"id":"x"})));
+        assert!(changes_visible_document(
+            "canvas_snapshot",
+            &json!({"action":"fork","open":true})
+        ));
+        assert!(!changes_visible_document(
+            "canvas_snapshot",
+            &json!({"action":"fork"})
+        ));
+        assert!(!changes_visible_document("canvas_inspect", &json!({})));
     }
 }

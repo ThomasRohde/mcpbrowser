@@ -42,10 +42,16 @@ impl BrowserApp {
             && self.inspector_open
             && !self.settings_sheet_open
             && !self.command_palette_open
+            && !self.overview.is_open()
             && !self.omnibox.open
             && self.active_tab().is_some_and(|t| !t.is_inprivate)
-            && self.pending_approvals.is_empty()
-            && self.agent_permissions.is_empty()
+            && self.pending_for(self.active_tab_id).next().is_none()
+            && self.agent().permissions.is_empty()
+            && self
+                .agent()
+                .task
+                .as_ref()
+                .is_none_or(|t| t.paused.is_none())
     }
 
     pub(in crate::browser) fn open_canvas(

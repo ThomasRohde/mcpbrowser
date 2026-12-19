@@ -4,8 +4,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use webmcp_protocol::CustomToolSpec;
 
+mod session;
 mod site_tools;
+pub use session::preserve_original;
 pub use site_tools::ProfileTools;
+mod skills;
+pub use skills::{SiteSkillStore, site_skill_path_for_origin};
 
 pub const NEW_TAB_URL: &str = "ternlet://newtab";
 
@@ -172,10 +176,6 @@ pub fn site_skill_slug(origin: &str) -> String {
     } else {
         capped
     }
-}
-
-pub fn site_skill_path_for_origin(profile_name: &str, origin: &str) -> PathBuf {
-    site_skills_dir_for_profile(profile_name).join(format!("{}.md", site_skill_slug(origin)))
 }
 
 /// Extract `scheme://host[:port]` from a URL (empty for `about:blank` or invalid URLs).
@@ -549,6 +549,9 @@ impl HistoryStore {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedTab {
+    /// Opaque profile-local association. Runtime IDs and URLs are not identities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<uuid::Uuid>,
     pub url: String,
     pub title: String,
     #[serde(default)]
@@ -564,13 +567,6 @@ pub struct SavedSession {
 }
 
 impl SavedSession {
-    pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => Self::default(),
-        }
-    }
-
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         save_json(path, self)
     }
@@ -739,26 +735,7 @@ impl CustomToolStore {
 
             // Also migrate companion legacy Per-Site Skill file if present.
             let Some(site_skills_dir) = site_skills_dir else { continue };
-            let old_skill = site_skills_dir.join(format!(
-                "{}.md",
-                site_skill_slug("https://docs.google.com")
-            ));
-            let new_skill = site_skills_dir.join(format!("{}.md", site_skill_slug(&target_scope)));
-            if old_skill.try_exists()? {
-                let updated = std::fs::read_to_string(&old_skill)?.replacen(
-                    "# Site Skill — https://docs.google.com",
-                    &format!("# Site Skill — {target_scope}"),
-                    1,
-                );
-                if !new_skill.try_exists()? {
-                    site_tools::create_file(&new_skill, updated.as_bytes())?;
-                }
-                if std::fs::read(&new_skill)? == updated.as_bytes() {
-                    std::fs::remove_file(&old_skill)?;
-                } else {
-                    tracing::warn!(?new_skill, "Kept both differing Google Docs site skills");
-                }
-            }
+            skills::migrate_docs_skill(site_skills_dir, &target_scope)?;
         }
 
         Ok(changed)
@@ -978,38 +955,87 @@ Follow this playbook whenever building or refining custom WebMCP tools for a web
 ## Learned Lessons
 "#;
 
+// All approved skill edits are serialized by the UI. Also protect against
+// another process using this profile and manual edits outside Ternlet.
+fn skill_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("md.lock"))?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+fn read_skill(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn save_skill_if_current(
+    path: &Path,
+    expected: Option<&str>,
+    content: &str,
+) -> std::io::Result<()> {
+    if content.trim().is_empty() {
+        return Err(std::io::Error::other(
+            "Enter a global skill or choose Reset to Default.",
+        ));
+    }
+    let _lock = skill_lock(path)?;
+    if read_skill(path)?.as_deref() != expected {
+        return Err(std::io::Error::other(
+            "Skill changed since editing began. Reopen it before saving.",
+        ));
+    }
+    write_profile_file(path, content)
+}
+
 /// Helper for loading, saving, resetting, and appending lessons to `custom-webmcp-authoring.md`.
 pub struct CustomToolSkillStore;
 
 impl CustomToolSkillStore {
     pub fn load_or_seed(path: &Path) -> String {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            if !raw.trim().is_empty() {
-                return raw;
+        if let Ok(current) = read_skill(path) {
+            if let Some(raw) = current.as_ref().filter(|s| !s.trim().is_empty()) {
+                return raw.clone();
+            }
+            if let Err(error) =
+                save_skill_if_current(path, current.as_deref(), DEFAULT_CUSTOM_TOOLS_SKILL)
+            {
+                tracing::warn!(%error, "Cannot seed global skill");
             }
         }
-        Self::save(path, DEFAULT_CUSTOM_TOOLS_SKILL);
         DEFAULT_CUSTOM_TOOLS_SKILL.to_string()
     }
 
-    pub fn save(path: &Path, content: &str) {
-        if let Err(error) = write_profile_file(path, content) {
-            tracing::warn!(%error, "Unable to save skill");
-        }
-    }
-
+    #[cfg(test)]
     pub fn reset_to_default(path: &Path) -> String {
-        Self::save(path, DEFAULT_CUSTOM_TOOLS_SKILL);
+        save_skill_if_current(
+            path,
+            read_skill(path).unwrap().as_deref(),
+            DEFAULT_CUSTOM_TOOLS_SKILL,
+        )
+        .unwrap();
         DEFAULT_CUSTOM_TOOLS_SKILL.to_string()
     }
 
     pub fn append_lesson(
         path: &Path,
-        current: &str,
         title: &str,
         rationale: &str,
         rule_markdown: &str,
-    ) -> String {
+    ) -> std::io::Result<String> {
+        let _lock = skill_lock(path)?;
+        let current = read_skill(path)?.ok_or_else(|| {
+            std::io::Error::other("Global skill removed. Refresh before adding a lesson.")
+        })?;
         let mut next = current.trim_end().to_string();
         if !next.contains("## Learned Lessons") {
             next.push_str("\n\n## Learned Lessons");
@@ -1020,112 +1046,8 @@ impl CustomToolSkillStore {
             rationale.trim(),
             rule_markdown.trim()
         ));
-        Self::save(path, &next);
-        next
-    }
-}
-
-/// Summary metadata for a persisted Per-Site Skill file under `skills/sites/<slug>.md`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SiteSkillSummary {
-    pub origin: String,
-    pub path: PathBuf,
-    pub bytes: usize,
-}
-
-/// Helper for managing Per-Site Skill playbooks (`skills/sites/<origin-slug>.md`).
-pub struct SiteSkillStore;
-
-impl SiteSkillStore {
-    pub fn load(path: &Path) -> Option<String> {
-        let raw = std::fs::read_to_string(path).ok()?;
-        if raw.trim().is_empty() {
-            None
-        } else {
-            Some(raw)
-        }
-    }
-
-    pub fn exists_non_empty(path: &Path) -> bool {
-        Self::load(path).is_some()
-    }
-
-    pub fn save(path: &Path, content: &str) {
-        if let Err(error) = write_profile_file(path, content) {
-            tracing::warn!(%error, "Unable to save skill");
-        }
-    }
-
-    pub fn delete(path: &Path) -> bool {
-        if path.exists() {
-            std::fs::remove_file(path).is_ok()
-        } else {
-            false
-        }
-    }
-
-    pub fn append_lesson(
-        path: &Path,
-        origin: &str,
-        title: &str,
-        rationale: &str,
-        rule_markdown: &str,
-    ) -> String {
-        let base = Self::load(path).unwrap_or_else(|| {
-            format!(
-                "# Site Skill — {}\n\nSite-specific DOM notes, state schemas, tool usage tips, and workflows for `{}`.\n",
-                origin.trim(),
-                origin.trim()
-            )
-        });
-        let mut next = base.trim_end().to_string();
-        next.push_str(&format!(
-            "\n\n## {}\n_{}_\n\n{}\n",
-            title.trim(),
-            rationale.trim(),
-            rule_markdown.trim()
-        ));
-        Self::save(path, &next);
-        next
-    }
-
-    pub fn list_for_profile(profile_name: &str) -> Vec<SiteSkillSummary> {
-        let dir = site_skills_dir_for_profile(profile_name);
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                continue;
-            }
-            let Ok(raw) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            if raw.trim().is_empty() {
-                continue;
-            }
-            let origin = raw
-                .lines()
-                .next()
-                .and_then(|l| l.strip_prefix("# Site Skill — "))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    path.file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("site")
-                        .to_string()
-                });
-            out.push(SiteSkillSummary {
-                origin,
-                path,
-                bytes: raw.len(),
-            });
-        }
-        out.sort_by(|a, b| a.origin.cmp(&b.origin));
-        out
+        write_profile_file(path, &next)?;
+        Ok(next)
     }
 }
 
@@ -1222,11 +1144,11 @@ mod tests {
 
         let updated = CustomToolSkillStore::append_lesson(
             &tmp,
-            &seeded,
             "2048 Animation Wait",
             "Learned on play2048.co",
             "- Wait 150ms after dispatching arrow keydown before scraping tile positions.",
-        );
+        )
+        .unwrap();
         assert!(updated.contains("### 2048 Animation Wait"));
         assert!(std::fs::read_to_string(&tmp).unwrap().contains("150ms"));
 
@@ -1234,6 +1156,32 @@ mod tests {
         assert!(!reset.contains("2048 Animation Wait"));
         assert!(reset.contains("Batch & Compound Tools"));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn lessons_merge_against_disk_and_stale_editor_cannot_remove_them() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let global = root.join("global.md");
+        let before = CustomToolSkillStore::load_or_seed(&global);
+        CustomToolSkillStore::append_lesson(&global, "A", "A", "first").unwrap();
+        CustomToolSkillStore::append_lesson(&global, "B", "B", "second").unwrap();
+        assert!(save_skill_if_current(&global, Some(&before), "obsolete").is_err());
+        let text = std::fs::read_to_string(&global).unwrap();
+        assert!(text.contains("### A") && text.contains("### B"));
+        let site = skills::SiteSkillPath::new(&root, "https://a.test");
+        let first =
+            SiteSkillStore::append_lesson(&site, "https://a.test", "A", "", "alpha").unwrap();
+        let second =
+            SiteSkillStore::append_lesson(&site, "https://a.test", "B", "", "bravo").unwrap();
+        assert!(second.contains("alpha") && second.contains("bravo"));
+        assert!(SiteSkillStore::save_if_current(&site, Some(&first), "").is_err());
+        let lock = skill_lock(&root.join("https_a.test.md")).unwrap();
+        assert!(
+            SiteSkillStore::append_lesson(&site, "https://a.test", "C", "", "charlie").is_err()
+        );
+        assert_eq!(SiteSkillStore::load(&site).unwrap(), second);
+        drop(lock);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1245,10 +1193,8 @@ mod tests {
         );
         assert!(!site_skill_slug("https://evil.test/../../etc").contains(".."));
 
-        let tmp = std::env::temp_dir().join(format!(
-            "Ternlet-site-skill-test-{}.md",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let tmp = skills::SiteSkillPath::new(&root, "https://play2048.co");
         assert!(!SiteSkillStore::exists_non_empty(&tmp));
         let content = SiteSkillStore::append_lesson(
             &tmp,
@@ -1256,12 +1202,14 @@ mod tests {
             "Corner Strategy & Batch Moves",
             "Learned while playing 2048",
             "- Keep the highest tile in a corner and batch 3–5 moves via `play_moves`.",
-        );
+        )
+        .unwrap();
         assert!(content.contains("# Site Skill — https://play2048.co"));
         assert!(content.contains("## Corner Strategy & Batch Moves"));
         assert!(SiteSkillStore::exists_non_empty(&tmp));
-        assert!(SiteSkillStore::delete(&tmp));
+        SiteSkillStore::save_if_current(&tmp, Some(&content), "").unwrap();
         assert!(!SiteSkillStore::exists_non_empty(&tmp));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1311,11 +1259,13 @@ mod tests {
         let sess = SavedSession {
             tabs: vec![
                 SavedTab {
+                    conversation_id: Some(uuid::Uuid::new_v4()),
                     url: "https://github.com".into(),
                     title: "GitHub".into(),
                     pinned: true,
                 },
                 SavedTab {
+                    conversation_id: Some(uuid::Uuid::new_v4()),
                     url: NEW_TAB_URL.into(),
                     title: "New Tab".into(),
                     pinned: false,
@@ -1501,10 +1451,11 @@ mod tests {
         );
 
         let old_skill = tmp_dir.join(format!("{}.md", site_skill_slug("https://docs.google.com")));
-        SiteSkillStore::save(
+        write_profile_file(
             &old_skill,
             "# Site Skill — https://docs.google.com\n\nGoogle Docs notes.\n",
-        );
+        )
+        .unwrap();
 
         assert!(store.migrate_legacy_multi_app_packs(Some(&tmp_dir)).unwrap());
         assert!(store.get("https://docs.google.com").is_none());

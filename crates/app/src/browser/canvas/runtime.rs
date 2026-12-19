@@ -92,6 +92,7 @@ impl BrowserApp {
             .active_tab()
             .filter(|t| {
                 !self.command_palette_open
+                    && !self.overview.is_open()
                     && !self.omnibox.open
                     && !t.is_inprivate
                     && is_canvas(&t.url)
@@ -227,12 +228,15 @@ impl BrowserApp {
         } else if op == "continue" {
             // Only a foreground trusted editor can offer this fixed draft.
             // Never copy website text into chat, submit it or rebind a turn.
-            if self.agent_busy {
+            if id != self.active_tab_id {
+                Err("Open the Canvas editor in its own tab first.".into())
+            } else if self.agent().busy() {
                 Err("Finish the current agent turn before continuing here.".into())
             } else {
-                if self.prompt_input.read(cx).value().is_empty() {
+                let composer = self.agent().composer.clone();
+                if composer.read(cx).value().is_empty() {
                     let draft = "Continue our Canvas work in this built-in tab. Review the current canvas and propose the next changes here.";
-                    self.prompt_input.update(cx, |input, cx| {
+                    composer.update(cx, |input, cx| {
                         input.set_value(draft.to_string(), window, cx)
                     });
                 }

@@ -1,11 +1,22 @@
 mod canvas;
+mod lifecycle;
+mod overview;
+mod parallel_settings;
+mod provider;
+mod scheduler;
+mod sessions;
 mod chrome;
 mod task;
-use task::{AgentTask, PromptTargets};
+mod tool_versions;
+mod transcript;
+use overview::Activity;
+use sessions::{AgentSession, AgentSessions};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use task::{AgentTask, PromptTargets};
+use transcript::{PersistedChats, SavedChatSession};
 
 use chrono::Timelike as _;
 
@@ -137,6 +148,7 @@ gpui_kit::actions!(
         ZoomOut,
         ZoomReset,
         FocusAgentChat,
+        ShowAgents,
         OpenToolsInspector,
         ToggleSideDock,
         ToggleBookmarksBar,
@@ -183,6 +195,7 @@ pub fn bind_browser_keys(cx: &mut App) {
         KeyBinding::new("ctrl--", ZoomOut, None),
         KeyBinding::new("ctrl-0", ZoomReset, None),
         KeyBinding::new("ctrl-i", FocusAgentChat, None),
+        KeyBinding::new("ctrl-shift-k", ShowAgents, None),
         KeyBinding::new("ctrl-shift-i", OpenToolsInspector, None),
         KeyBinding::new("ctrl-b", ToggleSideDock, None),
         KeyBinding::new("ctrl-shift-b", ToggleBookmarksBar, None),
@@ -200,8 +213,10 @@ struct ResizeDrawer;
 #[derive(Debug, Clone)]
 struct TabState {
     id: TabId,
+    conversation_id: Uuid,
     evidence: chrome::Evidence,
     binding_epoch: Uuid,
+    document_epoch: Uuid,
     title: String,
     url: String,
     origin: String,
@@ -238,6 +253,7 @@ impl TabState {
         let is_nt = url == NEW_TAB_URL;
         Self {
             id,
+            conversation_id: Uuid::new_v4(),
             title: "New Tab".to_string(),
             evidence: chrome::Evidence::default(),
             url,
@@ -258,6 +274,7 @@ impl TabState {
             native_nav_api: false,
             native_tools: Vec::new(),
             binding_epoch: Uuid::new_v4(),
+            document_epoch: Uuid::new_v4(),
             has_site_tools_control: false,
             rescan_pending: false,
             tools: Vec::new(),
@@ -402,6 +419,7 @@ impl TabState {
     }
 
     fn reset_tools(&mut self) {
+        self.document_epoch = Uuid::new_v4();
         self.binding_epoch = Uuid::new_v4();
         self.native_tools.clear();
         self.has_site_tools_control = false;
@@ -413,6 +431,11 @@ impl TabState {
 }
 
 struct QueuedPrompt {
+    // Capture before waiting for a slot. Never redirect queued work after a
+    // Settings edit and never serialize credentials with the transcript.
+    custom: Option<agent_host::CustomAgentProfile>,
+    direct: Option<agent_host::DirectApiConfig>,
+    instructions: String,
     entry_id: usize,
     text: String,
 }
@@ -423,6 +446,7 @@ enum SettingsSection {
     Appearance,
     General,
     Notifications,
+    ParallelAgents,
     EdgeImport,
     WebMcp,
     SkillsAndTools,
@@ -432,6 +456,7 @@ enum SettingsSection {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ClosedTab {
+    chat_id: Option<usize>,
     id: TabId,
     position: usize,
     url: String,
@@ -476,7 +501,8 @@ fn trim_downloads(items: &mut Vec<DownloadItem>) {
 }
 
 /// Both inspector and MCP calls belong to a specific tab and tool registration.
-/// A tab may have several concurrent MCP requests even though the runner shows one.
+/// Only one page or custom invocation can own a document's interactive
+/// confirmation at a time. CDP reads and distinct tabs remain independent.
 struct PendingToolCall {
     call_id: String,
     tab_id: TabId,
@@ -513,6 +539,10 @@ impl PendingToolCall {
             return None;
         }
         pending.remove(&result.call_id)
+    }
+
+    fn busy_on<'a>(mut calls: impl Iterator<Item = &'a Self>, tab_id: TabId) -> bool {
+        calls.any(|call| call.tab_id == tab_id)
     }
 
     fn bridge_ids_for_tab(pending: &HashMap<String, Self>, tab_id: TabId) -> Vec<String> {
@@ -574,6 +604,8 @@ impl PendingApprovalAction {
 
 struct PendingApproval {
     turn: Option<mcp_hub::TurnStamp>,
+    decision: Option<(bool, bool)>,
+    revision: u64,
     call_id: String,
     tab_id: TabId,
     tool_name: String,
@@ -782,56 +814,7 @@ enum PaletteAction {
     ExportJson,
     FocusUrl,
     FocusAgent,
-}
-
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PersistedChats {
-    #[serde(default)]
-    active_entries: Vec<ChatEntry>,
-    #[serde(default)]
-    history: Vec<SavedChatSession>,
-}
-
-impl PersistedChats {
-    fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        storage::write_profile_file(path, serde_json::to_vec(self)?)
-    }
-
-    fn clear_archive(
-        path: &std::path::Path,
-        active_entries: &[ChatEntry],
-        history: &mut Vec<SavedChatSession>,
-    ) -> std::io::Result<()> {
-        Self { active_entries: active_entries.to_vec(), history: Vec::new() }.save(path)?;
-        history.clear();
-        Ok(())
-    }
-
-    fn load(path: &std::path::Path) -> Self {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
-        };
-        if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
-            return parsed;
-        }
-        // Backwards compatibility with earlier bare Vec<SavedChatSession> files
-        if let Ok(history) = serde_json::from_str::<Vec<SavedChatSession>>(&raw) {
-            return Self {
-                active_entries: Vec::new(),
-                history,
-            };
-        }
-        Self::default()
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct SavedChatSession {
-    id: usize,
-    title: String,
-    agent: AgentKind,
-    entries: Vec<ChatEntry>,
+    Agents,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -853,6 +836,9 @@ enum ChatEntry {
     },
     ToolCall {
         id: usize,
+        // Keep a receipt, never the provider correlation key or raw tool
+        // payload. An argument or reply can include credentials or a token.
+        #[serde(default, skip_serializing)]
         tool_call_id: String,
         // A live request ID is only meaningful in its originating process.
         #[serde(skip)]
@@ -860,7 +846,9 @@ enum ChatEntry {
         title: String,
         raw_tool_name: String,
         status: String,
+        #[serde(default, skip_serializing)]
         arguments: Option<serde_json::Value>,
+        #[serde(default, skip_serializing)]
         result: Option<String>,
         duration_ms: Option<u64>,
         ok: Option<bool>,
@@ -911,11 +899,13 @@ pub struct BrowserApp {
     settings_save_failed: bool,
     history_path: PathBuf,
     session: chrome::SessionWriter,
+    session_writable: bool,
     chats_path: PathBuf,
     skill_path: PathBuf,
     settings: AppSettings,
     history: HistoryStore,
     custom_tools: ProfileTools,
+    tool_versions: tool_versions::ToolVersions,
     custom_skill_text: String,
     /// Favicons for favorites, by host.
     favicons: FaviconCache,
@@ -944,24 +934,21 @@ pub struct BrowserApp {
     downloads: Vec<DownloadItem>,
     downloads_open: bool,
     args_input: Entity<TextareaState>,
-    prompt_input: Entity<TextareaState>,
     custom_cmd_input: Entity<InputState>,
     custom_args_input: Entity<InputState>,
     custom_env_input: Entity<TextareaState>,
     system_ctx_input: Entity<TextareaState>,
     direct_url_input: Entity<InputState>,
-    direct_model_input: Entity<InputState>,
     direct_key_input: Entity<InputState>,
     direct_key_url: String,
-    direct_session_config: Option<agent_host::DirectApiConfig>,
     cookie_paste_input: Entity<TextareaState>,
     skill_editor_input: Entity<TextareaState>,
     site_skill_editor_input: Entity<TextareaState>,
     editing_site_skill_origin: Option<String>,
+    editing_site_skill_base: Option<String>,
     edge_profiles: Vec<edge_import::EdgeProfile>,
     selected_edge_profile_idx: usize,
     edge_import_status: Option<String>,
-    chat_scroller: Entity<MessageScrollerState>,
     command_state: Entity<CommandState>,
     command_palette_open: bool,
     omnibox: OmniboxDropdown,
@@ -972,7 +959,7 @@ pub struct BrowserApp {
     settings_sheet_open: bool,
     /// Temporary focus mode never replaces the saved split.
     drawer_maximized: bool,
-    traces: Vec<TraceEvent>,
+    traces: HashMap<TabId, Vec<TraceEvent>>,
     report_notice: Option<String>,
     status_toast: Option<(TabId, String, bool)>,
     status_toast_timer: Option<Task<()>>,
@@ -988,31 +975,17 @@ pub struct BrowserApp {
     pending_approvals: Vec<PendingApproval>,
     /// Snapshots from all favorite surfaces, most recent last.
     favorites_undo: Vec<Vec<Bookmark>>,
-    attached_tab_ids: Vec<TabId>,
     copied_notice: Option<String>,
-    copied_message_id: Option<usize>,
 
-    // Embedded agent state
-    agent_session: Option<AgentSessionHandle>,
-    agent_session_gen: u64,
-    agent_status: String,
-    agent_connected_name: Option<String>,
-    agent_selectors: Vec<SessionSelector>,
-    /// False for an unsaved or replaced custom adapter.
-    remember_session_pickers: bool,
-    agent_permissions: Vec<(Uuid, String, oneshot::Sender<bool>)>,
-    agent_busy: bool,
-    agent_task: Option<AgentTask>,
-    agent_history_start: usize,
-    agent_channel: Option<mcp_hub::AgentChannel>,
-    last_work_tab: Option<TabId>,
-    queued_prompt: Option<QueuedPrompt>,
-    last_user_prompt: Option<String>,
-    chat_entries: Vec<ChatEntry>,
+    agents: AgentSessions,
+    overview: overview::Overview,
     chat_history: Vec<SavedChatSession>,
     next_session_id: usize,
-    expanded_tool_calls: HashSet<usize>,
     next_chat_id: usize,
+    chat_writer: transcript::Writer,
+    chat_revision: u64,
+    chat_writable: bool,
+    shutdown: bool,
 
     // Schema Form Runner state
     runner_mode: RunnerMode,
@@ -1044,7 +1017,6 @@ pub struct BrowserApp {
     resize_settle_gen: u64,
 
     // Agent attention alerts (sound + Windows taskbar badge/flash)
-    unseen_agent_completion: bool,
     last_attention_chime_at: Option<std::time::Instant>,
     /// A debounced chat-history save is already scheduled.
     chat_save_scheduled: bool,
@@ -1061,6 +1033,7 @@ fn startup_tabs(
 ) -> (Vec<TabState>, usize) {
     let mut tabs = Vec::new();
     let mut active = 0;
+    let mut restored = HashSet::new();
     for (index, saved_tab) in saved.tabs.into_iter().enumerate() {
         if saved_tab.url.trim().is_empty() {
             continue;
@@ -1075,6 +1048,12 @@ fn startup_tabs(
             .or_else(|| storage::moved_canvas_url(&saved_tab.url))
             .unwrap_or(saved_tab.url);
         let mut tab = TabState::new(TabId(tabs.len() as u64 + 1), url);
+        if let Some(key) = saved_tab
+            .conversation_id
+            .filter(|k| !k.is_nil() && restored.insert(*k))
+        {
+            tab.conversation_id = key;
+        }
         if !saved_tab.title.trim().is_empty() {
             tab.title = saved_tab.title;
         }
@@ -1102,9 +1081,14 @@ fn tab_is_inprivate(tabs: &[TabState], id: TabId) -> Option<bool> {
     tabs.iter().find(|t| t.id == id).map(|t| t.is_inprivate)
 }
 
-fn record_tab_trace(tabs: &[TabState], traces: &mut Vec<TraceEvent>, event: TraceEvent) {
-    // Reports include this shared trace even after switching or closing tabs.
+fn record_tab_trace(
+    tabs: &[TabState],
+    traces: &mut HashMap<TabId, Vec<TraceEvent>>,
+    event: TraceEvent,
+) {
+    // A noisy background tab must not evict another tab’s diagnostics.
     if tab_is_inprivate(tabs, event.tab_id) == Some(false) {
+        let traces = traces.entry(event.tab_id).or_default();
         traces.insert(0, event);
         traces.truncate(250);
     }
@@ -1133,28 +1117,7 @@ impl BrowserApp {
         )));
         let custom_tools = ProfileTools::load(&storage::profile_dir(&profile_name));
         let custom_skill_text = CustomToolSkillStore::load_or_seed(&skill_path);
-        let persisted_store = PersistedChats::load(&chats_path);
-        let mut persisted_active_chat = persisted_store.active_entries;
-        interrupt_pending_cards(&mut persisted_active_chat);
-        let persisted_chats = persisted_store.history;
-        let next_session_id = persisted_chats
-            .iter()
-            .map(|s| s.id)
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let next_chat_id = persisted_active_chat
-            .iter()
-            .chain(persisted_chats.iter().flat_map(|s| s.entries.iter()))
-            .filter_map(|e| match e {
-                ChatEntry::User { id, .. }
-                | ChatEntry::Assistant { id, .. }
-                | ChatEntry::ToolCall { id, .. } => Some(*id),
-                ChatEntry::Notice { .. } => None,
-            })
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let (persisted_store, chat_writable) = PersistedChats::load(&chats_path, &settings);
 
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1180,13 +1143,6 @@ impl BrowserApp {
                 .default_value("{}")
         });
 
-        let prompt_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .submit_on_enter(true)
-                .placeholder("Ask the agent…")
-        });
-        let initial_chat_count = persisted_active_chat.len();
-        let chat_scroller = cx.new(|cx| MessageScrollerState::new(initial_chat_count, cx));
         let command_state = cx.new(|cx| CommandState::new(window, cx));
         let root_focus = cx.focus_handle();
         // Keyboard shortcuts need a mounted dispatch target even before the
@@ -1225,12 +1181,6 @@ impl BrowserApp {
             InputState::new(window, cx)
                 .placeholder("https://api.anthropic.com/v1 (Claude) or an OpenAI-compatible URL such as http://localhost:11434/v1")
                 .default_value(settings.direct_api.base_url.clone())
-        });
-
-        let direct_model_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("e.g. claude-opus-5-5, claude-sonnet-5-5, gemini-2.5-flash, qwen3:8b")
-                .default_value(settings.direct_api.model.clone())
         });
 
         let direct_key_input = cx.new(|cx| {
@@ -1312,26 +1262,21 @@ impl BrowserApp {
             this.on_runner_edit(event, cx);
         });
 
-        let prompt_sub = cx.subscribe_in(&prompt_input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) && !this.settings_sheet_open {
-                this.send_agent_prompt(None, window, cx);
-            }
-        });
-
         let (webview_host, host_error, event_rx) =
             init_webview_host(window, &profile_name, settings.bridge_config.clone());
 
-        let saved = if settings.restore_session {
-            SavedSession::load(&session_path)
-        } else {
-            SavedSession::default()
-        };
+        let (mut saved, session_writable) = SavedSession::load(&session_path);
+        if !settings.restore_session {
+            saved = SavedSession::default();
+        }
         let canvas = canvas::CanvasHost::load(&settings_path);
         let (mut initial_tabs, active_tab_index) =
             startup_tabs(saved, &favorites_base_url, &playground_url, &canvas);
         let next_tab_id = initial_tabs.len() as u64 + 1;
 
         let active_tab_id = initial_tabs[active_tab_index].id;
+        let (agents, chat_history, next_session_id, next_chat_id) =
+            persisted_store.restore(&initial_tabs, active_tab_id, &settings, window, cx);
         let active_initial_url = initial_tabs[active_tab_index].url.clone();
 
         if let Some(host) = &webview_host {
@@ -1363,6 +1308,7 @@ impl BrowserApp {
                     let keep_going = this
                         .update_in(cx, |app, window, cx| {
                             app.handle_host_event(ev, window, cx);
+                            app.drive_agents(window, cx);
                         })
                         .is_ok();
                     if !keep_going {
@@ -1379,6 +1325,7 @@ impl BrowserApp {
                     let keep_going = this
                         .update_in(cx, |app, window, cx| {
                             app.handle_mcp_command(cmd, window, cx);
+                            app.drive_agents(window, cx);
                         })
                         .is_ok();
                     if !keep_going {
@@ -1392,14 +1339,18 @@ impl BrowserApp {
         let window_bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
             this.on_window_bounds_changed(window, cx);
         });
-        let window_activation_sub = cx.observe_window_activation(window, |this, window, _cx| {
+        let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active()
                 || this
                     .webview_host
                     .as_ref()
                     .is_some_and(|h| h.is_window_foreground())
             {
-                this.unseen_agent_completion = false;
+                if this.agent().unread {
+                    this.agents[this.active_tab_id].unread = false;
+                    this.schedule_chat_save(cx);
+                    cx.notify();
+                }
                 this.sync_taskbar_attention(false);
             }
         });
@@ -1421,7 +1372,6 @@ impl BrowserApp {
         })
         .detach();
 
-        let agent_selectors = settings.cached_agent_selectors();
         let mut app = Self {
             canvas,
             playground_url,
@@ -1439,12 +1389,14 @@ impl BrowserApp {
             settings_save_failed: false,
             history_path,
             session: chrome::SessionWriter::new(session_path, cx),
+            session_writable,
             chats_path,
             skill_path,
             chrome: chrome::Chrome::new(&settings.bookmarks, window, cx),
             settings,
             history,
             custom_tools,
+            tool_versions: Default::default(),
             custom_skill_text,
             favicons,
             native_banner_dismissed_origins: HashSet::new(),
@@ -1468,24 +1420,21 @@ impl BrowserApp {
             downloads: Vec::new(),
             downloads_open: false,
             args_input,
-            prompt_input,
             custom_cmd_input,
             custom_args_input,
             custom_env_input,
             system_ctx_input,
             direct_url_input,
-            direct_model_input,
             direct_key_input,
             direct_key_url,
-            direct_session_config: None,
             cookie_paste_input,
             skill_editor_input,
             site_skill_editor_input,
             editing_site_skill_origin: None,
+            editing_site_skill_base: None,
             edge_profiles,
             selected_edge_profile_idx: 0,
             edge_import_status: None,
-            chat_scroller,
             command_state,
             command_palette_open: false,
             omnibox: OmniboxDropdown::default(),
@@ -1495,21 +1444,20 @@ impl BrowserApp {
                 url_edits_sub,
                 start_search_sub,
                 args_sub,
-                prompt_sub,
                 window_bounds_sub,
                 window_activation_sub,
                 // Chat saves are debounced; write any pending entries before exit.
-                cx.on_app_quit(|this, _cx| {
-                    this.flush_chat_history();
+                cx.on_app_quit(|this, cx| {
+                    this.finish_sessions(cx);
                     this.session.finish();
                     async {}
                 }),
-                cx.on_release(|this, _cx| this.flush_chat_history()),
+                cx.on_release(|this, cx| this.finish_sessions(cx)),
             ],
             inspector_open: true,
             settings_sheet_open: false,
             drawer_maximized: false,
-            traces: Vec::new(),
+            traces: HashMap::new(),
             report_notice: None,
             status_toast: None,
             status_toast_timer: None,
@@ -1519,28 +1467,16 @@ impl BrowserApp {
             expired_custom_execs: HashMap::new(),
             pending_approvals: Vec::new(),
             favorites_undo: Vec::new(),
-            attached_tab_ids: Vec::new(),
             copied_notice: None,
-            copied_message_id: None,
-            agent_session: None,
-            agent_session_gen: 0,
-            agent_status: "Offline".to_string(),
-            agent_connected_name: None,
-            agent_selectors,
-            remember_session_pickers: true,
-            agent_permissions: Vec::new(),
-            agent_busy: false,
-            agent_task: None,
-            agent_history_start: 0,
-            agent_channel: None,
-            last_work_tab: None,
-            queued_prompt: None,
-            last_user_prompt: None,
-            chat_entries: persisted_active_chat,
-            chat_history: persisted_chats,
+            agents,
+            overview: overview::Overview::new(cx),
+            chat_history,
             next_session_id,
-            expanded_tool_calls: HashSet::new(),
             next_chat_id,
+            chat_writer: transcript::Writer::default(),
+            chat_revision: 0,
+            chat_writable,
+            shutdown: false,
             runner_mode: RunnerMode::Form,
             form_fields: Vec::new(),
             runner_error: None,
@@ -1565,12 +1501,28 @@ impl BrowserApp {
             last_window_maximized: initial_window_maximized,
             last_window_viewport_size: initial_window_viewport_size,
             resize_settle_gen: 0,
-            unseen_agent_completion: false,
             last_attention_chime_at: None,
             chat_save_scheduled: false,
             webview_browser_exited: false,
         };
 
+        app.save_session();
+        if !session_writable {
+            app.set_status_toast(
+                "Browser session protected. New tabs cannot be saved.",
+                true,
+                cx,
+            );
+        }
+        if !chat_writable {
+            app.set_status_toast(
+                "Chat file protected. New conversations cannot be saved.",
+                true,
+                cx,
+            );
+        } else if !app.chat_history.is_empty() || app.agents.sessions.len() > 1 {
+            app.schedule_chat_save(cx);
+        }
         app.sync_mcp_hub();
         app.mcp_hub
             .set_approval_timeout(app.settings.approval_timeout());
@@ -1604,8 +1556,14 @@ impl BrowserApp {
 
     fn set_approval_timeout_secs(&mut self, secs: u64, cx: &mut Context<Self>) {
         self.settings.approval_timeout_secs = secs;
-        if let Some(ch) = &self.agent_channel {
-            ch.hub().set_approval_timeout(self.settings.approval_timeout());
+        for ch in self
+            .agents
+            .sessions
+            .values()
+            .filter_map(|s| s.channel.as_ref())
+        {
+            ch.hub()
+                .set_approval_timeout(self.settings.approval_timeout());
         }
         self.mcp_hub
             .set_approval_timeout(self.settings.approval_timeout());
@@ -1625,12 +1583,30 @@ impl BrowserApp {
         if !self.settings.agent_attention_taskbar {
             return TaskbarAttention::None;
         }
-        let pending_count = self.pending_approvals.len() + self.agent_permissions.len()
-            + usize::from(self.agent_task.as_ref().is_some_and(|a| a.paused.is_some()))
-            + self.tabs.iter().filter(|t| t.pending_hitl.is_some()).count();
-        if pending_count > 0 {
+        let pending_count = self
+            .pending_approvals
+            .iter()
+            .filter(|r| r.decision.is_none())
+            .count()
+            + self
+                .agents
+                .sessions
+                .values()
+                .map(|s| {
+                    s.permissions.iter().filter(|p| p.answer.is_none()).count()
+                        + usize::from(s.task.as_ref().is_some_and(|a| a.paused.is_some()))
+                })
+                .sum::<usize>()
+            + self
+                .tabs
+                .iter()
+                .filter(|t| t.pending_hitl.is_some())
+                .count();
+        if pending_count > 0 && self.settings.parallel_agents.notify_attention {
             TaskbarAttention::ApprovalNeeded(pending_count)
-        } else if self.unseen_agent_completion {
+        } else if self.settings.parallel_agents.notify_completion
+            && self.agents.sessions.values().any(|s| s.unread)
+        {
             TaskbarAttention::AgentFinished
         } else {
             TaskbarAttention::None
@@ -1674,6 +1650,9 @@ impl BrowserApp {
             return;
         }
 
+        if self.overview.is_open() && !self.inspector_open {
+            self.sync_viewport_visibility();
+        }
         cx.notify();
         self.resize_settle_gen = self.resize_settle_gen.wrapping_add(1);
         let settle_gen = self.resize_settle_gen;
@@ -2039,8 +2018,13 @@ impl BrowserApp {
     }
 
     fn can_maximize_drawer(&self) -> bool {
-        self.pending_approvals.is_empty() && self.agent_permissions.is_empty()
-            && self.agent_task.as_ref().is_none_or(|a| a.paused.is_none())
+        self.pending_for(self.active_tab_id).next().is_none()
+            && self.agent().permissions.is_empty()
+            && self
+                .agent()
+                .task
+                .as_ref()
+                .is_none_or(|a| a.paused.is_none())
     }
 
     fn toggle_drawer_maximized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2075,181 +2059,30 @@ impl BrowserApp {
         cx.notify();
     }
 
-    fn push_chat_entry(&mut self, entry: ChatEntry, cx: &mut Context<Self>) {
-        self.chat_entries.push(entry);
-        self.chat_scroller.update(cx, |scroller, cx| {
-            scroller.append(1, cx);
-        });
-        self.schedule_chat_save(cx);
-    }
-
-    /// Write chat history soon, at most once per `CHAT_SAVE_DEBOUNCE`. Long agent runs add
-    /// entries many times per second; writing the whole file each time blocks the UI thread.
-    fn schedule_chat_save(&mut self, cx: &mut Context<Self>) {
-        if self.chat_save_scheduled {
-            return;
-        }
-        self.chat_save_scheduled = true;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(CHAT_SAVE_DEBOUNCE).await;
-            let _ = this.update(cx, |app, _cx| {
-                if app.chat_save_scheduled {
-                    app.save_chat_history();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Write chat history now if a debounced save is still pending.
-    fn flush_chat_history(&mut self) {
-        if self.chat_save_scheduled {
-            self.save_chat_history();
-        }
-    }
-
-    fn save_chat_history(&mut self) {
-        self.chat_save_scheduled = false;
-        let store = PersistedChats {
-            active_entries: self.chat_entries.clone(),
-            history: self.chat_history.clone(),
-        };
-        if let Err(error) = store.save(&self.chats_path) {
-            tracing::warn!(%error, "Chat history could not be saved");
-        }
-    }
-
-    fn clear_archived_chats(&mut self, cx: &mut Context<Self>) {
-        match PersistedChats::clear_archive(&self.chats_path, &self.chat_entries, &mut self.chat_history) {
-            Ok(()) => {
-                self.chat_save_scheduled = false;
-                self.set_status_toast("Cleared saved chats. Current chat kept.", false, cx);
-            }
-            Err(error) => {
-                tracing::warn!(%error, "Could not clear saved chats");
-                self.set_status_toast("Could not clear saved chats. Check profile access and retry.", true, cx);
-            }
-        }
-        cx.notify();
-    }
-
     fn toggle_attached_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        if let Some(pos) = self.attached_tab_ids.iter().position(|id| *id == tab_id) {
-            self.attached_tab_ids.remove(pos);
+        if self.active_tab().is_none_or(|t| t.is_inprivate) {
+            return;
+        }
+        let attached = &mut self.agents[self.active_tab_id].attached;
+        if let Some(pos) = attached.iter().position(|id| *id == tab_id) {
+            attached.remove(pos);
         } else if self.tabs.iter().any(|t| t.id == tab_id && t.can_attach()) {
-            self.attached_tab_ids.push(tab_id);
+            attached.push(tab_id);
         }
         cx.notify();
-    }
-
-    fn archive_current_chat(&mut self) {
-        if self.chat_entries.is_empty() {
-            return;
-        }
-        interrupt_pending_cards(&mut self.chat_entries);
-        let title = self
-            .chat_entries
-            .iter()
-            .find_map(|e| match e {
-                ChatEntry::User { text, .. } => Some(truncate_str(text.trim(), 42)),
-                _ => None,
-            })
-            .unwrap_or_else(|| "Agent Session".to_string());
-        let id = self.next_session_id;
-        self.next_session_id += 1;
-        self.chat_history.insert(
-            0,
-            SavedChatSession {
-                id,
-                title,
-                agent: self.settings.selected_agent,
-                entries: std::mem::take(&mut self.chat_entries),
-            },
-        );
-        if self.chat_history.len() > 20 {
-            self.chat_history.truncate(20);
-        }
-        self.save_chat_history();
-    }
-
-    fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.attached_tab_ids.clear();
-        let had_messages = !self.chat_entries.is_empty();
-        self.archive_current_chat();
-        self.expanded_tool_calls.clear();
-        self.copied_message_id = None;
-        self.last_user_prompt = None;
-        self.chat_scroller.update(cx, |scroller, cx| {
-            scroller.reset(0, cx);
-        });
-        if self.agent_session.is_some() {
-            self.queued_prompt = None;
-            self.connect_agent(window, cx);
-        }
-        let toast = if had_messages {
-            "Started new chat (previous saved to History)"
-        } else {
-            "Started new chat"
-        };
-        self.set_status_toast(toast, false, cx);
-    }
-
-    fn restore_chat_session(
-        &mut self,
-        session_id: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pos) = self.chat_history.iter().position(|s| s.id == session_id) else {
-            return;
-        };
-        let mut restored = self.chat_history.remove(pos);
-        interrupt_pending_cards(&mut restored.entries);
-        let fallback_agent = restored.agent.short_label().to_string();
-        for entry in &mut restored.entries {
-            if let ChatEntry::Assistant { agent_name, .. } = entry {
-                if agent_name.is_none() {
-                    *agent_name = Some(fallback_agent.clone());
-                }
-            }
-        }
-        self.archive_current_chat();
-        self.chat_entries = restored.entries;
-        self.expanded_tool_calls.clear();
-        self.copied_message_id = None;
-        self.last_user_prompt = None;
-        let len = self.chat_entries.len();
-        self.chat_scroller.update(cx, |scroller, cx| {
-            scroller.reset(len, cx);
-        });
-        // Even two chats with the same agent have distinct conversation state.
-        // Retire the old generation before it can append late replies here.
-        let was_connected = self.agent_session.is_some();
-        self.teardown_agent_session(cx);
-        self.attached_tab_ids.clear();
-        if restored.agent != self.settings.selected_agent {
-            self.settings.selected_agent = restored.agent;
-            self.agent_selectors = self.settings.cached_agent_selectors();
-            self.save_settings();
-        }
-        if was_connected {
-            self.connect_agent(window, cx);
-        }
-        self.save_chat_history();
-        self.set_status_toast("Chat history restored. The agent starts with a fresh session.", false, cx);
     }
 
     fn toggle_tool_call_expanded(&mut self, entry_id: usize, row_ix: usize, cx: &mut Context<Self>) {
-        if !self.expanded_tool_calls.remove(&entry_id) {
-            self.expanded_tool_calls.insert(entry_id);
+        let session = &mut self.agents[self.active_tab_id];
+        if !session.expanded.remove(&entry_id) {
+            session.expanded.insert(entry_id);
         }
-        self.chat_scroller.update(cx, |scroller, cx| {
-            let count = scroller.item_count();
-            if row_ix < count {
+        session.scroller.update(cx, |scroller, cx| {
+            if row_ix < scroller.item_count() {
                 scroller.remeasure_items(row_ix..row_ix + 1, cx);
             }
         });
-        cx.notify();
+        self.schedule_chat_save(cx);
     }
 
     fn open_tool_in_inspector(
@@ -2416,79 +2249,6 @@ impl BrowserApp {
         }
     }
 
-    fn remember_agent_selectors(&mut self) {
-        if self.agent_session.is_some() && !self.remember_session_pickers {
-            return;
-        }
-        if self.settings.remember_agent_selectors(&self.agent_selectors) {
-            self.save_settings();
-        }
-    }
-
-    fn apply_agent_selector(
-        &mut self,
-        is_mode: bool,
-        config_id: String,
-        choice_id: String,
-        choice_name: String,
-        cx: &mut Context<Self>,
-    ) {
-        if self.agent_busy {
-            self.set_status_toast("Wait for the current turn to finish", false, cx);
-            return;
-        }
-        let Some(selector) = self.agent_selectors.iter_mut().find(|selector| {
-            selector.is_mode == is_mode && selector.config_id == config_id
-                && selector.choices.iter().any(|choice| choice.id == choice_id)
-        }) else {
-            return;
-        };
-        if let Some(handle) = &self.agent_session {
-            if self.agent_connected_name.is_none() {
-                self.set_status_toast("Wait for the agent to connect", false, cx);
-                return;
-            }
-            // Persist the adapter's confirmed result, never an attempted switch.
-            if is_mode {
-                handle.set_mode(choice_id);
-            } else {
-                handle.set_config_option(config_id, choice_id);
-            }
-            self.set_status_toast(format!("Requesting {choice_name}"), false, cx);
-        } else {
-            // The offline menu contains only remembered models and effort levels.
-            selector.current_id = choice_id;
-            self.remember_agent_selectors();
-            cx.notify();
-        }
-    }
-
-    fn answer_agent_permission(&mut self, id: Uuid, allow: bool, cx: &mut Context<Self>) {
-        if let Some(index) = self.agent_permissions.iter().position(|(key, _, _)| *key == id) {
-            let (_, _, reply) = self.agent_permissions.remove(index);
-            let _ = reply.send(allow);
-            self.sync_taskbar_attention(false);
-            cx.notify();
-        }
-    }
-
-    fn stop_agent_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.queued_prompt.is_some() {
-            let text = self.recover_queued_prompt("Stopped while connecting.".into(), window, cx);
-            self.set_status_toast(text, false, cx);
-            self.teardown_agent_session(cx);
-        } else {
-            // Queue Stop before revoking the channel wakes a provider that is
-            // awaiting approval. Otherwise it can send a follow-up model request.
-            if let Some(handle) = &self.agent_session {
-                handle.cancel_turn();
-            }
-            self.release_task(cx);
-        }
-        self.sync_taskbar_attention(false);
-        cx.notify();
-    }
-
     fn focus_url_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(host) = &self.webview_host {
             host.focus_host_window();
@@ -2514,7 +2274,7 @@ impl BrowserApp {
         }
         self.show_agent_panel();
         window.activate_window();
-        self.prompt_input.update(cx, |input, cx| {
+        self.agent().composer.update(cx, |input, cx| {
             input.focus(window, cx);
         });
         cx.notify();
@@ -2573,14 +2333,23 @@ impl BrowserApp {
     fn sync_viewport_visibility(&self) {
         if let Some(host) = &self.webview_host {
             let visible = !self.command_palette_open
+                && (!self.overview.is_open()
+                    || self.inspector_open
+                    || self.overview_reserve().is_some())
                 && !self.active_tab_is_new_tab();
             host.set_viewport_visible(visible);
         }
     }
 
     fn save_session(&self) {
-        let regular_tabs: Vec<&TabState> =
-            self.tabs.iter().filter(|t| !t.is_inprivate && t.url != webview_host::canvas::RECEIVE).collect();
+        if !self.session_writable {
+            return;
+        }
+        let regular_tabs: Vec<&TabState> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_inprivate && t.url != webview_host::canvas::RECEIVE)
+            .collect();
         let active_index = regular_tabs
             .iter()
             .position(|t| t.id == self.active_tab_id)
@@ -2589,6 +2358,7 @@ impl BrowserApp {
             tabs: regular_tabs
                 .into_iter()
                 .map(|t| SavedTab {
+                    conversation_id: Some(t.conversation_id),
                     url: if self.is_favorites_tab(t) {
                         favorites::FAVORITES_ALIAS.to_string()
                     } else {
@@ -2643,18 +2413,31 @@ impl BrowserApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if reuse_search && self.active_tab().is_some_and(|t| t.is_new_tab() && !t.pinned && !t.is_inprivate) {
+        if reuse_search
+            && !self.agent().busy()
+            && self.agent().entries.is_empty()
+            && self.agent().composer.read(cx).value().is_empty()
+            && self
+                .active_tab()
+                .is_some_and(|t| t.is_new_tab() && !t.pinned && !t.is_inprivate)
+        {
             self.navigate_active_to(&closed.url, window, cx);
         } else {
             self.open_new_tab(closed.url.clone(), window, cx);
         }
+        let chat_id = closed.chat_id;
         restore_tab_details(&mut self.tabs, self.active_tab_id, closed);
+        if let Some(key) = chat_id {
+            self.restore_chat_session(key, window, cx);
+        }
         self.save_session();
         self.sync_mcp_hub();
         cx.notify();
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_agents_overview(window, cx);
+        self.dismiss_panel(window, cx);
         if let Some(host) = &self.webview_host {
             host.focus_host_window();
             host.set_viewport_visible(false);
@@ -2773,11 +2556,16 @@ impl BrowserApp {
             PaletteAction::ExportMarkdown => self.export_report(false, cx),
             PaletteAction::ExportJson => self.export_report(true, cx),
             PaletteAction::FocusUrl => self.focus_url_bar(window, cx),
+            PaletteAction::Agents => self.toggle_agents_overview(window, cx),
             PaletteAction::FocusAgent => self.focus_agent_chat(window, cx),
         }
     }
 
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overview.is_open() {
+            self.close_agents_overview(window, cx);
+            return;
+        }
         if self.dismiss_panel(window, cx) { return; }
         if self.command_palette_open {
             self.close_command_palette(window, cx);
@@ -2798,7 +2586,7 @@ impl BrowserApp {
             cx.notify();
             return;
         }
-        if self.agent_busy {
+        if self.agent().busy() {
             self.stop_agent_turn(window, cx);
         }
     }
@@ -2810,8 +2598,14 @@ impl BrowserApp {
         cx: &mut Context<Self>,
     ) {
         let active_id = self.active_tab_id;
+        if shortcut == BrowserShortcut::Agents {
+            self.toggle_agents_overview(window, cx);
+            return;
+        }
+        self.close_agents_overview(window, cx);
         self.dismiss_panel(window, cx);
         match shortcut {
+            BrowserShortcut::Agents => unreachable!(),
             BrowserShortcut::AddFavorite => self.favorite_tab(active_id, window, cx),
             BrowserShortcut::ManageFavorites => self.open_favorites_page(window, cx),
             BrowserShortcut::FocusFavorites => self.focus_favorites(window, cx),
@@ -2958,12 +2752,35 @@ impl BrowserApp {
         (input, subscription)
     }
 
-    fn leave_tab_context(&mut self, next_private: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn leave_tab_context(
+        &mut self,
+        next_private: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dismiss_site(cx);
         self.clear_hint(cx);
         self.dismiss_panel(window, cx);
-        if self.start_search_input.read(cx).focus_handle(cx).contains_focused(window, cx)
-            || self.url_input.read(cx).focus_handle(cx).contains_focused(window, cx)
+        if self
+            .agents
+            .sessions
+            .get(&self.active_tab_id)
+            .is_some_and(|s| {
+                s.composer
+                    .read(cx)
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            })
+            || self
+                .start_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+            || self
+                .url_input
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
         {
             self.root_focus.focus(window, cx);
         }
@@ -3195,12 +3012,37 @@ impl BrowserApp {
     }
 
     fn sync_mcp_hub(&self) {
-        self.mcp_hub.update_snapshot(self.snapshot_for(self.active_tab_id, None));
-        self.sync_agent_hub();
+        // Skill files are shared by site. Read each once for this publication
+        // cycle, including tabs attached to several different private channels.
+        let mut skills = HashMap::new();
+        self.sync_public_hub(&mut skills);
+        for owner in self.agents.active() {
+            self.publish_agent_with_skills(owner, &mut skills);
+        }
     }
 
-    fn snapshot_for(&self, id: TabId, task: Option<&AgentTask>) -> BrowserSnapshot {
-        let exposed = |t: &&TabState| !t.is_inprivate && task.is_none_or(|a| a.allows(t));
+    fn sync_public_hub(&self, skills: &mut HashMap<String, bool>) {
+        self.mcp_hub
+            .update_snapshot(self.snapshot_for(self.active_tab_id, None, skills));
+    }
+
+    fn snapshot_for(
+        &self,
+        id: TabId,
+        task: Option<&AgentTask>,
+        skills: &mut HashMap<String, bool>,
+    ) -> BrowserSnapshot {
+        let mut has_skill = |scope: &str| {
+            !scope.is_empty()
+                && *skills.entry(scope.to_owned()).or_insert_with(|| {
+                    SiteSkillStore::exists_non_empty(&storage::site_skill_path_for_origin(
+                        &self.profile_name,
+                        scope,
+                    ))
+                })
+        };
+        let exposed =
+            |t: &&TabState| !t.is_inprivate && task.is_none_or(|a| !t.loading && a.allows(t));
         let active = self.tabs.iter().filter(exposed).find(|t| t.id == id);
         let active_origin = active
             .map(|t| {
@@ -3215,11 +3057,7 @@ impl BrowserApp {
         let active_site_scope = active
             .map(|t| self.tab_site_scope(t))
             .unwrap_or_default();
-        let active_has_site_skill = !active_site_scope.is_empty()
-            && SiteSkillStore::exists_non_empty(&storage::site_skill_path_for_origin(
-                &self.profile_name,
-                &active_site_scope,
-            ));
+        let active_has_site_skill = has_skill(&active_site_scope);
         BrowserSnapshot {
             active_tab: id,
             active_url: active.map(|t| t.url.clone()).unwrap_or_default(),
@@ -3257,9 +3095,7 @@ impl BrowserApp {
                     has_site_skill: if t.id == id {
                         active_has_site_skill
                     } else if task.is_some() || self.settings.tab_exposure_policy == TabExposurePolicy::AllTabsNamespaced {
-                        let scope = self.tab_site_scope(t);
-                        !scope.is_empty() && SiteSkillStore::exists_non_empty(
-                            &storage::site_skill_path_for_origin(&self.profile_name, &scope))
+                        has_skill(&self.tab_site_scope(t))
                     } else {
                         false
                     },
@@ -3267,6 +3103,12 @@ impl BrowserApp {
                 .collect(),
             exposure_policy: task.map(AgentTask::policy).unwrap_or(self.settings.tab_exposure_policy),
         }
+    }
+
+    fn tab_traces(&self) -> &[TraceEvent] {
+        self.traces
+            .get(&self.active_tab_id)
+            .map_or(&[], Vec::as_slice)
     }
 
     fn push_trace(
@@ -3538,7 +3380,16 @@ impl BrowserApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(private) = tab_is_inprivate(&self.tabs, source) {
-            if source != self.active_tab_id {
+            let invocation = self
+                .tabs
+                .iter()
+                .find(|t| t.id == source)
+                .and_then(|tab| tab.in_flight_call_id.as_deref())
+                .and_then(|call| self.agents.call_owner(call));
+            if source != self.active_tab_id || invocation.is_some_and(|id| id != self.active_tab_id)
+            {
+                // A background agent may be invoking a visible attached page.
+                // Neither the page nor that agent may select its popup.
                 self.open_background(&url, private, cx);
             } else {
                 self.open_tab(url, private, window, cx);
@@ -3572,6 +3423,7 @@ impl BrowserApp {
 
         self.tabs.push(tab);
         self.active_tab_id = tab_id;
+        self.bind_panel(window, cx);
 
         self.reset_address_for_active_tab(window, cx);
         self.sync_viewport_visibility();
@@ -3622,7 +3474,7 @@ impl BrowserApp {
         self.leave_tab_context(tab_is_inprivate(&self.tabs, tab_id) == Some(true), window, cx);
         self.save_runner_draft(window, cx);
         self.active_tab_id = tab_id;
-        self.mark_tab_seen(tab_id);
+        self.bind_panel(window, cx);
         if let Some(tab) = self.active_tab().cloned() {
             if !tab.is_new_tab() {
                 if let Some(host) = &self.webview_host {
@@ -3643,28 +3495,25 @@ impl BrowserApp {
         }
         self.sync_viewport_visibility();
         self.save_session();
-        self.sync_mcp_hub();
+        // Merely selecting another panel never retargets a private channel.
+        self.sync_public_hub(&mut HashMap::new());
         cx.notify();
     }
 
     fn dispose_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tabs.iter().any(|t| t.id == tab_id) { return; }
-        self.interrupt_handoff(tab_id);
-        self.clear_hint(cx);
-        if self.agent_task.as_ref().and_then(AgentTask::id) == Some(tab_id) {
-            self.stop_agent_turn(window, cx);
-            self.push_chat_entry(ChatEntry::Notice {
-                text: "Stopped the agent because its working tab was closed.".into(),
-                is_error: false,
-            }, cx);
+        if !self.tabs.iter().any(|t| t.id == tab_id) {
+            return;
         }
-        if self.last_work_tab == Some(tab_id) { self.last_work_tab = None; }
+        self.clear_hint(cx);
+        self.interrupt_handoff(tab_id);
         if self.active_tab_id == tab_id {
             self.leave_tab_context(false, window, cx);
             self.release_runner_focus(window, cx);
         }
+        let chat_id = self.close_agent_tab(tab_id, window, cx);
         self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab was closed", true, cx);
-        self.attached_tab_ids.retain(|id| *id != tab_id);
+        self.traces.remove(&tab_id);
+
         if self.tabs.len() <= 1 {
             // Closing the last tab disposes its live WebView2 controller (stopping scripts/audio)
             // and resets the slot to a clean regular New Tab page.
@@ -3672,6 +3521,7 @@ impl BrowserApp {
                 let old_id = tab.id;
                 if !tab.is_new_tab() && !tab.is_inprivate {
                     self.closed_tabs.push(ClosedTab {
+                        chat_id,
                         id: old_id,
                         position: 0,
                         url: tab.url.clone(),
@@ -3691,11 +3541,13 @@ impl BrowserApp {
                 self.next_tab_id += 1;
                 *tab = TabState::new(fresh_id, NEW_TAB_URL.to_string());
                 self.active_tab_id = fresh_id;
+                self.bind_panel(window, cx);
             }
             self.reset_address_for_active_tab(window, cx);
             self.sync_viewport_visibility();
             self.save_session();
             self.sync_mcp_hub();
+            self.drive_agents(window, cx);
             cx.notify();
             return;
         }
@@ -3704,6 +3556,7 @@ impl BrowserApp {
             let removed = self.tabs.remove(pos);
             if !removed.is_new_tab() && !removed.is_inprivate {
                 self.closed_tabs.push(ClosedTab {
+                    chat_id,
                     id: tab_id,
                     position: pos,
                     url: removed.url.clone(),
@@ -3724,11 +3577,13 @@ impl BrowserApp {
             let next_idx = idx.unwrap_or(0).min(self.tabs.len() - 1);
             let next_id = self.tabs[next_idx].id;
             self.switch_tab(next_id, window, cx);
+            self.sync_mcp_hub();
         } else if !self.defer_close_publish() {
             self.save_session();
             self.sync_mcp_hub();
             cx.notify();
         }
+        self.drive_agents(window, cx);
     }
 
     fn select_tool(&mut self, tool_name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -3905,9 +3760,15 @@ impl BrowserApp {
         cx.notify();
     }
 
-    fn set_exposure_policy(&mut self, policy: TabExposurePolicy, cx: &mut Context<Self>) {
+    fn set_exposure_policy(
+        &mut self,
+        policy: TabExposurePolicy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.settings.tab_exposure_policy = policy;
         self.restrict_task(cx);
+        self.drive_agents(window, cx);
         self.save_settings();
         self.sync_mcp_hub();
         self.push_trace(
@@ -3933,7 +3794,7 @@ impl BrowserApp {
             tab.is_some_and(|t| t.native_nav_api),
             native_flag,
             tab.map(|t| t.tools.clone()).unwrap_or_default(),
-            self.traces.clone(),
+            self.tab_traces().to_vec(),
         )
     }
 
@@ -3983,7 +3844,8 @@ impl BrowserApp {
         self.clear_key_on_provider_change(&preset.base_url, window, cx);
         self.direct_url_input
             .update(cx, |s, cx| s.set_value(preset.base_url.clone(), window, cx));
-        self.direct_model_input
+        self.agent()
+            .direct_model
             .update(cx, |s, cx| s.set_value(preset.model.clone(), window, cx));
         self.save_custom_profile_from_inputs(cx);
     }
@@ -3998,24 +3860,37 @@ impl BrowserApp {
         }
     }
 
-    fn direct_api_from_inputs(&self, cx: &Context<Self>) -> agent_host::DirectApiConfig {
+    fn direct_api_from_inputs(
+        &self,
+        owner: TabId,
+        cx: &Context<Self>,
+    ) -> agent_host::DirectApiConfig {
         agent_host::DirectApiConfig {
             base_url: self.direct_url_input.read(cx).value().to_string(),
-            model: self.direct_model_input.read(cx).value().to_string(),
+            model: self.agents[owner].direct_model.read(cx).value().to_string(),
             api_key: self.direct_key_input.read(cx).value().to_string(),
         }
     }
 
     fn save_custom_profile_from_inputs(&mut self, cx: &mut Context<Self>) {
         let profile = self.custom_profile_from_inputs(cx);
-        if self.settings.set_custom_agent(profile) && self.settings.selected_agent == AgentKind::CustomAcp {
-            if self.agent_session.is_some() {
-                self.remember_session_pickers = false;
-            } else {
-                self.agent_selectors.clear();
+        if self.settings.set_custom_agent(profile) {
+            for s in self
+                .agents
+                .sessions
+                .values_mut()
+                .filter(|s| s.kind == AgentKind::CustomAcp)
+            {
+                if s.handle.is_some() {
+                    s.remember_pickers = false;
+                } else {
+                    s.selectors.clear();
+                }
             }
         }
-        self.settings.direct_api = self.direct_api_from_inputs(cx);
+        self.settings
+            .set_direct_api(self.direct_api_from_inputs(self.active_tab_id, cx));
+        self.schedule_chat_save(cx);
         if !self.save_settings() {
             cx.notify();
             return;
@@ -4154,25 +4029,39 @@ impl BrowserApp {
     fn handle_mcp_command(&mut self, cmd: McpCommand, window: &mut Window, cx: &mut Context<Self>) {
         let (cmd, turn) = match cmd {
             McpCommand::Agent { stamp, command } => {
-                let target = match command.as_ref() {
-                    McpCommand::Describe { .. } => TabId(0),
-                    McpCommand::RunCdp { tab_id, .. } | McpCommand::InvokePageTool { tab_id, .. }
-                    | McpCommand::SaveCustomTools { tab_id, .. } | McpCommand::DeleteCustomTools { tab_id, .. }
-                    | McpCommand::Navigate { tab_id, .. } | McpCommand::GetSiteSkill { tab_id, .. } => *tab_id,
-                    McpCommand::GetAuthoringSkill { tab_id, .. }
-                    | McpCommand::ProposeSkillUpdate { tab_id, .. } => tab_id.unwrap_or(TabId(0)),
-                    _ => return,
+                let Some(target) = command.embedded_target() else {
+                    return;
                 };
-                if !self.accepts_command(stamp, target) { return; }
+                if !self.accepts_command(stamp, target) {
+                    return;
+                }
+                let Some(id) = self.agents.owner(stamp) else {
+                    return;
+                };
+                if !self.agents.scheduler.executing(id)
+                    || self.agents[id]
+                        .channel
+                        .as_ref()
+                        .is_none_or(|ch| ch.is_parked())
+                {
+                    if let Some(task) = &mut self.agents[id].task
+                        && task.deferred.len() < 32
+                    {
+                        task.deferred
+                            .push_back(McpCommand::Agent { stamp, command });
+                    }
+                    return;
+                }
                 (*command, Some(stamp))
             }
             public => (public, None),
         };
+        let owner = turn.and_then(|stamp| self.agents.owner(stamp));
         match cmd {
             McpCommand::Agent { .. } => unreachable!(),
             McpCommand::Describe { args, response_tx } => {
                 if !response_tx.is_closed() {
-                    let result = self.describe_ternlet(args, turn.is_some()).map(|v| v.to_string());
+                    let result = self.describe_ternlet(args, owner).map(|v| v.to_string());
                     let _ = response_tx.send(result);
                 }
             }
@@ -4187,6 +4076,12 @@ impl BrowserApp {
                     ));
                     return;
                 }
+                if owner.is_some_and(|id| id != tab_id) && tab_id == self.active_tab_id {
+                    let _ = response_tx.send(Err(
+                        "The user is viewing this attached tab. Ask them to navigate it or switch away first.".into(),
+                    ));
+                    return;
+                }
                 if url.trim().to_ascii_lowercase().starts_with("javascript:")
                     && target.is_some_and(|t| self.is_favorites_tab(t) || webview_host::canvas::is_canvas(&t.url))
                 {
@@ -4196,10 +4091,13 @@ impl BrowserApp {
                     return;
                 }
                 let normalized = self.resolve_url(&url);
-                if turn.is_some() {
-                    if let Some(task) = self.agent_task.as_mut().filter(|a| a.id() == Some(tab_id)) {
-                        task.requested = Some(normalized.clone());
-                    }
+                if let Some(owner) = owner
+                    && let Some(task) = self.agents[owner]
+                        .task
+                        .as_mut()
+                        .filter(|a| a.id() == Some(tab_id))
+                {
+                    task.requested = Some(normalized.clone());
                 }
                 self.navigate_tab_to(tab_id, &normalized, window, cx);
                 let _ = response_tx.send(Ok(normalized));
@@ -4347,6 +4245,8 @@ impl BrowserApp {
                         None,
                     );
                     self.pending_approvals.push(PendingApproval {
+                        revision: self.tool_versions.revision(),
+                        decision: None,
                         turn,
                         call_id,
                         favorites_preview: None,
@@ -4360,8 +4260,7 @@ impl BrowserApp {
                             response_tx,
                         },
                     });
-                    self.show_agent_panel();
-                    self.notify_agent_attention(true, true);
+                    self.request_attention(owner.unwrap_or(tab_id));
                     cx.notify();
                 }
             }
@@ -4390,7 +4289,14 @@ impl BrowserApp {
                     ));
                     return;
                 }
-                if !target_tab.tools.contains(&registration) {
+                if target_tab.loading
+                    || !target_tab.tools.contains(&registration)
+                    || !storage::url_matches_approval_scope(
+                        &target_tab.url,
+                        &target_tab.origin,
+                        &registration.origin,
+                    )
+                {
                     let _ = response_tx.send(Err(format!(
                         "Tool '{tool_name}' changed or was withdrawn. Refresh browser_get_page_info before trying again."
                     )));
@@ -4461,6 +4367,8 @@ impl BrowserApp {
                         Some(arguments.clone()),
                     );
                     self.pending_approvals.push(PendingApproval {
+                        revision: self.tool_versions.revision(),
+                        decision: None,
                         turn,
                         call_id,
                         favorites_preview: approval_preview,
@@ -4470,8 +4378,7 @@ impl BrowserApp {
                         arguments,
                         action: PendingApprovalAction::WebMcp { registration, response_tx },
                     });
-                    self.show_agent_panel();
-                    self.notify_agent_attention(true, true);
+                    self.request_attention(owner.unwrap_or(tab_id));
                 }
                 cx.notify();
             }
@@ -4482,6 +4389,9 @@ impl BrowserApp {
                 tools,
                 response_tx,
             } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 let Some(target_tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
                     let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
                     return;
@@ -4530,6 +4440,8 @@ impl BrowserApp {
                     })).collect::<Vec<_>>()
                 });
                 self.pending_approvals.push(PendingApproval {
+                    revision: self.tool_versions.revision(),
+                    decision: None,
                     turn,
                     call_id,
                     favorites_preview: None,
@@ -4543,8 +4455,7 @@ impl BrowserApp {
                         response_tx,
                     },
                 });
-                self.show_agent_panel();
-                self.notify_agent_attention(true, true);
+                self.request_attention(owner.unwrap_or(tab_id));
                 cx.notify();
             }
             McpCommand::DeleteCustomTools {
@@ -4553,6 +4464,9 @@ impl BrowserApp {
                 tool_name,
                 response_tx,
             } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 let Some(target_tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
                     let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
                     return;
@@ -4576,6 +4490,8 @@ impl BrowserApp {
                 };
                 let call_id = Uuid::new_v4().to_string();
                 self.pending_approvals.push(PendingApproval {
+                    revision: self.tool_versions.revision(),
+                    decision: None,
                     turn,
                     call_id,
                     favorites_preview: None,
@@ -4591,14 +4507,16 @@ impl BrowserApp {
                         response_tx,
                     },
                 });
-                self.show_agent_panel();
-                self.notify_agent_attention(true, true);
+                self.request_attention(owner.unwrap_or(tab_id));
                 cx.notify();
             }
             McpCommand::GetAuthoringSkill {
                 tab_id,
                 response_tx,
             } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 // Include current guidance without rewriting user-edited skill files.
                 let mut combined = String::from(TOOL_DISCOVERY_QUICKSTART);
                 combined.push_str(&self.custom_skill_text);
@@ -4625,6 +4543,9 @@ impl BrowserApp {
                 tab_id,
                 response_tx,
             } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
                     let _ = response_tx.send(Err(format!("Tab {tab_id} does not exist")));
                     return;
@@ -4662,6 +4583,9 @@ impl BrowserApp {
                 rule_markdown,
                 response_tx,
             } => {
+                if response_tx.is_closed() {
+                    return;
+                }
                 let (bound_tab_id, target_origin, trace_label) = match scope {
                     SkillScope::Global => (
                         TabId(0),
@@ -4701,6 +4625,8 @@ impl BrowserApp {
                 let call_id = Uuid::new_v4().to_string();
                 self.push_trace(bound_tab_id, TraceKind::UserInteraction, trace_label, None);
                 self.pending_approvals.push(PendingApproval {
+                    revision: self.tool_versions.revision(),
+                    decision: None,
                     turn,
                     call_id,
                     favorites_preview: None,
@@ -4721,8 +4647,12 @@ impl BrowserApp {
                         response_tx,
                     },
                 });
-                self.show_agent_panel();
-                self.notify_agent_attention(true, true);
+                let fallback = if bound_tab_id == TabId(0) {
+                    self.active_tab_id
+                } else {
+                    bound_tab_id
+                };
+                self.request_attention(owner.unwrap_or(fallback));
                 cx.notify();
             }
         }
@@ -4897,6 +4827,7 @@ impl BrowserApp {
             Ok(false) => return,
             Ok(true) => {}
         }
+        self.record_tool_change(origin, None, None);
         if mode == SiteToolMode::UseCustom {
             self.native_banner_dismissed_origins.remove(origin);
         }
@@ -4928,6 +4859,7 @@ impl BrowserApp {
             Ok(false) => return,
             Ok(true) => {}
         }
+        self.record_tool_change(origin, tool_name.map(|n| vec![n.to_owned()]), None);
         self.reconcile_tabs_for_origin(origin, window, cx);
         let msg = match tool_name {
             Some(n) => format!("Deleted custom tool '{n}' from {origin}"),
@@ -4990,7 +4922,8 @@ impl BrowserApp {
             return;
         }
         let path = storage::site_skill_path_for_origin(&self.profile_name, &trimmed);
-        let initial = SiteSkillStore::load(&path).unwrap_or_else(|| {
+        self.editing_site_skill_base = SiteSkillStore::load(&path);
+        let initial = self.editing_site_skill_base.clone().unwrap_or_else(|| {
             format!(
                 "# Site Skill — {trimmed}\n\nSite-specific DOM notes, state schemas, tool usage tips, and workflows for `{trimmed}`.\n\n## Notes\n- \n"
             )
@@ -5008,11 +4941,18 @@ impl BrowserApp {
         };
         let content = self.site_skill_editor_input.read(cx).value().to_string();
         let path = storage::site_skill_path_for_origin(&self.profile_name, &origin);
+        if let Err(error) = SiteSkillStore::save_if_current(
+            &path,
+            self.editing_site_skill_base.as_deref(),
+            &content,
+        ) {
+            self.set_status_toast(error.to_string(), true, cx);
+            return;
+        }
+        self.editing_site_skill_base = (!content.trim().is_empty()).then_some(content.clone());
         if content.trim().is_empty() {
-            SiteSkillStore::delete(&path);
             self.set_status_toast(format!("Cleared Site Skill for {origin}"), false, cx);
         } else {
-            SiteSkillStore::save(&path, &content);
             self.set_status_toast(format!("Saved Site Skill for {origin}"), false, cx);
         }
         self.sync_mcp_hub();
@@ -5022,17 +4962,21 @@ impl BrowserApp {
     fn delete_site_skill(
         &mut self,
         origin: &str,
+        expected: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let path = storage::site_skill_path_for_origin(&self.profile_name, origin);
-        if SiteSkillStore::delete(&path) {
+        if let Err(error) = SiteSkillStore::save_if_current(&path, expected, "") {
+            self.set_status_toast(error.to_string(), true, cx);
+        } else {
             if self
                 .editing_site_skill_origin
                 .as_deref()
                 .is_some_and(|o| o.eq_ignore_ascii_case(origin))
             {
                 self.editing_site_skill_origin = None;
+                self.editing_site_skill_base = None;
                 self.site_skill_editor_input.update(cx, |s, cx| {
                     s.set_value(String::new(), window, cx);
                 });
@@ -5092,25 +5036,6 @@ impl BrowserApp {
             return;
         };
 
-        // Runtime.evaluate calls queue up on the page's main thread. Stacking them makes a
-        // slow tool freeze the page for the sum of all queued calls, so run one at a time.
-        if let Some(busy) = self
-            .pending_custom_execs
-            .values()
-            .find(|p| p.tab_id == tab_id)
-        {
-            let error = format!(
-                "Custom tool '{}' is still running on this tab ({} s so far). Wait for it to finish before you call '{tool_name}'.",
-                busy.tool.name,
-                busy.started_at.elapsed().as_secs()
-            );
-            if let Some(tx) = response_tx {
-                let _ = tx.send(Err(error));
-            } else {
-                self.runner_error = Some(error);
-            }
-            return;
-        }
         if self.expired_custom_execs.values().any(|t| *t == tab_id) {
             let error = format!(
                 "An earlier custom tool on this tab was stopped but still has pending work. Reload the tab before running '{tool_name}' again."
@@ -5249,7 +5174,7 @@ impl BrowserApp {
             .map(|(id, _)| id.clone())
             .collect();
         for id in cdp_ids {
-            if let Some(call) = self.pending_cdp_calls.remove(&id) {
+            if let Some(call) = self.take_cdp_call(&id) {
                 if let Some(tx) = call.response_tx {
                     let _ = tx.send(Err(reason.to_string()));
                 } else {
@@ -5290,10 +5215,9 @@ impl BrowserApp {
             // Every tab reports the same browser exit; tell the user once.
             if !self.webview_browser_exited {
                 self.webview_browser_exited = true;
-                let text = format!(
-                    "The {what}. Pages cannot load until you restart Ternlet."
-                );
+                let text = format!("The {what}. Pages cannot load until you restart Ternlet.");
                 self.push_chat_entry(
+                    self.active_tab_id,
                     ChatEntry::Notice {
                         text: text.clone(),
                         is_error: true,
@@ -5347,8 +5271,14 @@ impl BrowserApp {
             "Reload the tab to recover."
         };
         let text = format!("In tab \"{title}\" the {what}. {action}");
-        if stopped > 0 || self.agent_busy {
+        if self
+            .agents
+            .sessions
+            .get(&tab_id)
+            .is_some_and(|s| stopped > 0 || s.busy())
+        {
             self.push_chat_entry(
+                tab_id,
                 ChatEntry::Notice {
                     text: text.clone(),
                     is_error: true,
@@ -5356,7 +5286,9 @@ impl BrowserApp {
                 cx,
             );
         }
-        self.set_status_toast(text, true, cx);
+        if tab_id == self.active_tab_id {
+            self.set_status_toast(text, true, cx);
+        }
     }
 
     fn finish_tool_invocation(
@@ -5386,43 +5318,51 @@ impl BrowserApp {
             serde_json::to_string_pretty(&res.content).unwrap_or_default()
         };
 
-        let mut matched_row_ix = None;
-        for (ix, entry) in self.chat_entries.iter_mut().enumerate().rev() {
-            if let ChatEntry::ToolCall {
-                bridge_call_id,
-                result,
-                duration_ms,
-                ok,
-                status,
-                ..
-            } = entry
-            {
-                // A manual inspector run, including an InPrivate one, must
-                // never fill a chat card just because its tool has the same name.
-                if pending.response_tx.is_some() && bridge_call_id.as_ref() == Some(&res.call_id) {
-                    *result = Some(formatted_output.clone());
-                    *duration_ms = Some(res.duration_ms);
-                    *ok = Some(res.ok);
-                    if status == "Running" {
-                        *status = if res.ok {
-                            "Completed".to_string()
-                        } else {
-                            "Failed".to_string()
-                        };
+        let owner = self.agents.call_owner(&res.call_id);
+        if let Some(owner) = owner {
+            let session = &mut self.agents[owner];
+            if let Some(task) = &mut session.task {
+                task.calls.remove(&res.call_id);
+            }
+            let mut matched_row_ix = None;
+            for (ix, entry) in session.entries.iter_mut().enumerate().rev() {
+                if let ChatEntry::ToolCall {
+                    bridge_call_id,
+                    result,
+                    duration_ms,
+                    ok,
+                    status,
+                    ..
+                } = entry
+                {
+                    // A manual inspector run, including an InPrivate one, must
+                    // never fill a chat card just because its tool has the same name.
+                    if pending.response_tx.is_some()
+                        && bridge_call_id.as_ref() == Some(&res.call_id)
+                    {
+                        *result = Some(formatted_output.clone());
+                        *duration_ms = Some(res.duration_ms);
+                        *ok = Some(res.ok);
+                        if status == "Running" {
+                            *status = if res.ok {
+                                "Completed".to_string()
+                            } else {
+                                "Failed".to_string()
+                            };
+                        }
+                        matched_row_ix = Some(ix);
+                        break;
                     }
-                    matched_row_ix = Some(ix);
-                    break;
                 }
             }
+            if let Some(ix) = matched_row_ix {
+                session.scroller.update(cx, |scroller, cx| {
+                    if ix < scroller.item_count() {
+                        scroller.remeasure_items(ix..ix + 1, cx);
+                    }
+                });
+            }
         }
-        if let Some(ix) = matched_row_ix {
-            self.chat_scroller.update(cx, |scroller, cx| {
-                if ix < scroller.item_count() {
-                    scroller.remeasure_items(ix..ix + 1, cx);
-                }
-            });
-        }
-
         if let Some(tx) = pending.response_tx {
             let _ = tx.send(Ok(res.clone()));
         }
@@ -5443,6 +5383,16 @@ impl BrowserApp {
         self.push_trace(tab_id, TraceKind::InvocationResult, summary, detail);
     }
 
+    fn take_cdp_call(&mut self, request: &str) -> Option<PendingCdpCall> {
+        let call = self.pending_cdp_calls.remove(request)?;
+        if let Some(owner) = self.agents.call_owner(request)
+            && let Some(task) = &mut self.agents[owner].task
+        {
+            task.calls.remove(request);
+        }
+        Some(call)
+    }
+
     fn dispatch_cdp_call(
         &mut self,
         cx: &mut Context<Self>,
@@ -5454,7 +5404,9 @@ impl BrowserApp {
     ) {
         if let Some(host) = &self.webview_host {
             let req_id = Uuid::new_v4().to_string();
-            if let Some(task) = self.agent_task.as_mut().filter(|_| turn.is_some()) {
+            if let Some(owner) = turn.and_then(|stamp| self.agents.owner(stamp))
+                && let Some(task) = &mut self.agents[owner].task
+            {
                 task.calls.insert(req_id.clone());
             }
             let capture = (method == "Page.captureScreenshot").then(|| host.capture_lease(tab_id));
@@ -5463,7 +5415,7 @@ impl BrowserApp {
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(std::time::Duration::from_secs(12)).await;
                     let _ = this.update(cx, |app, cx| {
-                        if let Some(call) = app.pending_cdp_calls.remove(&key) {
+                        if let Some(call) = app.take_cdp_call(&key) {
                             let reason = format!("WebView2 could not capture tab {tab_id}. Open that tab and retry the screenshot.");
                             if let Some(tx) = call.response_tx { let _ = tx.send(Err(reason.clone())); }
                             app.set_status_toast(reason, true, cx);
@@ -5491,40 +5443,62 @@ impl BrowserApp {
         response_tx: oneshot::Sender<Result<ToolInvocationResult, String>>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(task) = self.agent_task.as_mut().filter(|_| turn.is_some()) {
-            task.calls.insert(call_id.clone());
+        let owner = turn.and_then(|stamp| self.agents.owner(stamp));
+        if owner.is_some_and(|id| id != tab_id)
+            && tab_id == self.active_tab_id
+            && self
+                .active_tab()
+                .is_some_and(|tab| webview_host::canvas::is_canvas(&tab.url))
+            && canvas::changes_visible_document(&tool_name, &arguments)
+        {
+            let _ = response_tx.send(Err(
+                "The user is viewing this Canvas. Ask them to open the document or switch away before trying again.".into(),
+            ));
+            return;
         }
-        // Attach arguments & bridge_call_id to the matching in-flight chat tool card if present
-        let mut updated_row_ix = None;
-        for (ix, entry) in self.chat_entries.iter_mut().enumerate().rev() {
-            if let ChatEntry::ToolCall {
-                bridge_call_id,
-                raw_tool_name,
-                arguments: entry_args,
-                status,
-                result,
-                ..
-            } = entry
-            {
-                if turn.is_some() && self.agent_busy && bridge_call_id.is_none() && result.is_none() && status == "Running"
-                    && (raw_tool_name == &tool_name || raw_tool_name.ends_with(&format!("__{tool_name}")))
+        if let Some(owner) = owner {
+            let session = &mut self.agents[owner];
+            if let Some(task) = &mut session.task {
+                task.calls.insert(call_id.clone());
+            }
+            // Provider events can arrive out of order. An ambiguous same-name
+            // call is left unenriched rather than put on another target's card.
+            let name = mcp_hub::page_tool_name(owner, tab_id, &tool_name, true);
+            let updated_row_ix = sessions::match_running_card(&session.entries, &name);
+            if let Some(ix) = updated_row_ix {
+                if let ChatEntry::ToolCall {
+                    bridge_call_id,
+                    arguments: args,
+                    ..
+                } = &mut session.entries[ix]
                 {
                     *bridge_call_id = Some(call_id.clone());
-                    *entry_args = Some(arguments.clone());
-                    updated_row_ix = Some(ix);
-                    break;
+                    *args = Some(arguments.clone());
                 }
+                session.scroller.update(cx, |scroller, cx| {
+                    if ix < scroller.item_count() {
+                        scroller.remeasure_items(ix..ix + 1, cx);
+                    }
+                });
             }
         }
-        if let Some(ix) = updated_row_ix {
-            self.chat_scroller.update(cx, |scroller, cx| {
-                if ix < scroller.item_count() {
-                    scroller.remeasure_items(ix..ix + 1, cx);
-                }
-            });
+        self.dispatch_page_tool(
+            call_id.clone(),
+            tab_id,
+            tool_name,
+            arguments,
+            Some(response_tx),
+            cx,
+        );
+        if let Some(owner) = owner
+            && !self
+                .tabs
+                .iter()
+                .any(|t| t.in_flight_call_id.as_ref() == Some(&call_id))
+            && let Some(task) = &mut self.agents[owner].task
+        {
+            task.calls.remove(&call_id);
         }
-
-        self.dispatch_page_tool(call_id, tab_id, tool_name, arguments, Some(response_tx), cx);
     }
 
     fn dispatch_page_tool(
@@ -5546,6 +5520,24 @@ impl BrowserApp {
             }
             return;
         };
+        // A second invocation must not replace the first call's human
+        // confirmation. Cancelling custom JS can also stop the page's runtime.
+        if PendingToolCall::busy_on(
+            self.pending_bridge_calls
+                .values()
+                .chain(self.pending_custom_execs.values()),
+            tab_id,
+        ) {
+            let error = format!(
+                "Another tool is still running in tab {tab_id}. Wait for it before calling '{tool_name}'."
+            );
+            if let Some(tx) = response_tx {
+                let _ = tx.send(Err(error));
+            } else {
+                self.runner_error = Some(error);
+            }
+            return;
+        }
         if tool.source.is_custom() {
             self.dispatch_custom_tool_call(call_id, tab_id, tool_name, arguments, response_tx, cx);
             return;
@@ -5605,11 +5597,17 @@ impl BrowserApp {
         self.sync_taskbar_attention(false);
     }
 
-    fn cancel_agent_approvals(&mut self, reason: &str) {
+    fn cancel_agent_approvals(&mut self, owner: TabId, reason: &str) {
         if self.pending_approvals.is_empty() {
             return;
         }
-        for req in self.pending_approvals.extract_if(.., |r| r.turn.is_some()) {
+        let Some(channel) = &self.agents[owner].channel else {
+            return;
+        };
+        for req in self
+            .pending_approvals
+            .extract_if(.., |r| r.turn.is_some_and(|turn| channel.owns(turn)))
+        {
             let err_msg = format!("{} ('{}')", reason, req.tool_name);
             match req.action {
                 PendingApprovalAction::WebMcp { response_tx, .. } => {
@@ -5635,9 +5633,15 @@ impl BrowserApp {
         for id in abandoned {
             self.cancel_tool_call(&id, "The caller stopped waiting or timed out", cx);
         }
-        self.pending_cdp_calls.retain(|_, call| {
-            !call.response_tx.as_ref().is_some_and(|tx| tx.is_closed())
-        });
+        let expired: Vec<_> = self
+            .pending_cdp_calls
+            .iter()
+            .filter(|(_, call)| call.response_tx.as_ref().is_some_and(|tx| tx.is_closed()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.take_cdp_call(&id);
+        }
         let before = self.pending_approvals.len();
         self.pending_approvals.retain(|a| !a.action.is_abandoned());
         if self.pending_approvals.len() != before {
@@ -5645,7 +5649,7 @@ impl BrowserApp {
         }
     }
 
-    fn resolve_approval(
+    fn apply_approval(
         &mut self,
         call_id: &str,
         approve: bool,
@@ -5679,6 +5683,21 @@ impl BrowserApp {
         }
 
         if approve {
+            if self.stale_proposal(&req) {
+                let message = "These tools changed while the request was pending. Review the current tools and make a fresh request.";
+                match req.action {
+                    PendingApprovalAction::SaveCustomTools { response_tx, .. }
+                    | PendingApprovalAction::DeleteCustomTools { response_tx, .. } => {
+                        let _ = response_tx.send(Err(message.into()));
+                    }
+                    PendingApprovalAction::WebMcp { response_tx, .. } => {
+                        let _ = response_tx.send(Err(message.into()));
+                    }
+                    _ => {}
+                }
+                self.set_status_toast(message, true, cx);
+                return;
+            }
             // Global skill updates are profile-wide (not bound to a tab origin).
             if let PendingApprovalAction::SkillUpdate {
                 scope: SkillScope::Global,
@@ -5688,18 +5707,27 @@ impl BrowserApp {
                 response_tx,
             } = req.action
             {
-                let updated = CustomToolSkillStore::append_lesson(
+                let updated = match CustomToolSkillStore::append_lesson(
                     &self.skill_path,
-                    &self.custom_skill_text,
                     &title,
                     &rationale,
                     &rule_markdown,
-                );
-                self.custom_skill_text = updated.clone();
-                self.skill_editor_input.update(cx, |s, cx| {
-                    s.set_value(updated, window, cx);
-                });
-                let msg = format!("Added lesson '{title}' to Global Skill (custom-webmcp-authoring.md)");
+                ) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        let _ = response_tx
+                            .send(Err(format!("Could not update global skill: {error}")));
+                        self.set_status_toast(error.to_string(), true, cx);
+                        return;
+                    }
+                };
+                let draft = self.skill_editor_input.read(cx).value().to_string();
+                let next = merge_skill_draft(&self.custom_skill_text, draft, &updated);
+                self.custom_skill_text = updated;
+                self.skill_editor_input
+                    .update(cx, |s, cx| s.set_value(next, window, cx));
+                let msg =
+                    format!("Added lesson '{title}' to Global Skill (custom-webmcp-authoring.md)");
                 self.set_status_toast(msg.clone(), false, cx);
                 let _ = response_tx.send(Ok(msg));
                 self.sync_taskbar_attention(false);
@@ -5714,7 +5742,7 @@ impl BrowserApp {
                 .iter()
                 .find(|t| t.id == req.tab_id)
                 .is_some_and(|tab| {
-                    if tab.is_inprivate {
+                    if tab.is_inprivate || tab.loading {
                         return false;
                     }
                     if let PendingApprovalAction::WebMcp { registration, .. } = &req.action {
@@ -5801,7 +5829,10 @@ impl BrowserApp {
                     tools,
                     response_tx,
                 } => {
-                    let author = self.settings.selected_agent.display_name();
+                    let author = req
+                        .turn
+                        .and_then(|t| self.agents.owner(t))
+                        .map_or("External MCP", |id| self.agents[id].kind.display_name());
                     let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
                     let total = match self.custom_tools.upsert_tools(
                         &req.origin,
@@ -5815,6 +5846,11 @@ impl BrowserApp {
                             return;
                         }
                     };
+                    self.record_tool_change(
+                        &req.origin,
+                        (!replace_all).then(|| names.clone()),
+                        req.turn,
+                    );
                     self.native_banner_dismissed_origins.remove(&req.origin);
                     self.reconcile_tabs_for_origin(&req.origin, window, cx);
                     let active = self.tabs.iter().find(|t| t.id == req.tab_id).is_some_and(|tab| {
@@ -5851,6 +5887,11 @@ impl BrowserApp {
                         }
                     };
                     if removed {
+                        self.record_tool_change(
+                            &req.origin,
+                            tool_name.clone().map(|n| vec![n]),
+                            req.turn,
+                        );
                         self.reconcile_tabs_for_origin(&req.origin, window, cx);
                     }
                     let msg = if removed {
@@ -5873,21 +5914,31 @@ impl BrowserApp {
                 } => {
                     let site_path =
                         storage::site_skill_path_for_origin(&self.profile_name, &req.origin);
-                    let updated = SiteSkillStore::append_lesson(
+                    let updated = match SiteSkillStore::append_lesson(
                         &site_path,
                         &req.origin,
                         &title,
                         &rationale,
                         &rule_markdown,
-                    );
-                    if self
-                        .editing_site_skill_origin
-                        .as_deref()
-                        .is_some_and(|o| o.eq_ignore_ascii_case(&req.origin))
-                    {
-                        self.site_skill_editor_input.update(cx, |s, cx| {
-                            s.set_value(updated, window, cx);
-                        });
+                    ) {
+                        Ok(text) => text,
+                        Err(error) => {
+                            let _ = response_tx
+                                .send(Err(format!("Could not update site skill: {error}")));
+                            self.set_status_toast(error.to_string(), true, cx);
+                            return;
+                        }
+                    };
+                    if self.editing_site_skill_origin.as_deref() == Some(req.origin.as_str()) {
+                        let draft = self.site_skill_editor_input.read(cx).value().to_string();
+                        let next = merge_skill_draft(
+                            self.editing_site_skill_base.as_deref().unwrap_or(""),
+                            draft,
+                            &updated,
+                        );
+                        self.editing_site_skill_base = Some(updated);
+                        self.site_skill_editor_input
+                            .update(cx, |s, cx| s.set_value(next, window, cx));
                     }
                     self.sync_mcp_hub();
                     let msg = format!("Added lesson '{title}' to Site Skill ({})", req.origin);
@@ -5928,183 +5979,6 @@ impl BrowserApp {
         cx.notify();
     }
 
-    // --- Embedded Agent Session Control ---
-
-    fn teardown_agent_session(&mut self, cx: &mut Context<Self>) {
-        self.agent_session_gen = self.agent_session_gen.wrapping_add(1);
-        if let Some(handle) = self.agent_session.take() {
-            handle.shutdown();
-        }
-        self.release_task(cx);
-        self.last_work_tab = None;
-        if interrupt_pending_cards(&mut self.chat_entries) {
-            self.save_chat_history();
-        }
-        self.direct_session_config = None;
-        self.agent_history_start = self.chat_entries.len();
-        self.agent_connected_name = None;
-        self.agent_selectors = self.settings.cached_agent_selectors();
-        self.agent_permissions.clear();
-        self.agent_busy = false;
-        self.queued_prompt = None;
-        self.unseen_agent_completion = false;
-        self.sync_taskbar_attention(false);
-        self.agent_status = "Offline".to_string();
-    }
-
-    fn select_agent(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
-        if kind == self.settings.selected_agent {
-            return;
-        }
-
-        let was_connected = self.agent_session.is_some();
-        let had_messages = !self.chat_entries.is_empty();
-
-        // Archive under the previous agent before switching so Chat History
-        // preserves the true agent attribution for the old conversation.
-        if had_messages {
-            self.archive_current_chat();
-            self.expanded_tool_calls.clear();
-            self.copied_message_id = None;
-            self.last_user_prompt = None;
-            self.chat_scroller.update(cx, |scroller, cx| {
-                scroller.reset(0, cx);
-            });
-        }
-
-        self.teardown_agent_session(cx);
-        self.attached_tab_ids.clear();
-        self.settings.selected_agent = kind;
-        self.agent_selectors = self.settings.cached_agent_selectors();
-        self.save_settings();
-
-        if was_connected {
-            self.connect_agent(window, cx);
-        }
-
-        let toast = if had_messages {
-            format!(
-                "Switched to {} · previous chat saved to History",
-                kind.short_label()
-            )
-        } else {
-            format!("Switched to {}", kind.short_label())
-        };
-        self.set_status_toast(toast, false, cx);
-        cx.notify();
-    }
-
-    fn connect_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.teardown_agent_session(cx);
-        self.launch_agent(window, cx);
-    }
-
-    fn launch_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(message) = self.prepare_channel() {
-            let text = self.recover_queued_prompt(message, window, cx);
-            self.teardown_agent_session(cx);
-            self.push_chat_entry(ChatEntry::Notice { text, is_error: true }, cx);
-            return;
-        }
-        self.agent_session_gen = self.agent_session_gen.wrapping_add(1);
-        let session_gen = self.agent_session_gen;
-
-        if let Some(existing) = self.agent_session.take() {
-            existing.shutdown();
-            if interrupt_pending_cards(&mut self.chat_entries) {
-                self.save_chat_history();
-            }
-        }
-        self.agent_connected_name = None;
-        self.agent_selectors = self.settings.cached_agent_selectors();
-        self.agent_permissions.clear();
-        self.agent_busy = self.queued_prompt.is_some();
-
-        // Connecting can use edited fields. Saving a picker must never implicitly
-        // persist an unsaved API key or a custom agent's environment.
-        let kind = self.settings.selected_agent;
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let custom_prof = self.custom_profile_from_inputs(cx);
-        let direct_api = self.direct_api_from_inputs(cx);
-        self.direct_session_config = (kind == AgentKind::DirectApi).then(|| direct_api.clone());
-        self.remember_session_pickers =
-            kind != AgentKind::CustomAcp || self.settings.matches_custom_agent(&custom_prof);
-        if !self.remember_session_pickers {
-            self.agent_selectors.clear();
-        }
-
-        let _guard = self.runtime.enter();
-        match agent_host::spawn_agent_session_with_preferences(
-            kind,
-            self.agent_channel.as_ref().unwrap().hub(),
-            cwd,
-            Some(custom_prof),
-            Some(direct_api),
-            Some(self.settings.claude_cli.clone()),
-            AgentPreferences::from_selectors(&self.agent_selectors),
-        ) {
-            Ok((handle, mut ev_rx)) => {
-                self.agent_session = Some(handle);
-                self.agent_status = format!("Connecting {}...", kind.short_label());
-
-                cx.spawn_in(window, async move |this, cx| {
-                    while let Some(ev) = ev_rx.recv().await {
-                        let keep_going = this
-                            .update_in(cx, |app, window, cx| {
-                                app.handle_agent_event(session_gen, ev, window, cx);
-                            })
-                            .is_ok();
-                        if !keep_going {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-            }
-            Err(err) => {
-                self.release_task(cx);
-                self.agent_status = "Failed".to_string();
-                self.agent_busy = false;
-                let message = format!("Failed to launch {}: {err}", kind.display_name());
-                let text = self.recover_queued_prompt(message, window, cx);
-                self.push_chat_entry(
-                    ChatEntry::Notice {
-                        text,
-                        is_error: true,
-                    },
-                    cx,
-                );
-            }
-        }
-        cx.notify();
-    }
-
-    fn disconnect_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.queued_prompt.is_some() {
-            let text = self.recover_queued_prompt("Disconnected while connecting.".into(), window, cx);
-            self.set_status_toast(text, false, cx);
-        }
-        self.teardown_agent_session(cx);
-        cx.notify();
-    }
-
-    fn build_agent_prompt_payload(&self, trimmed: &str, cx: &Context<Self>) -> String {
-        let mut prefix = String::new();
-        let context = self.system_ctx_input.read(cx).value();
-        let extra_ctx = context.trim();
-        if !extra_ctx.is_empty() {
-            prefix.push_str("[Instructions: ");
-            prefix.push_str(extra_ctx);
-            prefix.push_str("]\n");
-        }
-        if self.settings.selected_agent == AgentKind::OpenAiCodex {
-            prefix.push_str(agent_host::CODEX_BROWSER_CONTEXT);
-        }
-        prefix.push_str(&self.task_context());
-        prefix.push('\n');
-        format!("{prefix}{trimmed}")
-    }
-
     fn agent_page_context(
         active: Option<&TabState>,
         tabs: &[TabState],
@@ -6113,17 +5987,22 @@ impl BrowserApp {
     ) -> String {
         let mut prefix = String::new();
         if let Some(tab) = active.filter(|t| !t.is_inprivate) {
-            let names: Vec<&str> = tab.tools.iter().map(|t| t.name.as_str()).collect();
+            let names: Vec<_> = tab
+                .tools
+                .iter()
+                .filter(|_| !tab.loading)
+                .map(|t| mcp_hub::page_tool_name(tab.id, tab.id, &t.name, true))
+                .collect();
             if webview_host::canvas::is_canvas(&tab.url)
                 || webview_host::canvas::is_published(&tab.url)
-                || names.contains(&"canvas_context")
+                || names.iter().any(|name| name == "canvas_context")
             {
                 prefix.push_str("[Canvas] Before connected work check ternlet_describe topic canvas and canvas_context.environment. Browser tools do not give this canvas native access. Preserve existing work. If handoffAvailable, offer canvas_request_handoff and end the turn. Continue in the built-in tab only, rediscover browser_get_page_info with waitForTool canvas_context and read a fresh id and revision. Only the user can connect, enable actions or install.\n");
             }
             prefix.push_str(&format!(
                 "[Ternlet active tab {}: \"{}\" ({}) | WebMCP tools: {} | Universal tools: browser_read_page, browser_get_selection, browser_extract_links, browser_capture_screenshot]\n",
                 tab.id.0,
-                tab.title,
+                if tab.loading { "Loading" } else { &tab.title },
                 tab.url,
                 if names.is_empty() {
                     "none registered yet".to_string()
@@ -6141,7 +6020,14 @@ impl BrowserApp {
         let attached: Vec<String> = attached_ids
             .iter()
             .filter_map(|tid| tabs.iter().find(|t| t.id == *tid && t.can_attach()))
-            .map(|t| format!("tab {} (\"{}\" - {})", t.id.0, t.title, t.url))
+            .map(|t| {
+                format!(
+                    "tab {} (\"{}\" - {})",
+                    t.id.0,
+                    if t.loading { "Loading" } else { &t.title },
+                    t.url
+                )
+            })
             .collect();
         if !attached.is_empty() {
             let instruction = match policy {
@@ -6156,329 +6042,6 @@ impl BrowserApp {
             ));
         }
         prefix
-    }
-
-    fn send_agent_prompt(
-        &mut self,
-        text_override: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.submit_prompt(text_override, None, window, cx);
-    }
-
-    fn submit_prompt(
-        &mut self,
-        text_override: Option<String>,
-        targets: Option<PromptTargets>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.agent_busy {
-            return;
-        }
-        let user_text = match text_override {
-            Some(t) => t,
-            None => {
-                let raw = self.prompt_input.read(cx).value().to_string();
-                self.prompt_input.update(cx, |s, cx| {
-                    s.set_value(String::new(), window, cx);
-                });
-                raw
-            }
-        };
-        let trimmed = user_text.trim().to_string();
-        if trimmed.is_empty() {
-            return;
-        }
-
-        let id = self.next_chat_id;
-        self.next_chat_id += 1;
-        self.last_user_prompt = Some(trimmed.clone());
-        self.push_chat_entry(
-            ChatEntry::User {
-                id,
-                text: trimmed.clone(),
-            },
-            cx,
-        );
-
-        // Never send the next prompt to a previous provider after editing Settings.
-        if self.settings.selected_agent == AgentKind::DirectApi && self.agent_session.is_some()
-            && self.direct_session_config.as_ref() != Some(&self.direct_api_from_inputs(cx))
-        {
-            self.teardown_agent_session(cx);
-        }
-        let reconnect = self.agent_channel.is_none()
-            && self.agent_session.as_ref().is_some_and(|s| s.fixed_endpoint());
-        let targets = targets.unwrap_or_else(|| PromptTargets::capture(
-            self.active_tab(), &self.tabs, &self.attached_tab_ids, self.settings.tab_exposure_policy,
-            |tab| self.tab_site_scope(tab),
-        ));
-        if !reconnect {
-            // A restored chat or explicit reconnect starts a new conversation.
-            self.agent_history_start = self.chat_entries.len().saturating_sub(1);
-        }
-        self.agent_task = Some(self.capture_task(reconnect, targets));
-        self.canvas.start_task(self.agent_task.as_ref().and_then(AgentTask::id), self.settings.selected_agent);
-        self.last_work_tab = None;
-        self.queued_prompt = Some(QueuedPrompt { entry_id: id, text: trimmed });
-        self.agent_busy = true;
-        self.unseen_agent_completion = false;
-        self.sync_taskbar_attention(false);
-        if self.agent_session.is_none() || reconnect {
-            self.launch_agent(window, cx);
-        } else if let Err(message) = self.prepare_channel() {
-            let text = self.recover_queued_prompt(message, window, cx);
-            self.teardown_agent_session(cx);
-            self.push_chat_entry(ChatEntry::Notice { text, is_error: true }, cx);
-        } else {
-            self.dispatch_when_ready(cx);
-        }
-        cx.notify();
-    }
-
-    /// Keep a newer draft intact. Otherwise return the unsent message to the
-    /// composer and remove its temporary transcript entry so a retry appears once.
-    fn recover_queued_prompt(
-        &mut self,
-        message: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> String {
-        let Some(QueuedPrompt { entry_id: queued_id, text: prompt, .. }) = self.queued_prompt.take() else {
-            return message;
-        };
-        if self.prompt_input.read(cx).value().is_empty() {
-            self.prompt_input.update(cx, |input, cx| input.set_value(prompt, window, cx));
-            self.chat_entries.retain(|entry| {
-                !matches!(entry, ChatEntry::User { id, .. } if *id == queued_id)
-            });
-            let len = self.chat_entries.len();
-            self.chat_scroller.update(cx, |scroller, cx| scroller.reset(len, cx));
-            self.schedule_chat_save(cx);
-        }
-        format!("Your message was not sent. {message}")
-    }
-
-    fn dispatch_prompt_now(&mut self, trimmed: &str, cx: &mut Context<Self>) {
-        let payload = self.build_agent_prompt_payload(trimmed, cx);
-        let Some(handle) = &self.agent_session else {
-            self.release_task(cx);
-            self.agent_busy = false;
-            return;
-        };
-        self.agent_busy = true;
-        self.unseen_agent_completion = false;
-        self.sync_taskbar_attention(false);
-        self.agent_status = "Thinking...".to_string();
-        if let Err(err) = handle.send_bound_prompt(payload, self.agent_channel.as_ref().unwrap().hub()) {
-            self.release_task(cx);
-            self.agent_busy = false;
-            self.push_chat_entry(
-                ChatEntry::Notice {
-                    text: format!("Failed to send prompt: {err}"),
-                    is_error: true,
-                },
-                cx,
-            );
-        }
-    }
-
-    fn handle_agent_event(
-        &mut self,
-        session_gen: u64,
-        event: AgentEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if session_gen != self.agent_session_gen {
-            return;
-        }
-        match event {
-            AgentEvent::TextDelta(_) | AgentEvent::ThoughtDelta(_) | AgentEvent::ToolCallStarted { .. }
-            | AgentEvent::ToolCallUpdated { .. } if self.agent_task.is_none() => return,
-            AgentEvent::Permission { title, reply } => {
-                if self.agent_task.as_ref().is_some_and(|a| a.paused.is_none()) && !reply.is_closed() {
-                    self.agent_permissions.push((Uuid::new_v4(), title, reply));
-                    self.show_agent_panel();
-                    self.notify_agent_attention(true, true);
-                }
-            }
-            AgentEvent::Warning(text) => {
-                self.push_chat_entry(ChatEntry::Notice { text, is_error: false }, cx);
-            }
-            AgentEvent::Status(msg) => {
-                self.agent_status = msg;
-            }
-            AgentEvent::SessionReady {
-                agent_name,
-                selectors,
-                ..
-            } => {
-                self.agent_connected_name = Some(agent_name.clone());
-                self.agent_selectors = selectors;
-                self.remember_agent_selectors();
-                self.agent_status = format!("Connected · {agent_name}");
-                self.dispatch_when_ready(cx);
-            }
-            AgentEvent::SelectorsUpdated(selectors) => {
-                self.agent_selectors = selectors;
-                self.remember_agent_selectors();
-            }
-            AgentEvent::TextDelta(delta) => {
-                if let Some(ChatEntry::Assistant { text, .. }) = self.chat_entries.last_mut() {
-                    text.push_str(&delta);
-                    let last_ix = self.chat_entries.len() - 1;
-                    self.chat_scroller.update(cx, |scroller, cx| {
-                        if last_ix < scroller.item_count() {
-                            scroller.remeasure_items(last_ix..last_ix + 1, cx);
-                        }
-                    });
-                } else {
-                    let id = self.next_chat_id;
-                    self.next_chat_id += 1;
-                    let prompt_text = self.last_user_prompt.clone();
-                    let created_at = chrono::Local::now().format("%H:%M").to_string();
-                    self.push_chat_entry(
-                        ChatEntry::Assistant {
-                            id,
-                            text: delta,
-                            prompt_text,
-                            targets: self.agent_task.as_ref().map(|a| a.targets.clone()),
-                            created_at,
-                            agent_name: Some(
-                                self.settings.selected_agent.short_label().to_string(),
-                            ),
-                        },
-                        cx,
-                    );
-                }
-            }
-            AgentEvent::ThoughtDelta(_) => {
-                self.agent_status = "Reasoning...".to_string();
-            }
-            AgentEvent::ToolCallStarted {
-                tool_call_id,
-                title,
-                name,
-            } => {
-                let clean = clean_tool_display_name(name.as_deref(), &title);
-                self.canvas.task_step();
-                self.agent_status = format!("Running {clean}...");
-                let id = self.next_chat_id;
-                self.next_chat_id += 1;
-                self.push_chat_entry(
-                    ChatEntry::ToolCall {
-                        id,
-                        tool_call_id,
-                        bridge_call_id: None,
-                        title: clean.clone(),
-                        raw_tool_name: clean,
-                        status: "Running".to_string(),
-                        arguments: None,
-                        result: None,
-                        duration_ms: None,
-                        ok: None,
-                    },
-                    cx,
-                );
-            }
-            AgentEvent::ToolCallUpdated {
-                tool_call_id,
-                status,
-            } => {
-                let mut updated_ix = None;
-                for (ix, entry) in self.chat_entries.iter_mut().enumerate().rev() {
-                    if let ChatEntry::ToolCall {
-                        tool_call_id: id,
-                        status: st,
-                        ..
-                    } = entry
-                    {
-                        if id == &tool_call_id && st != "Interrupted" {
-                            *st = status;
-                            updated_ix = Some(ix);
-                            break;
-                        }
-                    }
-                }
-                if let Some(ix) = updated_ix {
-                    self.chat_scroller.update(cx, |scroller, cx| {
-                        if ix < scroller.item_count() {
-                            scroller.remeasure_items(ix..ix + 1, cx);
-                        }
-                    });
-                }
-            }
-            AgentEvent::TurnCompleted { .. } => {
-                self.canvas.end_task("Completed");
-                self.agent_finished_on_tab();
-                self.release_task(cx);
-                interrupt_pending_cards(&mut self.chat_entries);
-                self.agent_permissions.clear();
-                // A stopped turn drops its waiting tool call; clear its approval card.
-                self.prune_abandoned_calls(cx);
-                self.agent_busy = false;
-                self.agent_status = self
-                    .agent_connected_name
-                    .as_ref()
-                    .map(|n| format!("Connected · {n}"))
-                    .unwrap_or_else(|| "Connected".to_string());
-                self.save_chat_history();
-                let in_background = self
-                    .webview_host
-                    .as_ref()
-                    .is_some_and(|h| !h.is_window_foreground());
-                if in_background {
-                    self.unseen_agent_completion = true;
-                    self.notify_agent_attention(true, true);
-                }
-            }
-            AgentEvent::Error(err) => {
-                self.canvas.end_task("Failed");
-                self.release_task(cx);
-                interrupt_pending_cards(&mut self.chat_entries);
-                self.agent_permissions.clear();
-                self.prune_abandoned_calls(cx);
-                self.agent_busy = false;
-                let text = self.recover_queued_prompt(err, window, cx);
-                self.agent_status = "Error".to_string();
-                self.push_chat_entry(
-                    ChatEntry::Notice {
-                        text,
-                        is_error: true,
-                    },
-                    cx,
-                );
-                let in_background = self
-                    .webview_host
-                    .as_ref()
-                    .is_some_and(|h| !h.is_window_foreground());
-                if in_background {
-                    self.unseen_agent_completion = true;
-                    self.notify_agent_attention(true, true);
-                }
-            }
-            AgentEvent::Disconnected => {
-                self.release_task(cx);
-                if interrupt_pending_cards(&mut self.chat_entries) {
-                    self.save_chat_history();
-                }
-                self.agent_permissions.clear();
-                self.sync_taskbar_attention(false);
-                self.agent_session = None;
-                self.agent_connected_name = None;
-                self.agent_selectors = self.settings.cached_agent_selectors();
-                self.agent_busy = false;
-                if self.queued_prompt.is_some() {
-                    let text = self.recover_queued_prompt("Agent disconnected.".into(), window, cx);
-                    self.push_chat_entry(ChatEntry::Notice { text, is_error: true }, cx);
-                }
-                self.agent_status = "Offline".to_string();
-            }
-        }
-        cx.notify();
     }
 
     // --- WebView2 Host Events ---
@@ -6570,8 +6133,16 @@ impl BrowserApp {
                         retained = tab.restore_retained_source(retained_source);
                     }
                 }
-                if retained { self.task_navigation(tab_id, true, cx); }
-                if let Some(task) = self.agent_task.as_mut().filter(|a| a.id() == Some(tab_id) && a.paused.is_none()) {
+                if retained {
+                    self.task_navigation(tab_id, true, cx);
+                }
+                if let Some(task) = self
+                    .agents
+                    .sessions
+                    .get_mut(&tab_id)
+                    .and_then(|s| s.task.as_mut())
+                    .filter(|a| a.paused.is_none())
+                {
                     task.requested = None;
                 }
                 if let Some((url, title, inprivate)) = completed_url_title {
@@ -6878,7 +6449,9 @@ impl BrowserApp {
                     return;
                 }
                 // Late replies to retired calls are not inspector probes.
-                let Some(call) = self.pending_cdp_calls.remove(&request_id) else { return };
+                let Some(call) = self.take_cdp_call(&request_id) else {
+                    return;
+                };
                 if let Some(tx) = call.response_tx {
                     let _ = tx.send(result);
                     return;
@@ -6910,6 +6483,7 @@ impl BrowserApp {
                 return;
             }
             HostEvent::WebViewFocused => {
+                self.close_agents_overview(window, cx);
                 self.dismiss_panel(window, cx);
                 // Clear only the logical address-bar focus. Win32 keyboard focus stays
                 // in the page, and the next click on the bar emits InputEvent::Focus.
@@ -6976,6 +6550,15 @@ impl BrowserApp {
 
     fn is_favorites_tab(&self, tab: &TabState) -> bool {
         favorites::is_favorites_url(&tab.url, &self.favorites_base_url)
+    }
+
+    fn favorites_document(&self, id: TabId) -> Option<Uuid> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id && self.is_favorites_tab(t))?;
+        let source = self.webview_host.as_ref()?.document_source(id)?;
+        favorites::is_favorites_url(&source, &self.favorites_base_url).then_some(tab.document_epoch)
     }
 
     fn reply_internal(
@@ -7095,7 +6678,9 @@ impl BrowserApp {
     ) {
         // Only the built-in Favorites page may use this channel. The URL comes from
         // WebView2, so a page cannot fake it.
-        if !favorites::is_favorites_url(source_url, &self.favorites_base_url) {
+        if !favorites::is_favorites_url(source_url, &self.favorites_base_url)
+            || self.favorites_document(tab_id).is_none()
+        {
             tracing::warn!("Ignoring internal request '{op}' from {source_url}");
             return;
         }
@@ -7235,6 +6820,9 @@ impl BrowserApp {
         request_id: String,
         cx: &mut Context<Self>,
     ) {
+        let Some(document) = self.favorites_document(tab_id) else {
+            return;
+        };
         let task = self.runtime.spawn_blocking(|| {
             edge_import::discover_browser_profiles()
                 .into_iter()
@@ -7261,7 +6849,11 @@ impl BrowserApp {
                 })),
                 Err(err) => Err(format!("Could not look for other browsers: {err}")),
             };
-            let _ = this.update(cx, |app, _cx| app.reply_internal(tab_id, request_id, result));
+            let _ = this.update(cx, |app, _cx| {
+                if app.favorites_document(tab_id) == Some(document) {
+                    app.reply_internal(tab_id, request_id, result);
+                }
+            });
         })
         .detach();
     }
@@ -7274,6 +6866,9 @@ impl BrowserApp {
         args: &serde_json::Value,
         cx: &mut Context<Self>,
     ) {
+        let Some(document) = self.favorites_document(tab_id) else {
+            return;
+        };
         let source = args
             .get("source")
             .and_then(|v| v.as_str())
@@ -7295,7 +6890,11 @@ impl BrowserApp {
                 .await
                 .unwrap_or_else(|err| Err(format!("Import failed: {err}")));
             let _ = this.update(cx, |app, cx| {
-                let result = outcome.and_then(|(label, items)| app.apply_favorites_import(&label, items, cx));
+                if app.favorites_document(tab_id) != Some(document) {
+                    return;
+                }
+                let result = outcome
+                    .and_then(|(label, items)| app.apply_favorites_import(&label, items, cx));
                 app.reply_internal(tab_id, request_id, result);
             });
         })
@@ -7310,6 +6909,9 @@ impl BrowserApp {
         args: &serde_json::Value,
         cx: &mut Context<Self>,
     ) {
+        let Some(document) = self.favorites_document(tab_id) else {
+            return;
+        };
         let wanted: Option<HashSet<String>> = args.get("ids").and_then(|v| v.as_array()).map(|a| {
             a.iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
@@ -7343,7 +6945,11 @@ impl BrowserApp {
                 }
                 Err(err) => Err(format!("Link check failed: {err}")),
             };
-            let _ = this.update(cx, |app, _cx| app.reply_internal(tab_id, request_id, result));
+            let _ = this.update(cx, |app, _cx| {
+                if app.favorites_document(tab_id) == Some(document) {
+                    app.reply_internal(tab_id, request_id, result);
+                }
+            });
         })
         .detach();
     }
@@ -7387,7 +6993,18 @@ impl BrowserApp {
                 let rescanned = (std::mem::take(&mut tab.rescan_pending) && !tab.is_inprivate)
                     .then(|| tab.tools.clone());
                 tab.has_site_tools_control = has_site_tools_control;
-                tab.native_tools = tools;
+                // A bridge message cannot confer a different origin's grants.
+                tab.native_tools = tools
+                    .into_iter()
+                    .filter(|tool| {
+                        !tool.source.is_custom()
+                            && storage::url_matches_approval_scope(
+                                &tab.url,
+                                &tab.origin,
+                                &tool.origin,
+                            )
+                    })
+                    .collect();
                 self.reconcile_tab_tools(tab_id, window, cx);
                 // Normal changes already notified clients. A deliberate rescan
                 // also lets a client recover from a missed notification without
@@ -7395,8 +7012,12 @@ impl BrowserApp {
                 if let (Some(before), Some(tab)) = (rescanned, self.active_tab()) {
                     if tab.id == tab_id && before == tab.tools {
                         self.mcp_hub.notify_tool_list_changed();
-                        if let Some(ch) = &self.agent_channel {
-                            ch.hub().notify_tool_list_changed();
+                        for s in self.agents.sessions.values() {
+                            if s.task.as_ref().is_some_and(|a| a.allows(tab))
+                                && let Some(ch) = &s.channel
+                            {
+                                ch.hub().notify_tool_list_changed();
+                            }
                         }
                     }
                 }
@@ -7417,14 +7038,31 @@ impl BrowserApp {
                 let prompt = message.unwrap_or_else(|| {
                     format!("Tool '{tool_name}' is waiting for your confirmation inside the page.")
                 });
-                if let Some(tab) = self.tab_mut(tab_id) {
-                    tab.in_flight_call_id = Some(call_id);
-                    tab.pending_hitl = Some(prompt.clone());
+                let Some(tab) = self.tab_mut(tab_id) else {
+                    return;
+                };
+                if tab.in_flight_call_id.as_ref() != Some(&call_id) || tab.pending_hitl.is_some() {
+                    return;
                 }
+                tab.pending_hitl = Some(prompt.clone());
                 self.push_trace(tab_id, TraceKind::UserInteraction, prompt, None);
-                self.notify_agent_attention(true, true);
+                let notify = self.settings.parallel_agents.notify_attention;
+                self.notify_agent_attention(notify, notify);
             }
             BridgeToHostMessage::UserInteractionCompleted { call_id, tool_name } => {
+                if !self
+                    .pending_bridge_calls
+                    .get(&call_id)
+                    .is_some_and(|p| p.matches(tab_id, &tool_name))
+                {
+                    return;
+                }
+                let Some(tab) = self.tab_mut(tab_id) else {
+                    return;
+                };
+                if tab.in_flight_call_id.as_ref() != Some(&call_id) {
+                    return;
+                }
                 let Some(tab) = self.tab_mut(tab_id) else { return };
                 if tab.in_flight_call_id.as_ref() != Some(&call_id) { return; }
                 tab.pending_hitl = None;
@@ -8350,6 +7988,7 @@ impl BrowserApp {
                                 }
                             })),
                     )
+                    .child(self.render_agents_button(cx))
                     .child(
                         Button::new("btn-toggle-dock")
                             .small()
@@ -8777,15 +8416,16 @@ impl BrowserApp {
     /// chip of the current agent connects it when it is offline.
     fn render_agent_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let selected = self.settings.selected_agent;
-        let is_connected = self.agent_session.is_some();
-        let is_ready = is_connected && self.agent_connected_name.is_some();
+        let selected = self.agent().kind;
+        let is_connected = self.agent().handle.is_some();
+        let is_ready = is_connected && self.agent().connected.is_some();
 
         let agents = [
             AgentKind::ClaudeCode,
             AgentKind::OpenAiCodex,
             AgentKind::GitHubCopilot,
             AgentKind::Antigravity,
+            AgentKind::GeminiCli,
             AgentKind::DirectApi,
             AgentKind::CustomAcp,
         ];
@@ -8808,7 +8448,7 @@ impl BrowserApp {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap_1()
+                    .gap(px(2.))
                     .children(agents.into_iter().map(|kind| {
                         let active = kind == selected;
                         let dot = if !active {
@@ -8823,7 +8463,7 @@ impl BrowserApp {
                         let tooltip = if !active {
                             format!("Switch to {}", kind.display_name())
                         } else if is_connected {
-                            format!("{} · {}", kind.display_name(), self.agent_status)
+                            format!("{} · {}", kind.display_name(), self.agent().status)
                         } else {
                             format!("Connect {}", kind.display_name())
                         };
@@ -8835,9 +8475,9 @@ impl BrowserApp {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap_1p5()
+                            .gap_1()
                             .h(px(28.0))
-                            .px_2()
+                            .px(px(4.))
                             .rounded_full()
                             .border_1()
                             .cursor_pointer()
@@ -8855,8 +8495,8 @@ impl BrowserApp {
                             })
                             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                if kind == this.settings.selected_agent {
-                                    if this.agent_session.is_none() {
+                                if kind == this.agent().kind {
+                                    if this.agent().handle.is_none() {
                                         this.connect_agent(window, cx);
                                     }
                                 } else {
@@ -8893,7 +8533,7 @@ impl BrowserApp {
         let maximized = self.drawer_maximized;
         let tool_count = self.active_tab().map_or(0, |t| t.tools.len());
         let rescan_hint = self.active_tab().and_then(TabState::rescan_unavailable);
-        let trace_count = self.traces.len();
+        let trace_count = self.tab_traces().len();
 
         let tab_button = |id: &'static str, label: String, tab: DrawerTab| {
             let active = open && drawer_tab == tab;
@@ -9122,15 +8762,21 @@ impl BrowserApp {
     }
 
     fn render_agent_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let working = self.agent_task.as_ref().and_then(AgentTask::id);
-        let work_tab = working.or(self.last_work_tab.filter(|id| *id != self.active_tab_id))
-            .and_then(|id| self.tabs.iter().find(|t| t.id == id && !t.is_inprivate));
-        let paused = self.agent_task.as_ref().and_then(|task| task.paused.clone());
+        let owner = self.active_tab_id;
+        let activity = self.session_state(owner);
+        let working = self.agent().task.as_ref().and_then(AgentTask::id);
+        let work_tab =
+            working.and_then(|id| self.tabs.iter().find(|t| t.id == id && !t.is_inprivate));
+        let paused = self
+            .agent()
+            .task
+            .as_ref()
+            .and_then(|task| task.paused.clone());
         let theme = cx.theme().clone();
-        let is_connected = self.agent_session.is_some();
-        let is_ready = is_connected && self.agent_connected_name.is_some();
-        let selected = self.settings.selected_agent;
-        let busy = self.agent_busy;
+        let is_connected = self.agent().handle.is_some();
+        let is_ready = is_connected && self.agent().connected.is_some();
+        let selected = self.agent().kind;
+        let busy = self.agent().busy();
         let auto_ro = self.settings.auto_approve_readonly;
         let app_entity = cx.entity().clone();
 
@@ -9139,27 +8785,32 @@ impl BrowserApp {
             AgentKind::GitHubCopilot,
             AgentKind::ClaudeCode,
             AgentKind::OpenAiCodex,
+            AgentKind::GeminiCli,
             AgentKind::DirectApi,
             AgentKind::CustomAcp,
         ];
 
         let model_sel = self
-            .agent_selectors
+            .agent()
+            .selectors
             .iter()
             .find(|s| s.role == SessionSelectorRole::Model)
             .cloned();
         let thinking_sel = self
-            .agent_selectors
+            .agent()
+            .selectors
             .iter()
             .find(|s| s.role == SessionSelectorRole::ThinkingLevel)
             .cloned();
         let mode_sel = self
-            .agent_selectors
+            .agent()
+            .selectors
             .iter()
             .find(|s| s.role == SessionSelectorRole::Mode)
             .cloned();
         let other_sels: Vec<SessionSelector> = self
-            .agent_selectors
+            .agent()
+            .selectors
             .iter()
             .filter(|s| s.role == SessionSelectorRole::Other)
             .cloned()
@@ -9170,7 +8821,7 @@ impl BrowserApp {
             .map(|s| s.current_name().unwrap_or("Choose model").to_string())
             .unwrap_or_else(|| {
                 if selected == AgentKind::DirectApi {
-                    let model = self.direct_model_input.read(cx).value();
+                    let model = self.agent().direct_model.read(cx).value();
                     if model.is_empty() {
                         selected.short_label().to_string()
                     } else {
@@ -9201,10 +8852,19 @@ impl BrowserApp {
         let history_items: Vec<(usize, String, &'static str, usize)> = self
             .chat_history
             .iter()
-            .map(|s| (s.id, s.title.clone(), s.agent.short_label(), s.entries.len()))
+            .filter(|_| self.active_tab().is_some_and(|t| !t.is_inprivate))
+            .map(|s| {
+                (
+                    s.id,
+                    s.title.clone(),
+                    s.chat.agent.short_label(),
+                    s.chat.entries.len(),
+                )
+            })
             .collect();
         let attached_chips: Vec<(TabId, String)> = self
-            .attached_tab_ids
+            .agent()
+            .attached
             .iter()
             .filter_map(|tid| {
                 self.tabs
@@ -9216,12 +8876,16 @@ impl BrowserApp {
         let open_tabs_for_menu: Vec<(TabId, String, bool)> = self
             .tabs
             .iter()
-            .filter(|t| t.can_attach())
+            .filter(|t| {
+                t.id != owner
+                    && t.can_attach()
+                    && self.active_tab().is_some_and(|a| !a.is_inprivate)
+            })
             .map(|t| {
                 (
                     t.id,
                     truncate_str(&t.title, 24),
-                    self.attached_tab_ids.contains(&t.id),
+                    self.agent().attached.contains(&t.id),
                 )
             })
             .collect();
@@ -9268,12 +8932,12 @@ impl BrowserApp {
                                     .truncate()
                                     .child(if is_ready {
                                         if busy {
-                                            self.agent_status.clone()
+                                            self.agent().status.clone()
                                         } else {
-                                            self.agent_connected_name.clone().unwrap_or_else(|| "Ready".into())
+                                            self.agent().connected.clone().unwrap_or_else(|| "Ready".into())
                                         }
                                     } else if is_connected {
-                                        self.agent_status.clone()
+                                        self.agent().status.clone()
                                     } else {
                                         "Offline".to_string()
                                     }),
@@ -9287,14 +8951,15 @@ impl BrowserApp {
                         let site = if webview_host::canvas::is_canvas(&tab.url) {
                             "Ternlet Canvas"
                         } else if name.is_empty() { tab.title.as_str() } else { name };
-                        let label = if self.agent_task.is_none() {
-                            format!("Return to {site}")
+                        let label = if activity == Activity::Queued {
+                            let place = self.agents.scheduler.position(owner).unwrap_or(0) + 1;
+                            format!("Queued #{place} · {site}")
                         } else if paused.is_some() {
                             format!("Paused on {site}")
                         } else if tab.pending_hitl.is_some() {
                             format!("Confirm on {site}")
-                        } else if id != self.active_tab_id {
-                            format!("Working on {site} in background")
+                        } else if activity == Activity::Approval {
+                            format!("Review · {site}")
                         } else {
                             format!("Working on {site}")
                         };
@@ -9357,7 +9022,7 @@ impl BrowserApp {
                                         }),
                                 )
                             })
-                            .when(!self.chat_entries.is_empty(), |d| {
+                            .when(!self.agent().entries.is_empty(), |d| {
                                 d.child(
                                     Button::new("btn-new-chat")
                                         .xsmall()
@@ -9391,7 +9056,7 @@ impl BrowserApp {
                     ),
             )
             .when_some(paused, |panel, site| {
-                let requested = self.agent_task.as_ref().and_then(|task| task.requested.as_ref()) == Some(&site.url);
+                let requested = self.agent().task.as_ref().and_then(|task| task.requested.as_ref()) == Some(&site.url);
                 let action = if requested { "The agent requested a new site" } else { "The working tab changed sites" };
                 let destination = if site.scope.is_empty() { &site.url } else { &site.scope };
                 panel.child(div().flex().flex_col().gap_1().px_3().py_2().bg(theme.warning.opacity(0.10))
@@ -9399,13 +9064,14 @@ impl BrowserApp {
                     .child(div().text_sm().font_medium().child(destination.clone()))
                     .child(div().flex().gap_2()
                         .child(Button::new("task-resume").small().primary().label("Continue")
-                            .on_click(cx.listener(move |this, _, _, cx| this.resume_task(&site, cx))))
+                            .on_click(cx.listener(move |this, _, window, cx| this.resume_task(&site, window, cx))))
                         .child(Button::new("task-cancel").small().label("Stop")
                             .on_click(cx.listener(|this, _, window, cx| this.stop_agent_turn(window, cx))))))
             })
             // Agent permissions are separate from remembered website permissions.
-            .children(self.agent_permissions.iter().map(|(key, title, _)| {
-                let id = *key;
+            .children(self.agent().permissions.iter().filter(|p| p.answer.is_none()).map(|p| {
+                let id = p.id;
+                let title = &p.title;
                 div().flex().flex_col().gap_1().px_3().py_2()
                     .child(div().text_sm().child(match work_tab {
                         Some(tab) => format!("Allow {} once? Working tab · {}", selected.short_label(), self.tab_site_scope(tab)),
@@ -9415,20 +9081,20 @@ impl BrowserApp {
                         .max_h(px(120.)).overflow_y_scroll().text_xs().child(title.clone()))
                     .child(div().flex().gap_2()
                         .child(Button::new(SharedString::from(format!("deny-{id}")))
-                            .small().label("Deny").on_click(cx.listener(move |this, _, _, cx| {
-                                this.answer_agent_permission(id, false, cx);
+                            .small().label("Deny").on_click(cx.listener(move |this, _, window, cx| {
+                                this.answer_agent_permission(id, false, window, cx);
                             })))
                         .child(Button::new(SharedString::from(format!("allow-{id}")))
-                            .small().primary().label("Allow once").on_click(cx.listener(move |this, _, _, cx| {
-                                this.answer_agent_permission(id, true, cx);
+                            .small().primary().label("Allow once").on_click(cx.listener(move |this, _, window, cx| {
+                                this.answer_agent_permission(id, true, window, cx);
                             }))))
             }))
             // Inline HITL Approval Cards (surface above transcript when a mutating tool,
             // custom tool save, or skill update proposal needs explicit human approval)
-            .when(!self.pending_approvals.is_empty(), |this| {
+            .when(self.pending_for(owner).next().is_some(), |this| {
                 this.child(
                     div()
-                        .id("pending-approvals-scroll")
+                        .id(("pending-approvals-scroll", owner.0))
                         .flex()
                         .flex_col()
                         .flex_shrink_0()
@@ -9438,7 +9104,7 @@ impl BrowserApp {
                         // Leave the composer and Stop accessible above the adjustable split.
                         .max_h(relative(0.48))
                         .overflow_y_scroll()
-                        .children(self.pending_approvals.iter().map(|req| {
+                        .children(self.pending_for(owner).map(|req| {
                             let call_id = req.call_id.clone();
                             let is_save_custom = matches!(
                                 req.action,
@@ -9460,6 +9126,10 @@ impl BrowserApp {
                                 None => theme.warning,
                             };
 
+                            let provider = if req.turn.is_some() { selected.short_label() } else { "External MCP" };
+                            let requester = self.tabs.iter().find(|t| t.id == req.tab_id)
+                                .map(|t| format!("{provider} · {} (tab {})", truncate_str(&t.title, 36), t.id.0))
+                                .unwrap_or_else(|| format!("{provider} · Profile"));
                             let header_text = match &req.action {
                                 PendingApprovalAction::SaveCustomTools { tools, .. } => format!(
                                     "Review & cache {} custom JS tool(s) for {}?",
@@ -9744,7 +9414,7 @@ impl BrowserApp {
                                             })
                                             .size(px(13.0)),
                                         )
-                                        .child(header_text),
+                                        .child(div().min_w_0().flex_1().child(format!("{requester} · {header_text}"))),
                                 )
                                 // Keep Approve/Deny controls pinned right below the header so
                                 // large tool arguments or code previews can never push them off-screen.
@@ -9754,7 +9424,7 @@ impl BrowserApp {
                 )
             })
             // Auto-scrolling MessageScroller + Collapsible Tool Cards + MessageFooter
-            .child(if self.chat_entries.is_empty() {
+            .child(if self.agent().entries.is_empty() {
                 let active = self.active_tab();
                 let new_tab = active.is_some_and(TabState::is_new_tab);
                 let private = active.is_some_and(|tab| tab.is_inprivate);
@@ -9766,7 +9436,7 @@ impl BrowserApp {
                 let compact = dock.drawer_open
                     && self.last_window_viewport_size.height - px(dock.drawer_height) <= px(475.0);
                 let hint = if private {
-                    "Agents cannot see InPrivate pages. Chat messages are saved to this profile."
+                    "Agents cannot see InPrivate pages. Ternlet discards this chat when you close the tab."
                 } else if compact && new_tab && !is_connected {
                     "Your first prompt connects the agent."
                 } else if compact && new_tab {
@@ -9861,17 +9531,18 @@ impl BrowserApp {
                 let app_entity = cx.entity().clone();
                 let sidebar_bg = theme.sidebar;
                 MessageScroller::new(
-                    "agent-chat-scroller",
-                    self.chat_scroller.clone(),
+                    SharedString::from(format!("agent-chat-scroller-{}", owner.0)),
+                    self.agent().scroller.clone(),
                     move |ix, _window, cx| {
                         let app = app_entity.read(cx);
-                        let Some(entry) = app.chat_entries.get(ix).cloned() else {
+                        if app.active_tab_id != owner { return div().into_any_element(); }
+                        let Some(entry) = app.agent().entries.get(ix).cloned() else {
                             return div().into_any_element();
                         };
                         let theme = cx.theme().clone();
-                        let agent_label = app.settings.selected_agent.short_label();
-                        let is_busy = app.agent_busy;
-                        let copied_id = app.copied_message_id;
+                        let agent_label = app.agent().kind.short_label();
+                        let is_busy = app.agent().busy();
+                        let copied_id = app.agent().copied;
                         let active_has_tool = |name: &str| {
                             app.active_tab()
                                 .is_some_and(|t| t.tools.iter().any(|tool| tool.name == name))
@@ -9983,7 +9654,7 @@ impl BrowserApp {
                                                                 ),
                                                             );
                                                             entity_copy.update(cx, |this, cx| {
-                                                                this.copied_message_id = Some(id);
+                                                                this.agents[this.active_tab_id].copied = Some(id);
                                                                 cx.notify();
                                                             });
                                                         }),
@@ -10035,7 +9706,7 @@ impl BrowserApp {
                                 ok,
                                 ..
                             } => {
-                                let is_expanded = app.expanded_tool_calls.contains(&id);
+                                let is_expanded = app.agent().expanded.contains(&id);
                                 let is_done =
                                     ok == Some(true) || status.eq_ignore_ascii_case("completed");
                                 let is_failed =
@@ -10284,8 +9955,8 @@ impl BrowserApp {
                                         })
                                         .child(text),
                                 )
-                                .when(is_error && !is_busy && ix + 1 == app.chat_entries.len()
-                                    && app.settings.selected_agent == AgentKind::OpenAiCodex, |card| {
+                                .when(is_error && !is_busy && ix + 1 == app.agent().entries.len()
+                                    && app.agent().kind == AgentKind::OpenAiCodex, |card| {
                                     let reconnect = app_entity.clone();
                                     let restore = app_entity.clone();
                                     card.child(div().flex().gap_2()
@@ -10293,12 +9964,12 @@ impl BrowserApp {
                                             .on_click(move |_, window, cx| {
                                                 reconnect.update(cx, |this, cx| this.connect_agent(window, cx));
                                             }))
-                                        .when_some(app.last_user_prompt.clone(), |row, prompt| {
+                                        .when_some(app.agent().last_prompt.clone(), |row, prompt| {
                                             row.child(Button::new("codex-restore").xsmall().label("Restore prompt")
                                                 .on_click(move |_, window, cx| {
                                                     restore.update(cx, |this, cx| {
-                                                        if this.prompt_input.read(cx).value().is_empty() {
-                                                            this.prompt_input.update(cx, |input, cx| {
+                                                        if this.agent().composer.read(cx).value().is_empty() {
+                                                            this.agent().composer.update(cx, |input, cx| {
                                                                 input.set_value(prompt.clone(), window, cx);
                                                             });
                                                             this.focus_agent_chat(window, cx);
@@ -10317,6 +9988,10 @@ impl BrowserApp {
                 .flex_1()
                 .into_any_element()
             })
+            .when_some(self.agent().usage.label().filter(|_| !busy), |row, usage| {
+                row.child(div().px_3().text_xs().text_color(theme.muted_foreground)
+                    .child(format!("Tokens · {usage}")))
+            })
             // Subtle pinned streaming indicator while agent is active
             .when(busy, |this| {
                 this.child(
@@ -10332,7 +10007,14 @@ impl BrowserApp {
                                 .size(px(12.0))
                                 .text_color(theme.primary),
                         )
-                        .child(ShimmerText::new(self.agent_status.clone())),
+                        .child(if matches!(activity, Activity::Working | Activity::Connecting) {
+                            ShimmerText::new(self.agent().status.clone()).into_any_element()
+                        } else {
+                            div().text_color(theme.muted_foreground).child(match activity {
+                                Activity::Queued => "Queued · waiting for a slot",
+                                _ => activity.label(),
+                            }).into_any_element()
+                        }),
                 )
             })
             // Antigravity / Codex-style rounded bottom composer with clean upward menus
@@ -10384,7 +10066,7 @@ impl BrowserApp {
                                 )
                             })
                             .child(
-                                Textarea::new(&self.prompt_input)
+                                Textarea::new(&self.agent().composer)
                                     .appearance(false)
                                     .bordered(false)
                                     .small()
@@ -10605,8 +10287,8 @@ impl BrowserApp {
                                                                         .icon(IconName::Plug)
                                                                         .on_click(move |_, window, cx| {
                                                                             e.update(cx, |this, cx| {
-                                                                                if this.agent_session.is_none()
-                                                                                    && this.settings.selected_agent == selected
+                                                                                if this.agent().handle.is_none()
+                                                                                    && this.agent().kind == selected
                                                                                 {
                                                                                     this.connect_agent(window, cx);
                                                                                 }
@@ -11769,8 +11451,9 @@ impl BrowserApp {
                                         .xsmall()
                                         .outline()
                                         .label("Cancel")
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(|this, _, window, cx| {
                                             this.cancel_in_flight(cx);
+                                            this.drive_agents(window, cx);
                                         })),
                                 )
                             })
@@ -12048,6 +11731,7 @@ impl BrowserApp {
         let origin_del = origin.to_string();
         let open = self.site_skill_preview_open;
         let size_kb = site_md.len() as f64 / 1024.0;
+        let expected = Some(site_md.clone());
 
         Some(
             section
@@ -12122,6 +11806,7 @@ impl BrowserApp {
                                                     move |this, _, window, cx| {
                                                         this.delete_site_skill(
                                                             &origin_del,
+                                                            expected.as_deref(),
                                                             window,
                                                             cx,
                                                         );
@@ -12142,10 +11827,7 @@ impl BrowserApp {
                                 .overflow_y_scroll()
                                 .child(
                                     TextView::markdown(
-                                        SharedString::from(format!(
-                                            "site-skill-md-{}",
-                                            storage::site_skill_slug(origin)
-                                        )),
+                                        SharedString::from(format!("site-skill-md-{}", origin)),
                                         site_md,
                                     )
                                     .on_link_click(ui_link_handler(cx.entity().downgrade()))
@@ -12239,7 +11921,7 @@ impl BrowserApp {
                                     .ghost()
                                     .label("Clear")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.traces.clear();
+                                        this.traces.remove(&this.active_tab_id);
                                         cx.notify();
                                     })),
                             ),
@@ -12260,7 +11942,7 @@ impl BrowserApp {
                     .flex_1()
                     .overflow_y_scroll()
                     .gap_1()
-                    .children(self.traces.iter().map(|ev| {
+                    .children(self.tab_traces().iter().map(|ev| {
                         let ts = ev.timestamp.format("%H:%M:%S").to_string();
                         let badge_color = match ev.kind {
                             TraceKind::Error => theme.danger,
@@ -12506,7 +12188,7 @@ impl BrowserApp {
             cached_packs.len(),
             site_skills.len()
         );
-        let agents_summary = self.settings.selected_agent.short_label().to_string();
+        let agents_summary = self.agent().kind.short_label().to_string();
         let updates_summary = if let Some(rel) = &self.available_update {
             format!("{} available", rel.tag_name)
         } else {
@@ -12883,6 +12565,7 @@ impl BrowserApp {
                 },
                 cx,
             ))
+            .child(self.render_parallel_settings(cx))
             // 4. Microsoft Edge Import & Logins
             .child(self.render_settings_section(
                 "sec-settings-edge",
@@ -13291,7 +12974,7 @@ impl BrowserApp {
                                     [TabExposurePolicy::ActiveTabOnly, TabExposurePolicy::AllTabsNamespaced]
                                         .map(|policy| (policy, policy.label())),
                                     self.settings.tab_exposure_policy,
-                                    |this, policy, _, cx| this.set_exposure_policy(policy, cx),
+                                    |this, policy, window, cx| this.set_exposure_policy(policy, window, cx),
                                     cx,
                                 ))
                                 .child(div().text_xs().text_color(theme.muted_foreground).child(
@@ -13526,7 +13209,10 @@ impl BrowserApp {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             let next =
                                                 this.skill_editor_input.read(cx).value().to_string();
-                                            CustomToolSkillStore::save(&this.skill_path, &next);
+                                            if let Err(error) = storage::save_skill_if_current(&this.skill_path, Some(&this.custom_skill_text), &next) {
+                                                this.set_status_toast(error.to_string(), true, cx);
+                                                return;
+                                            }
                                             this.custom_skill_text = next;
                                             this.set_status_toast(
                                                 "Saved Global Authoring Skill",
@@ -13541,9 +13227,11 @@ impl BrowserApp {
                                         .ghost()
                                         .label("Reset to Default")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            let reset = CustomToolSkillStore::reset_to_default(
-                                                &this.skill_path,
-                                            );
+                                            let reset = storage::DEFAULT_CUSTOM_TOOLS_SKILL.to_string();
+                                            if let Err(error) = storage::save_skill_if_current(&this.skill_path, Some(&this.custom_skill_text), &reset) {
+                                                this.set_status_toast(error.to_string(), true, cx);
+                                                return;
+                                            }
                                             this.custom_skill_text = reset.clone();
                                             this.skill_editor_input.update(cx, |s, cx| {
                                                 s.set_value(reset, window, cx);
@@ -13570,6 +13258,7 @@ impl BrowserApp {
                         )
                         .when_some(editing_origin, |col, origin| {
                             let origin_del = origin.clone();
+                            let expected = self.editing_site_skill_base.clone();
                             col.child(
                                 div()
                                     .w_full()
@@ -13634,6 +13323,7 @@ impl BrowserApp {
                                                         move |this, _, window, cx| {
                                                             this.delete_site_skill(
                                                                 &origin_del,
+                                                                expected.as_deref(),
                                                                 window,
                                                                 cx,
                                                             );
@@ -13664,6 +13354,7 @@ impl BrowserApp {
                                     .children(site_skills.into_iter().enumerate().map(|(ix, sk)| {
                                         let origin_edit = sk.origin.clone();
                                         let origin_del = sk.origin.clone();
+                                        let expected = Some(sk.content.clone());
                                         div()
                                             .w_full()
                                             .min_w_0()
@@ -13732,6 +13423,7 @@ impl BrowserApp {
                                                             move |this, _, window, cx| {
                                                                 this.delete_site_skill(
                                                                     &origin_del,
+                                                                    expected.as_deref(),
                                                                     window,
                                                                     cx,
                                                                 );
@@ -13954,8 +13646,8 @@ impl BrowserApp {
                         )
                         .child(div().text_xs().text_color(theme.muted_foreground).child("Base URL (Claude or OpenAI-compatible)"))
                         .child(Input::new(&self.direct_url_input).small())
-                        .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API Model"))
-                        .child(Input::new(&self.direct_model_input).small())
+                        .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API model · this tab and new tabs on Save"))
+                        .child(Input::new(&self.agent().direct_model).small())
                         .child(div().text_xs().text_color(theme.muted_foreground).child("Direct API Key (optional)"))
                         .child(Input::new(&self.direct_key_input).small())
                         .child(div().text_xs().text_color(theme.muted_foreground).pt_1().child("Custom ACP Command"))
@@ -14265,8 +13957,8 @@ impl BrowserApp {
         } else {
             "JS Shim"
         };
-        let is_connected = self.agent_session.is_some();
-        let is_agent_ready = is_connected && self.agent_connected_name.is_some();
+        let is_connected = self.agent().handle.is_some();
+        let is_agent_ready = is_connected && self.agent().connected.is_some();
         let policy_label = match self.settings.tab_exposure_policy {
             TabExposurePolicy::ActiveTabOnly => "Active Tab",
             TabExposurePolicy::AllTabsNamespaced => "All Tabs",
@@ -14365,12 +14057,13 @@ impl BrowserApp {
                             )
                             .child(format!(
                                 "{} · {}",
-                                self.settings.selected_agent.short_label(),
+                                self.agent().kind.short_label(),
                                 if is_agent_ready {
-                                    self.agent_selectors
+                                    self.agent()
+                                        .selectors
                                         .iter()
                                         .find(|s| s.role == SessionSelectorRole::Model)
-                                        .or_else(|| self.agent_selectors.first())
+                                        .or_else(|| self.agent().selectors.first())
                                         .and_then(|s| s.current_name())
                                         .unwrap_or("Ready")
                                 } else if is_connected {
@@ -14389,7 +14082,7 @@ impl BrowserApp {
                             .bg(theme.secondary)
                             .cursor_pointer()
                             .hover(|s| s.text_color(theme.foreground))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 let next = match this.settings.tab_exposure_policy {
                                     TabExposurePolicy::ActiveTabOnly => {
                                         TabExposurePolicy::AllTabsNamespaced
@@ -14398,7 +14091,7 @@ impl BrowserApp {
                                         TabExposurePolicy::ActiveTabOnly
                                     }
                                 };
-                                this.set_exposure_policy(next, cx);
+                                this.set_exposure_policy(next, window, cx);
                             }))
                             .child(policy_label),
                     )
@@ -14522,7 +14215,7 @@ impl BrowserApp {
         }
 
         // Section: Saved AI Chats
-        if !self.chat_history.is_empty() {
+        if !self.chat_history.is_empty() && self.active_tab().is_some_and(|t| !t.is_inprivate) {
             let mut group = CommandGroup::new().label("Saved AI Chats");
             let mut actions = Vec::new();
             for chat in self.chat_history.iter().take(6) {
@@ -14531,8 +14224,8 @@ impl BrowserApp {
                         .label(format!(
                             "{} · {} ({} msgs)",
                             chat.title,
-                            chat.agent.short_label(),
-                            chat.entries.len()
+                            chat.chat.agent.short_label(),
+                            chat.chat.entries.len()
                         ))
                         .icon(IconName::Bot)
                         .keywords(["chat", "history", "session"]),
@@ -14570,6 +14263,7 @@ impl BrowserApp {
                 AgentKind::GitHubCopilot,
                 AgentKind::ClaudeCode,
                 AgentKind::OpenAiCodex,
+                AgentKind::GeminiCli,
                 AgentKind::DirectApi,
                 AgentKind::CustomAcp,
             ] {
@@ -14577,7 +14271,7 @@ impl BrowserApp {
                     CommandItem::new()
                         .label(format!("Use {}", kind.display_name()))
                         .icon(IconName::Bot)
-                        .checked(self.settings.selected_agent == kind)
+                        .checked(self.agent().kind == kind)
                         .keywords([kind.short_label(), "agent"]),
                 );
                 actions.push(PaletteAction::SelectAgent(kind));
@@ -14604,6 +14298,12 @@ impl BrowserApp {
                     },
                     vec!["theme", "dark", "light", "appearance"],
                     PaletteAction::ToggleTheme,
+                ),
+                (
+                    "Agents overview (Ctrl+Shift+K)".to_string(),
+                    IconName::Bot,
+                    vec!["parallel", "agents", "tasks", "review"],
+                    PaletteAction::Agents,
                 ),
                 (
                     "Focus Agent Chat (Ctrl+I)".to_string(),
@@ -14847,7 +14547,8 @@ impl Render for BrowserApp {
         // keep keyboard focus: typing or Enter there would send a prompt unseen.
         if (self.settings_sheet_open || self.companion_visible())
             && self
-                .prompt_input
+                .agent()
+                .composer
                 .read(cx)
                 .focus_handle(cx)
                 .contains_focused(window, cx)
@@ -15022,6 +14723,9 @@ impl Render for BrowserApp {
             .on_action(cx.listener(|this, _: &ZoomReset, window, cx| {
                 this.handle_shortcut(BrowserShortcut::ZoomReset, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ShowAgents, window, cx| {
+                this.toggle_agents_overview(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusAgentChat, window, cx| {
                 this.handle_shortcut(BrowserShortcut::FocusAgent, window, cx);
             }))
@@ -15071,6 +14775,9 @@ impl Render for BrowserApp {
                     .min_h_0()
                     .overflow_hidden()
                     .child(viewport_panel)
+                    .when_some(self.overview_reserve(), |row, width| {
+                        row.child(div().flex_none().h_full().w(width).bg(theme.background))
+                    })
                     .when(self.inspector_open, |row| {
                         row.on_drag_move(cx.listener(|this, event: &DragMoveEvent<ResizeDock>, _, cx| {
                             this.settings.dock.width = DockLayout::fit_width(
@@ -15099,11 +14806,24 @@ impl Render for BrowserApp {
                     }),
             )
             .child(self.render_status_bar(cx))
+            .when(self.overview.is_open(), |d| {
+                d.child(self.render_agents_overview(cx))
+            })
             .children(self.chrome_overlay(window, cx))
             .children(self.drag_indicator(cx))
             .when(self.command_palette_open, |d| {
                 d.child(self.render_command_palette_overlay(cx))
             })
+    }
+}
+
+// A lesson approved while an editor is dirty must not erase the user's draft.
+fn merge_skill_draft(before: &str, draft: String, updated: &str) -> String {
+    if draft == before {
+        updated.to_string()
+    } else {
+        let addition = updated.strip_prefix(before.trim_end()).unwrap_or(updated);
+        format!("{}\n\n{}", draft.trim_end(), addition.trim_start())
     }
 }
 
@@ -15478,6 +15198,7 @@ mod tests {
 
     fn saved_tab(url: &str) -> SavedTab {
         SavedTab {
+            conversation_id: None,
             url: url.to_string(),
             title: String::new(),
             pinned: false,
@@ -15493,6 +15214,7 @@ mod tests {
         ];
         tabs[0].pinned = true;
         let closed = ClosedTab {
+            chat_id: None,
             id: TabId(4),
             position: 2,
             url: tabs[2].url.clone(),
@@ -15552,12 +15274,31 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn trace_history_is_bounded_independently_for_each_open_tab() {
+        let tabs = [
+            TabState::new(TabId(1), "https://a.test".into()),
+            TabState::new(TabId(2), "https://b.test".into()),
+        ];
+        let mut traces = HashMap::new();
+        for n in 0..300 {
+            let id = if n == 0 { TabId(1) } else { TabId(2) };
+            record_tab_trace(
+                &tabs,
+                &mut traces,
+                TraceEvent::new(id, TraceKind::Navigation, "page", None),
+            );
+        }
+        assert_eq!(traces[&TabId(1)].len(), 1);
+        assert_eq!(traces[&TabId(2)].len(), 250);
+    }
+
+    #[::core::prelude::v1::test]
     fn child_tabs_inherit_source_privacy_and_late_events_never_become_regular() {
         let regular = TabState::new(TabId(1), "https://regular.test".into());
         let mut private = TabState::new(TabId(2), "https://private.test".into());
         private.is_inprivate = true;
         let mut tabs = vec![regular, private];
-        let mut traces = Vec::new();
+        let mut traces = HashMap::new();
         let mut trace = |tabs: &[TabState], id, url: &str| {
             record_tab_trace(
                 tabs,
@@ -15785,6 +15526,9 @@ mod tests {
             });
             waiting.push(receiver);
         }
+        assert!(PendingToolCall::busy_on(pending.values(), TabId(1)));
+        assert!(PendingToolCall::busy_on(pending.values(), TabId(2)));
+        assert!(!PendingToolCall::busy_on(pending.values(), TabId(3)));
         for id in PendingToolCall::bridge_ids_for_tab(&pending, TabId(1)) {
             let p = pending.remove(&id).unwrap();
             let res = p.failure("navigated");
@@ -15924,13 +15668,24 @@ mod tests {
                 "name":"delete_favorite_folder", "description":"test", "source":"imperativeDocument",
                 "inputSchema":{"type":"object"}
             })).unwrap();
-            (PendingApproval {
-                turn: None,
-                call_id: Uuid::new_v4().to_string(), tab_id: TabId(1),
-                tool_name: "delete_favorite_folder".into(), origin: "https://example.test".into(),
-                arguments: serde_json::json!({}), favorites_preview: preview,
-                action: PendingApprovalAction::WebMcp { registration, response_tx },
-            }, rx)
+            (
+                PendingApproval {
+                    revision: 0,
+                    decision: None,
+                    turn: None,
+                    call_id: Uuid::new_v4().to_string(),
+                    tab_id: TabId(1),
+                    tool_name: "delete_favorite_folder".into(),
+                    origin: "https://example.test".into(),
+                    arguments: serde_json::json!({}),
+                    favorites_preview: preview,
+                    action: PendingApprovalAction::WebMcp {
+                        registration,
+                        response_tx,
+                    },
+                },
+                rx,
+            )
         };
         let (first, mut result) = make(Some("Delete 2 favorites".into()));
         let (other, mut rx) = make(None);
@@ -15995,17 +15750,23 @@ mod tests {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
         let path = root.join("chats.json");
         let active = vec![ChatEntry::User { id: 2, text: "Current".into() }];
-        let mut history = vec![SavedChatSession {
-            id: 1, title: "Previous".into(), agent: AgentKind::OpenAiCodex, entries: Vec::new(),
-        }];
-        PersistedChats { active_entries: active.clone(), history: history.clone() }.save(&path).unwrap();
-        assert!(PersistedChats::clear_archive(&root, &active, &mut history).is_err());
-        assert_eq!(history.len(), 1);
-        assert_eq!(PersistedChats::load(&path).history.len(), 1);
-        PersistedChats::clear_archive(&path, &active, &mut history).unwrap();
-        let reopened = PersistedChats::load(&path);
-        assert!(history.is_empty() && reopened.history.is_empty());
-        assert_eq!(reopened.active_entries.len(), 1);
+        let mut saved = transcript::SavedConversation::empty(&AppSettings::default());
+        saved.entries = active.clone();
+        let writer = transcript::Writer::default();
+        let mut store = PersistedChats::default();
+        let key = Uuid::new_v4();
+        store.sessions.insert(key, saved.clone());
+        store.history.push(saved.archive(1));
+        store.save(&path).unwrap();
+        store.history.clear();
+        assert!(writer.write(&root, 2, store).is_err());
+        let (mut original, _) = PersistedChats::load(&path, &AppSettings::default());
+        assert_eq!(original.history.len(), 1);
+        original.history.clear();
+        writer.write(&path, 3, original).unwrap();
+        let (reopened, _) = PersistedChats::load(&path, &AppSettings::default());
+        assert!(reopened.history.is_empty());
+        assert_eq!(reopened.sessions[&key].entries.len(), active.len());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -16046,6 +15807,7 @@ mod tests {
                 },
             ],
             history: Vec::new(),
+            ..Default::default()
         };
         let json = serde_json::to_string(&store).unwrap();
         let parsed: PersistedChats = serde_json::from_str(&json).unwrap();

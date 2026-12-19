@@ -29,8 +29,8 @@ const MAX_RETRIES: u32 = 3;
 const SYSTEM_PROMPT: &str = "You are the browser agent embedded in Ternlet, a desktop browser \
 for testing WebMCP-enabled websites.\n\n\
 Your tools come from two places: built-in browser tools (names start with `browser_`), and \
-WebMCP tools that the open web page registers. The page tool list changes when the user \
-navigates or switches tabs, so call `browser_get_page_info` when you are unsure what is open.\n\n\
+WebMCP tools that the open web page registers. The working tab is fixed for this turn. After \
+navigation, call `browser_get_page_info` when you are unsure what is open.\n\n\
 - Prefer the page's own WebMCP tools to do what the user asks. Use the browser tools to \
 navigate, inspect, or when no page tool fits.\n\
 - Some tool calls wait for the user to approve them in the browser. If a call is rejected, do \
@@ -438,6 +438,7 @@ fn retry_delay(attempt: u32, headers: &reqwest::header::HeaderMap) -> Duration {
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite())
     {
         return Duration::from_secs_f64(secs.clamp(0.5, 60.0));
     }
@@ -467,7 +468,7 @@ async fn next_chunk_or_cmd(
             }
             cmd = cmd_rx.recv() => match cmd {
                 Some(SessionCommand::Cancel) => return Err(StepEnd::Cancelled),
-                Some(SessionCommand::Shutdown) | None => return Err(StepEnd::Shutdown),
+                None => return Err(StepEnd::Shutdown),
                 Some(_) => {}
             },
         }
@@ -486,7 +487,7 @@ async fn sleep_or_cmd(
             _ = &mut sleep => return None,
             cmd = cmd_rx.recv() => match cmd {
                 Some(SessionCommand::Cancel) => return Some(StepEnd::Cancelled),
-                Some(SessionCommand::Shutdown) | None => return Some(StepEnd::Shutdown),
+                None => return Some(StepEnd::Shutdown),
                 Some(_) => {}
             },
         }
@@ -520,7 +521,7 @@ async fn run_step(
                 r = &mut send => break r,
                 cmd = cmd_rx.recv() => match cmd {
                     Some(SessionCommand::Cancel) => return StepEnd::Cancelled,
-                    Some(SessionCommand::Shutdown) | None => return StepEnd::Shutdown,
+                    None => return StepEnd::Shutdown,
                     Some(_) => {}
                 },
             }
@@ -627,15 +628,10 @@ pub(crate) fn spawn_claude_api_session(
         m => m.to_string(),
     };
 
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionCommand>();
+    let (handle, mut cmd_rx) = AgentSessionHandle::new(AgentKind::DirectApi, false);
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
-    let handle = AgentSessionHandle {
-        fixed_endpoint: false,
-        kind: AgentKind::DirectApi,
-        cmd_tx,
-    };
 
-    tokio::spawn(async move {
+    handle.run(ev_tx.clone(), async move {
         // No total timeout: a streamed answer can run for minutes. Guard the connection
         // and the gap between chunks instead.
         let client = match reqwest::Client::builder()
@@ -647,7 +643,6 @@ pub(crate) fn spawn_claude_api_session(
             Ok(c) => c,
             Err(err) => {
                 let _ = ev_tx.send(AgentEvent::Error(format!("HTTP client error: {err}")));
-                let _ = ev_tx.send(AgentEvent::Disconnected);
                 return;
             }
         };
@@ -663,12 +658,10 @@ pub(crate) fn spawn_claude_api_session(
         let mut messages: Vec<Value> = Vec::new();
 
         while let Some(cmd) = cmd_rx.recv().await {
-            let SessionCommand::Prompt { text, hub } = cmd else {
-                if matches!(cmd, SessionCommand::Shutdown) {
-                    break;
-                }
+            let SessionCommand::Prompt { text, hub, events } = cmd else {
                 continue;
             };
+            let ev_tx = events.as_ref().unwrap_or(&ev_tx);
             let mcp_hub = hub.as_ref().unwrap_or(&mcp_hub);
             let turn_start = messages.len();
             messages.push(json!({ "role": "user", "content": text }));
@@ -682,7 +675,7 @@ pub(crate) fn spawn_claude_api_session(
                     &endpoint,
                     Some(&api_key),
                     &body,
-                    &ev_tx,
+                    ev_tx,
                     &mut cmd_rx,
                 )
                 .await
@@ -698,10 +691,7 @@ pub(crate) fn spawn_claude_api_session(
                         stop_reason = "Cancelled".to_string();
                         break 'steps;
                     }
-                    StepEnd::Shutdown => {
-                        let _ = ev_tx.send(AgentEvent::Disconnected);
-                        return;
-                    }
+                    StepEnd::Shutdown => return,
                 };
 
                 if served_by_fallback(&msg.usage) {
@@ -710,7 +700,7 @@ pub(crate) fn spawn_claude_api_session(
                         "Answered by {served} (fallback)"
                     )));
                 }
-                tracing::debug!(usage = %msg.usage, "claude api step usage");
+                crate::usage::report(ev_tx, &msg.usage, None);
 
                 let content = msg.final_content();
                 let reason = msg.stop_reason.clone().unwrap_or_default();
@@ -806,10 +796,7 @@ pub(crate) fn spawn_claude_api_session(
                             biased;
                             maybe_cmd = cmd_rx.recv() => match maybe_cmd {
                                 Some(SessionCommand::Cancel) => break None,
-                                Some(SessionCommand::Shutdown) | None => {
-                                    let _ = ev_tx.send(AgentEvent::Disconnected);
-                                    return;
-                                }
+                                None => return,
                                 Some(_) => {}
                             },
                             res = &mut tool_fut => break Some(res),
@@ -863,8 +850,6 @@ pub(crate) fn spawn_claude_api_session(
                 let _ = ev_tx.send(AgentEvent::TurnCompleted { stop_reason });
             }
         }
-
-        let _ = ev_tx.send(AgentEvent::Disconnected);
     });
 
     Ok((handle, ev_rx))
@@ -873,6 +858,15 @@ pub(crate) fn spawn_claude_api_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_is_bounded_even_for_invalid_rate_limit_responses() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (header, expected) in [("NaN", 1), ("999", 60), ("3", 3)] {
+            headers.insert("retry-after", header.parse().unwrap());
+            assert_eq!(retry_delay(0, &headers), Duration::from_secs(expected));
+        }
+    }
 
     #[test]
     fn detects_anthropic_base_url() {

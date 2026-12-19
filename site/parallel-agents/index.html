@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="With Parallel Agents in Ternlet for Windows, give each tab an agent, keep browsing and review every task in one place.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Parallel Agents · Ternlet for Windows</title>
+  <link rel="icon" href="../canvas/favicon.svg">
+  <link rel="stylesheet" href="agents.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="../canvas/"><img src="../canvas/mark.svg" alt="" width="42" height="42">Ternlet</a>
+    <span>Parallel Agents</span>
+    <a class="canvas" href="../canvas/">Open Canvas</a>
+  </header>
+  <main>
+    <div class="intro">
+      <h1>One browser. Multiple agents. <span>Working in parallel.</span></h1>
+      <div>
+        <p>Give each tab its own AI agent. Keep browsing while they work, then open <strong>Agents</strong> to review requests, check the queue or stop a task.</p>
+        <a class="download" href="https://github.com/ThomasRohde/ternlet/releases/latest">Download Ternlet for Windows</a>
+      </div>
+    </div>
+    <fieldset>
+      <legend>See Parallel Agents in Ternlet for Windows</legend>
+      <input type="radio" name="step" id="assign" checked>
+      <label for="assign">Assign tasks</label>
+      <input type="radio" name="step" id="review">
+      <label for="review">Review requests</label>
+      <input type="radio" name="step" id="restore">
+      <label for="restore">Return later</label>
+      <figure class="assign">
+        <a href="queue.png"><img src="queue.png" width="2220" height="1380" alt="Ternlet Agents shows three working tabs and one queued task beside a harbor guide. Open the full screenshot."></a>
+        <figcaption>Three agents are working. The plant lookup waits for a slot while you plan a walk in a fourth tab.</figcaption>
+      </figure>
+      <figure class="review">
+        <a href="reviews.png"><img src="reviews.png" width="2220" height="1380" alt="Two Review buttons for separate sites in a dark Ternlet window. Open the full screenshot."></a>
+        <figcaption>The survey and train agents each want to save a tool. Review one request at a time. The other two agents can keep working.</figcaption>
+      </figure>
+      <figure class="restore">
+        <a href="restart.png"><img src="restart.png" width="2220" height="1380" alt="Restored draft and an interrupted task with a Retry action in Agents. Open the full screenshot."></a>
+        <figcaption>After a restart, your draft is still in the harbor tab. The interrupted lookup waits for you to review it and send it again.</figcaption>
+      </figure>
+    </fieldset>
+    <section>
+      <h2>One trip, three tabs</h2>
+      <div>
+        <p>Ask Codex to compare Saturday trains in one tab. Have Claude check museum hours in another. In a third, ask an agent to propose a timetable in Canvas.</p>
+        <p>Each tab keeps its own conversation, model and draft. You can use the same provider in several tabs. By default, each agent sees its starting tab and any regular tabs you attach.</p>
+        <p>Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>K</kbd> to see every task. Choose <strong>Review</strong> to check the destination and the proposed action. Set the number of simultaneous agents in <strong>Settings → Parallel Agents</strong>.</p>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <p>Available in Ternlet v1.19.0 and later. These screenshots show the Windows app with local sample sites and a simulated provider.</p>
+    <a href="https://github.com/ThomasRohde/ternlet/blob/main/docs/agent-tasks.md">Read the Parallel Agents guide</a>
+  </footer>
+</body>
+</html>

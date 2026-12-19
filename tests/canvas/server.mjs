@@ -5,7 +5,7 @@ import { resolve, extname, sep } from "node:path";
 
 const root = resolve(import.meta.dirname, "../../site");
 const port = Number(process.env.PORT || 4178);
-const types = { ".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".woff2": "font/woff2", ".txt": "text/plain", ".svg": "image/svg+xml", ".json": "application/json" };
+const types = { ".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".woff2": "font/woff2", ".txt": "text/plain", ".svg": "image/svg+xml", ".png": "image/png", ".json": "application/json" };
 createServer(async (req, res) => {
   try {
     let path = decodeURIComponent(new URL(req.url, "http://localhost").pathname);

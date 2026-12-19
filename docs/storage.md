@@ -25,6 +25,22 @@ Profiles/Default/
 └── custom-tools.json.bak
 ```
 
+## Tabs, drafts and chat history
+
+`session.json` stores the regular tabs, their order, pin state and selected index. Each tab has a random `conversationId`. The same key identifies its chat in `chats.json`. A duplicated tab gets a fresh key, even when both URLs match. Neither a URL nor the selected index assigns a conversation to a tab. When the saved tab is missing, its conversation goes to history.
+
+`chats.json` contains readable local text. It can include drafts, page information quoted in chat, model and reasoning choices, tool names and outcomes, timing and reported usage. Treat this file and its backups as private. Raw tool arguments, tool results, live targets, provider credentials from settings and pending authorization grants are excluded from new transcript records. Anything you or your provider writes in a message can still appear in the text. InPrivate conversations are excluded. [Parallel Agents](agent-tasks.md) explains when recent messages can be sent to a provider.
+
+Ternlet batches chat writes, replaces the file atomically and flushes before normal shutdown. The browser session and chat file are separate writes. An unexpected exit can lose the most recent changes. An interrupted conversation can be reviewed and continued manually. Restarting never sends queued prompts or approves actions.
+
+### Upgrading an older profile
+
+The previous single conversation and unassigned archives stay in chat history. If a conversation contains an unreadable message, Ternlet keeps the readable messages when possible and excludes the incomplete sequence from automatic context replay. Unreadable records can still be recovered from the original file.
+
+Before replacing data during migration or recovery, Ternlet preserves and verifies the original bytes in `session.json.bak` or `chats.json.bak`. If a different backup already exists, a unique filename ending in `.bak` keeps both. Failed reads or failed backup verification disable writes to the affected file for that run. Backups can include text you later clear from history.
+
+For manual recovery, exit Ternlet, copy the full profile to a safe location, then inspect the copies. Preserve the matching session and chat files together. Do not copy a conversation ID between tabs or profiles. If an older version needs to read a profile, use its original files from before migration.
+
 ## Generated tools
 
 Each JSON file contains one pretty-printed pack. Its `origin` and optional `pathPrefix` determine which URLs it matches. The longest matching path prefix wins at a segment boundary. The filename uses the same lowercase slug as a site skill. When two different scopes produce the same slug, the second gets a suffix such as `-2.json`. Ternlet reads the scope from the file and keeps using its assigned filename.
@@ -32,6 +48,14 @@ Each JSON file contains one pretty-printed pack. Its `origin` and optional `path
 The pack includes the tool definitions, JavaScript, input schemas, annotations, author, timestamps, `mode` and `preferCustom`. Browser approval settings stay in `settings.json`. Page-provided WebMCP tools continue to come from the page.
 
 An edit writes a temporary file beside the affected pack and atomically replaces that pack. Ternlet uses `tools/.lock` to coordinate writers. Deleting the last tool removes the file unless it still records an explicit site preference or other configuration. Deleting the whole pack removes those settings too. Neither action removes the companion skill.
+
+## Concurrent tool and skill edits
+
+Tasks can add different tools to the same site. Ternlet rejects a stale change to the same name or an obsolete request to replace the entire pack. Review the current tools before asking for the change again. A proposal only authorizes the site and document it was made for.
+
+Site skills are stored as Markdown in `skills/sites/`. A writer re-reads the file under a lock before appending a lesson. Saving an editor based on older text requires reopening the current version. When two scopes have the same filename slug, a suffix disambiguates the second file and its site heading verifies ownership.
+
+Keep the first line of a site skill in the form `# Site Skill — https://example.com`, including the path prefix if applicable. Simple legacy filenames can still be recognized without a heading. An ambiguous file without a recognizable site is left alone. To recover it, close the browser, back up the file, check its exact scope and restore the heading before reopening Ternlet.
 
 ## Migration and recovery
 

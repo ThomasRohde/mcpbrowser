@@ -28,13 +28,16 @@ pub(super) fn binary() -> Option<PathBuf> {
 async fn probe(bin: &PathBuf, args: &[&str]) -> Option<String> {
     let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let mut cmd = make_tokio_command(bin, &args);
-    let output = tokio::time::timeout(
-        Duration::from_secs(8),
-        cmd.stdin(Stdio::null()).kill_on_drop(true).output(),
+    let (child, _job) = process::spawn(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
     )
-    .await
-    .ok()?
     .ok()?;
+    let output = tokio::time::timeout(Duration::from_secs(8), child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -120,14 +123,14 @@ pub(super) fn restore_model(
 pub(super) async fn models(bin: &PathBuf, cwd: &PathBuf) -> Option<SessionSelector> {
     use serde_json::json;
     use tokio::io::AsyncWriteExt;
-    let mut child = make_tokio_command(bin, &["app-server".into()])
-        .current_dir(cwd)
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let (mut child, _job) = process::spawn(
+        make_tokio_command(bin, &["app-server".into()])
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
     let mut input = child.stdin.take()?;
     let mut lines = BufReader::new(child.stdout.take()?).lines();
     let mut choices = Vec::new();

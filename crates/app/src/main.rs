@@ -36,6 +36,9 @@ fn main() {
                     eprintln!("mcp-stdio-bridge error: {err}");
                     std::process::exit(1);
                 }
+                // A blocking stdin read can outlive a closed private socket.
+                // This helper is done, so do not wait for the adapter's pipe.
+                rt.shutdown_background();
                 return;
             }
         }

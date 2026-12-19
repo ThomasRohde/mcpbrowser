@@ -58,6 +58,7 @@ pub enum BrowserShortcut {
     ZoomOut,
     ZoomReset,
     FocusAgent,
+    Agents,
     OpenTools,
     ToggleDock,
     ToggleBookmarksBar,
@@ -1133,6 +1134,17 @@ mod win {
             }
         }
 
+        /// Check the controller again before replying to a delayed request
+        /// from a built-in page. Its navigation event may still be queued.
+        pub fn document_source(&self, id: TabId) -> Option<String> {
+            let state = self.inner.borrow();
+            let tab = state.tabs.get(&id)?;
+            let mut raw = PWSTR::null();
+            unsafe { tab.webview.Source(&mut raw) }
+                .ok()
+                .map(|_| take_pwstr(raw))
+        }
+
         pub fn canvas_active(&self, id: TabId) -> bool {
             let state = self.inner.borrow();
             let Some(tab) = state.tabs.get(&id).filter(|t|t.canvas && !t.in_private) else {return false;};
@@ -1788,6 +1800,7 @@ mod win {
                         | BrowserShortcut::FindInPage
                         | BrowserShortcut::Downloads
                         | BrowserShortcut::FocusAgent
+                        | BrowserShortcut::Agents
                         | BrowserShortcut::OpenTools
                         | BrowserShortcut::ToggleDock
                 ) {
@@ -1907,6 +1920,7 @@ mod win {
                 }
                 (k, false) if k == b'B' as u32 => return Some(BrowserShortcut::ToggleDock),
                 (k, true) if k == b'B' as u32 => return Some(BrowserShortcut::ToggleBookmarksBar),
+                (k, true) if k == b'K' as u32 => return Some(BrowserShortcut::Agents),
                 (k, false) if k == b'I' as u32 => return Some(BrowserShortcut::FocusAgent),
                 (k, true) if k == b'I' as u32 => return Some(BrowserShortcut::OpenTools),
                 _ => {}
@@ -2819,6 +2833,7 @@ mod tests {
             (VK_PRIOR.0 as u32, false, BrowserShortcut::PrevTab),
             (VK_F10.0 as u32, true, BrowserShortcut::TabContext),
             (b'A' as u32, true, BrowserShortcut::SearchTabs),
+            (b'K' as u32, true, BrowserShortcut::Agents),
             (b'D' as u32, false, BrowserShortcut::AddFavorite),
             (b'O' as u32, true, BrowserShortcut::ManageFavorites),
         ] {

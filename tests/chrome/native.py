@@ -219,28 +219,38 @@ def verify_agent(ui, directory, site):
     # The second tab is the working page. Attach the third and leave the
     # fourth unrelated, even though all three URLs have the same origin.
     log = directory / "agent.log"
+    conversation = ui.session()["tabs"][1]["conversationId"]
     ui.click(856, 621)
-    ui.click(915, 335)
+    ui.click(915, 307)  # Attach the Nordhavn tab
     ui.click(949, 569)
     ui.text("Check the harbour")
     ui.click(1243, 621)
     until(lambda: "Turn waiting." in log.read_text(), "the local model request")
     ui.drag(160, 16, 685)
     until(lambda: ui.session()["tabs"][3]["url"] == site, "working tab move")
+    assert ui.session()["tabs"][3]["conversationId"] == conversation
     ui.click(382, 16)
     until(lambda: ui.session()["activeIndex"] == 2, "switch to unrelated page")
     assert ui.session()["tabs"][2]["url"] == site + "west"
-    ui.click(709, 16)
-    ui.key(wc.VK_ESCAPE)
-    assert len(ui.session()["tabs"]) == 5
+    for close_x in (277, 709):  # Attached and working pages both need confirmation
+        ui.click(close_x, 16)
+        ui.key(wc.VK_ESCAPE)
+        assert len(ui.session()["tabs"]) == 5
+        assert ui.session()["activeIndex"] == 2
     (directory / "release-turn").touch(exist_ok=False)
     until(lambda: '"calls"' in log.read_text(), "two hub results", 30)
     report = json.loads(log.read_text().splitlines()[-1])
     assert report == dict(calls=2, original=True, attachment=True, unrelated=False), report
     assert ui.session()["activeIndex"] == 2
-    sleep(0.6)
-    ui.click(1001, 168)
+    def completed():
+        chat = read(ui.profile / "chats.json")["sessions"].get(conversation, {})
+        return chat.get("unread") and "The harbour page stayed attached" in json.dumps(chat)
+
+    until(completed, "the working tab's unread result")
+    ui.click(1190, 54)  # Agents
+    ui.click(1210, 174)  # Open the completed task
     until(lambda: ui.session()["activeIndex"] == 3, "return to working tab")
+    assert ui.session()["tabs"][3]["conversationId"] == conversation
     print("Agent kept its working page and attachment. The unrelated page was excluded.")
 
 
@@ -263,19 +273,19 @@ def verify_chrome(ui, before, site):
         assert {b["id"]: b for b in after} == {b["id"]: b for b in before}
         assert after[1] == before[1], "the off-bar slot moved"
     # Save the active page and edit it through the star without deleting it.
-    ui.click(1042, 54)
+    ui.click(940, 54)
     until(lambda: len(ui.favorites()) == len(before) + 1, "save")
     saved = ui.favorites()[-1]
     assert saved["onBar"] and saved["url"] == site + "west"
     ui.key(wc.VK_ESCAPE)
-    ui.click(1042, 54)
+    ui.click(940, 54)
     ui.text("A walk in Vesterbro")
     ui.key(wc.VK_RETURN)
     until(lambda: ui.favorites()[-1]["title"] == "A walk in Vesterbro", "edit")
     assert ui.favorites()[-1]["id"] == saved["id"]
     # Tab through address, folder and (if present) the folder chooser.
     # The switch and the following Delete, Cancel and Save must be reachable.
-    ui.click(1042, 54)
+    ui.click(940, 54)
     for _ in range(4 if any(f.get("folder") for f in before) else 3):
         ui.key(wc.VK_TAB)
     ui.key(wc.VK_SPACE)
