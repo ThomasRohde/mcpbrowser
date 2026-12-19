@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-19
+
 ### Added
 
 - Canvas agents can capture a saved viewport or block as a PNG without CDP, search authored properties literally, and preview rendered text with Markdown warnings during validation. Browser bindings use disconnected previews.
