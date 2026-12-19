@@ -45,6 +45,7 @@ const icons = {
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6",
   grab: "M9 5h.2M15 5h.2M9 12h.2M15 12h.2M9 19h.2M15 19h.2",
   focus: "M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5",
+  collapse: "M9 3v6H3m12-6v6h6M3 15h6v6m6 0v-6h6",
   dark: "M19 16A9 9 0 0 1 8 4a9 9 0 1 0 11 12Z",
   alignLeft: "M4 5h16M4 10h10M4 15h16M4 20h12",
   alignCenter: "M4 5h16M7 10h10M4 15h16M6 20h12",

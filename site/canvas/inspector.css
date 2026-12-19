@@ -16,7 +16,7 @@
 }
 .ip-body { flex: 1; }
 .ip-head { display: flex; align-items: center; gap: 7px; padding: 1px 0 15px; }
-.ip-head strong { font-size: 15px; font-weight: 620; }
+.ip-head strong { font-size: 15px; font-weight: 620; text-transform:capitalize; }
 .ip-head svg { color: var(--blue); flex-shrink: 0; }
 .ip-head code, .ip-links code {
   font: 11.5px/1.5 var(--ip-mono); color: var(--ui-muted); overflow: hidden;
@@ -29,12 +29,12 @@
 .ip-triple { grid-template-columns: repeat(3, minmax(0,1fr)); }
 .ip-field { gap: 5px; }
 .ip-field .ip-label, .ip-stack > .ip-label, .ip-options legend {
-  font-size: 12px; line-height: 1.35; font-weight: 530; color: var(--ui-muted);
+  font-size: 12.5px; line-height: 1.4; font-weight: 550; color: var(--ui-muted);
 }
 #panelBody details.ip-fold { padding-block: 0; border-top: 1px solid var(--ui-line); }
 .ip-fold > summary {
   display: flex; align-items: center; gap: 7px; padding: 13px 0; color: var(--ui-ink);
-  cursor: pointer; list-style: none; font-size: 13px; font-weight: 610;
+  cursor: pointer; list-style: none; font-size: 14px; font-weight: 620;
 }
 .ip-fold > summary::-webkit-details-marker { display: none; }
 .ip-fold > summary span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }

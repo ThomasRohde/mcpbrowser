@@ -314,7 +314,8 @@ test("phone selection tools clear the dock and presentation preserves focus and 
   await expect(p.locator("#present")).toContainText("3 / 4");
   const nav=await p.locator("#present").boundingBox(),page=await p.locator("#stage").boundingBox();
   expect(nav.height).toBeLessThan(58);
-  expect(page.y+page.height).toBeLessThanOrEqual(nav.y);
+  expect(page.height).toBe(568);
+  expect(nav.y+nav.height).toBeLessThanOrEqual((await p.locator(".cv-root").boundingBox()).y);
   await p.keyboard.press("Enter");
   await expect(p.getByRole("button",{name:"Previous frame"})).toBeFocused();
   await p.keyboard.press("Escape");

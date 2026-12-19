@@ -74,7 +74,7 @@ export function home(ui) {
     el("div",{class:"home-hero"},
       el("div",{class:"home-copy"},
         el("h1",{},"A canvas for you ",el("span",{text:"and your agent."})),
-        el("p",{text:"Turn notes, sketches and data into interactive pages. Build by hand or ask an AI agent to make changes you can review."}),
+        el("p",{text:"Sketch a page, explore a dataset or build a tool. Work by hand or review edits from your agent."}),
         el("div",{class:"home-actions"},
           button("plus","New canvas","new","New canvas","primary"),
           button("import","Import canvas JSON",()=>pickFile(ui,"canvas"),"Import JSON"))),

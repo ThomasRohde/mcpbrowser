@@ -2,7 +2,7 @@
 .cv-viz {
   --signal: color-mix(in srgb, var(--accent) 78%, var(--ink));
   --tint: color-mix(in srgb, var(--accent) 9%, transparent);
-  --quiet: color-mix(in srgb, var(--ink) 70%, transparent);
+  --quiet: color-mix(in srgb, var(--ink) 80%, transparent);
   --hair: color-mix(in srgb, var(--ink) 15%, transparent);
   --viz-radius: min(9px, var(--radius, 8px));
   width: 100%; min-width: 0; margin: 0; text-align: start;

@@ -456,7 +456,8 @@ function shortcuts(ui,e) {
   }
   if (e.target.closest("input,textarea,select,[contenteditable]")) return;
   if (ui.mode !== "edit") {
-    if (ui.mode === "present" && !e.target.closest(".cv-viz")) {
+    if (ui.mode === "present" && $("#present[data-frames]") && !e.target.closest(".cv-viz")) {
+      if (["arrowright","arrowleft","pagedown","pageup"].includes(key)) e.preventDefault();
       if (key === "arrowright" || key === "pagedown") ui.command("next");
       if (key === "arrowleft" || key === "pageup") ui.command("previous");
     }

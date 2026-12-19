@@ -100,7 +100,8 @@
 .cv-table-area { min-width: 0; width: 100%; font: 14px/1.5 "Instrument Sans", sans-serif; container-type: inline-size; }
 .cv-table-area summary { padding: 8px 0; color: inherit; }
 .cv-table-area summary span { color: var(--muted); margin-left: .8em; font-size: .9em; font-weight: 420; }
-.cv-table-wrap { min-width: 0; width: 100%; overflow: auto; max-height: 380px; }
+.cv-table-wrap { min-width: 0; width: 100%; overflow: auto; max-height: 380px; scrollbar-width:thin; scrollbar-color:var(--muted) transparent; scroll-padding-top:42px; }
+.cv-table-wrap:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .cv-table-wrap.pan-left { --fade-left: 18px; }
 .cv-table-wrap.pan-right { --fade-right: 18px; }
 .cv-table-wrap:is(.pan-left,.pan-right) { mask-image: linear-gradient(to right, transparent, #000 var(--fade-left,0px), #000 calc(100% - var(--fade-right,0px)), transparent); }
@@ -125,6 +126,10 @@
 .cv-table-pan { justify-content: space-between; gap: 0; color: var(--muted); font-size: 13px; margin-bottom: 5px; }
 .cv-table-pan button { color: var(--ink); background: var(--surface); border-radius: var(--radius); line-height: 1.25; min-width: 36px; }
 .cv-table-pan button:enabled:hover { color: var(--accent); }
+@media(pointer:coarse) {
+  .cv-control input[type=range], .cv-control select, .cv-page-buttons button { min-height:44px; }
+  .cv-toggle { min-height:44px; }
+}
 @container page (max-width: 680px) {
   .cv-root { gap: 18px 12px; }
   .cv-root > .cv-block { grid-column: span 12; }

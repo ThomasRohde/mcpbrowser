@@ -282,13 +282,22 @@ function applyFrame() {
   for (const n of $(".cv-root").children) n.hidden = !!list.length && n.dataset.id !== list[ui.frame].id;
   const bar = $("#present");
   bar.hidden = false;
+  const {background, text, mode} = s.doc.theme;
+  stage.style.setProperty("--paper-view", background || (mode === "dark" ? "#161e2d" : "#fff"));
+  stage.style.setProperty("--ink-view", text || (mode === "dark" ? "#f2f4ff" : "#172236"));
+  bar.toggleAttribute("data-frames", list.length > 1);
+  bar.toggleAttribute("data-gutter", stage.clientWidth - s.doc.theme.maxWidth >= (list.length > 1 ? 390 : 112));
   const hasControls = !!$('[data-action="next"]',bar);
-  if (hasControls !== !!list.length || !$('[aria-label="Exit presentation"]',bar)) {
+  if (hasControls !== (list.length > 1) || !$('[aria-label="Exit presentation"]',bar)) {
+    const exit = button("collapse","Exit presentation","exit");
+    exit.setAttribute("aria-keyshortcuts","Escape");
+    exit.title = "Return to editing (Esc)";
+    exit.append(el("span",{text:"Edit · Esc"}));
     bar.replaceChildren(
-      ...(list.length ? [button("left","Previous frame","previous"),el("span",{"aria-live":"polite"}),button("right","Next frame","next"),sep()] : []),
-      button("close","Exit presentation","exit","Exit"));
+      ...(list.length > 1 ? [button("left","Previous frame","previous"),el("span",{"aria-live":"polite"}),button("right","Next frame","next"),sep()] : []),
+      exit);
   }
-  if (list.length) {
+  if (list.length > 1) {
     const prev = $('[data-action="previous"]',bar), next = $('[data-action="next"]',bar);
     const active = document.activeElement;
     $('span[aria-live]',bar).textContent = (ui.frame+1)+" / "+list.length;
@@ -441,7 +450,11 @@ function wire() {
   };
   window.addEventListener("hashchange",()=>guard(()=>openLink(false)));
   window.addEventListener("canvas-upgrade-blocked",()=>{ $("#save").textContent="Close older Canvas tabs to finish upgrading"; });
-  new ResizeObserver(()=>{renderPins();positionTools(ui);}).observe(stage);
+  new ResizeObserver(()=>{
+    renderPins();
+    positionTools(ui);
+    if (ui.mode === "present") applyFrame();
+  }).observe(stage);
   new ResizeObserver(renderPins).observe($("#sheet"));
   page.addEventListener("toggle",renderPins,true);
 }

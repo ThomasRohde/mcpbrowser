@@ -18,7 +18,7 @@ Choose **New canvas** to write, sketch or import data. **Import JSON** opens a c
 
 Canvas opens links to examples and saved documents in **Present**. Press **Esc** or choose **Exit** to return to the same document with its editing toolbar. Use **Present** or **Ctrl+Enter** to present again. Input changes save to the document as usual.
 
-![The ferry budget in Present with the Exit button below the document](screenshots/link-presentation.png)
+![The ferry budget fills Present, with the exit control in the top right margin](screenshots/link-presentation.png)
 
 An address with no fragment opens Canvas home. A restored tab or bookmark with `#doc=` still opens that document. Examples on the home page open in Present. Blank pages, recovered drafts and items opened from the editor’s gallery or file menu start in the editor. Append `&mode=edit` to an example or document fragment to open directly in the editor.
 
