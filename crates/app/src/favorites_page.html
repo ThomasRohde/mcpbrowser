@@ -53,6 +53,9 @@
     font-size: 12px; color: #fff; }
   .avatar.icon { background: transparent; }
   .avatar img { width: 18px; height: 18px; object-fit: contain; }
+  @media (prefers-color-scheme: dark) {
+    .avatar.icon img { background: #8996a6; border-radius: 3px; }
+  }
   .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: var(--accent-soft); color: var(--accent); }
   .badge { font-size: 11px; padding: 1px 6px; border-radius: 4px; margin-left: 6px; }
   .badge.dead { background: rgba(194,65,59,.15); color: var(--danger); }

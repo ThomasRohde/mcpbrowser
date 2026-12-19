@@ -132,6 +132,9 @@ pub(super) fn site_icon(image: Option<Arc<gpui_kit::Image>>, url: &str, cx: &App
             .size(px(16.))
             .flex_none()
             .rounded(px(3.))
+            // Transparent black marks can disappear completely on an
+            // icon-only pin. Back the alpha channel without tinting logos.
+            .when(cx.theme().is_dark(), |i| i.bg(rgb(0x8996a6)))
             .into_any_element();
     }
     let host = favorites::host_of(url);
