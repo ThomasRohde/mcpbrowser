@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-19
+
 ### Added
 - [Everyday browsing](docs/browser/README.md) adds a searchable overflow menu and native favorite editor. Save or edit with `Ctrl+D`. Open the full collection with `Ctrl+Shift+O`.
 - Site information beside the address shows connection evidence from WebView2, available certificate details, website permissions and WebMCP access. Drop a link, text or a supported local document onto the address to edit it before opening.
