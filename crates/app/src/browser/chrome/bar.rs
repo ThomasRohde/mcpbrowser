@@ -69,6 +69,17 @@ impl FavoritesBar {
             .min(self.visible + usize::from(self.visible < self.total));
     }
 
+    pub(super) fn insertion(&self, x: f32) -> (usize, f32) {
+        let mut left = PAD;
+        for (i, w) in self.widths.iter().take(self.visible).enumerate() {
+            if x < left + w / 2. {
+                return (i, left);
+            }
+            left += w + GAP;
+        }
+        (self.visible, left)
+    }
+
     fn slot(&self, n: usize) -> f32 {
         PAD + self.widths.iter().take(n).map(|w| w + GAP).sum::<f32>()
     }
@@ -294,6 +305,8 @@ impl BrowserApp {
             });
         let mut row = div()
             .id("bookmarks-bar")
+            .relative()
+            .child(self.chrome.drag.measure(drag::Zone::Bar))
             .track_focus(&bar.focus)
             .role(Role::Toolbar)
             .aria_label("Favorites bar")
@@ -326,6 +339,7 @@ impl BrowserApp {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("favorite-{id}")))
+                    .on_drag(drag::Payload::Favorite(id.clone()), drag::ghost)
                     .role(Role::Button)
                     .aria_label(tip.clone())
                     .flex()

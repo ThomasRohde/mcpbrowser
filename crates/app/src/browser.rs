@@ -18,7 +18,7 @@ use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::input::{
-    Escape as InputEscape, Input, InputEditsEvent, InputEvent, InputState, MoveDown, MoveUp, Textarea,
+    Input, InputEditsEvent, InputEvent, InputState, MoveDown, MoveUp, Textarea,
     TextareaState,
 };
 use gpui_kit::component::kbd::Kbd;
@@ -194,6 +194,7 @@ struct ResizeDrawer;
 #[derive(Debug, Clone)]
 struct TabState {
     id: TabId,
+    evidence: chrome::Evidence,
     binding_epoch: Uuid,
     title: String,
     url: String,
@@ -232,6 +233,7 @@ impl TabState {
         Self {
             id,
             title: "New Tab".to_string(),
+            evidence: chrome::Evidence::default(),
             url,
             origin: String::new(),
             can_go_back: false,
@@ -1260,13 +1262,14 @@ impl BrowserApp {
                 InputEvent::Change => this.on_url_input_changed(window, cx),
                 InputEvent::Blur => {
                     this.close_omnibox_dropdown(cx);
-                    this.omnibox.editing = false;
-                    if this.omnibox.deferred_url_change {
+                    if window.is_window_active() && (this.omnibox.editing || this.omnibox.deferred_url_change) {
                         this.reset_address_for_active_tab(window, cx);
                     }
+                    cx.notify();
                 }
                 InputEvent::Focus => {
                     state.update(cx, |input, cx| input.select_all(window, cx));
+                    cx.notify();
                 }
             }
         });
@@ -2561,10 +2564,7 @@ impl BrowserApp {
 
     fn sync_viewport_visibility(&self) {
         if let Some(host) = &self.webview_host {
-            // The address bar dropdown is drawn by GPUI, under the WebView2 HWND, so
-            // hide the page while it is open.
             let visible = !self.command_palette_open
-                && !self.omnibox.open
                 && !self.active_tab_is_new_tab();
             host.set_viewport_visible(visible);
         }
@@ -2597,10 +2597,8 @@ impl BrowserApp {
 
     fn reset_address_for_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.omnibox = OmniboxDropdown::default();
-        let display = self.active_tab()
-            .filter(|tab| !tab.is_new_tab())
-            .map(|tab| canvas::address(&tab.url))
-            .unwrap_or_default();
+        self.refresh_location();
+        let display = self.current_address();
         self.url_input.update(cx, |s, cx| {
             s.set_value(display, window, cx);
         });
@@ -2970,6 +2968,8 @@ impl BrowserApp {
     }
 
     fn leave_tab_context(&mut self, next_private: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_site(cx);
+        self.clear_hint(cx);
         self.dismiss_panel(window, cx);
         if self.start_search_input.read(cx).focus_handle(cx).contains_focused(window, cx)
             || self.url_input.read(cx).focus_handle(cx).contains_focused(window, cx)
@@ -3474,6 +3474,7 @@ impl BrowserApp {
         let mut is_inprivate = false;
 
         if let Some(tab) = self.tab_mut(tab_id) {
+            tab.evidence.start(0);
             is_inprivate = tab.is_inprivate;
             tab.url = url.clone();
             tab.origin = origin_from_url(&url);
@@ -6521,14 +6522,25 @@ impl BrowserApp {
                     self.sync_mcp_hub();
                 }
             }
-            HostEvent::NavigationStarting { tab_id, url } => {
+            HostEvent::ConnectionChanged { tab_id, document, initial, source, state } => {
+                if let Some(tab) = self.tab_mut(tab_id).filter(|tab| !tab.loading) {
+                    tab.evidence.receive(document, &tab.url, &initial, &source, state);
+                }
+            }
+            HostEvent::PermissionsRead { tab_id, request, origin, permissions } => {
+                self.permissions_read(tab_id, request, origin, permissions, cx);
+            }
+            HostEvent::NavigationStarting { tab_id, url, document } => {
                 self.handoff_navigation(tab_id, &url);
                 if tab_id == self.active_tab_id {
+                    self.dismiss_site(cx);
+                    self.clear_hint(cx);
                     self.save_runner_draft(window, cx);
                 }
                 self.fail_in_flight_calls_for_tab(tab_id, "Cancelled because the tab navigated", false, cx);
                 if let Some(tab) = self.tab_mut(tab_id) {
                     tab.loading = true;
+                    tab.evidence.start(document);
                     tab.url = url.clone();
                     tab.origin = origin_from_url(&url);
                     tab.favicon = None;
@@ -6544,11 +6556,13 @@ impl BrowserApp {
                 self.sync_mcp_hub();
             }
             HostEvent::ContentLoading { tab_id } => self.forget_document_state(tab_id),
-            HostEvent::NavigationCompleted { tab_id, success, retained_source } => {
+            HostEvent::NavigationCompleted { tab_id, success, retained_source, document, connection } => {
                 if !success { self.interrupt_handoff(tab_id); }
                 let mut completed_url_title: Option<(String, String, bool)> = None;
                 let mut retained = false;
                 if let Some(tab) = self.tab_mut(tab_id) {
+                    if tab.evidence.document != document { return; }
+                    tab.evidence.connection = connection;
                     tab.loading = false;
                     if success {
                         completed_url_title =
@@ -6618,6 +6632,9 @@ impl BrowserApp {
                     if changed { tab.binding_epoch = Uuid::new_v4(); }
                     tab.url = url.clone();
                     let new_origin = origin_from_url(&url);
+                    if !tab.origin.is_empty() && tab.origin != new_origin && !tab.loading {
+                        tab.evidence.start(0);
+                    }
                     if !new_origin.is_empty() {
                         tab.origin = new_origin;
                     }
@@ -7725,6 +7742,7 @@ impl BrowserApp {
 
                                     div()
                                         .id(SharedString::from(format!("tab-{}", id.0)))
+                                        .on_drag(chrome::drag::Payload::Tab(id), chrome::drag::ghost)
                                         .role(Role::Tab)
                                         .aria_label(label.clone())
                                         .aria_selected(is_active)
@@ -8459,7 +8477,8 @@ impl BrowserApp {
             div()
                 .id("omnibox-dropdown")
                 .absolute()
-                .top(px(30.0))
+                .child(self.popup_cutout(8.))
+                .top(px(34.0))
                 .left_0()
                 .right_0()
                 .p_1()
@@ -8480,7 +8499,7 @@ impl BrowserApp {
         .with_priority(1)
     }
 
-    fn render_nav_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_nav_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let active = self.active_tab();
         let can_back = active.is_some_and(|t| t.can_go_back);
@@ -8554,40 +8573,7 @@ impl BrowserApp {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .id("omnibox")
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                        if this.omnibox.open {
-                            this.move_omnibox_selection(1, window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                        if this.omnibox.open {
-                            this.move_omnibox_selection(-1, window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
-                        if this.omnibox.open {
-                            this.cancel_omnibox(window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        if !this.omnibox.pointer_inside {
-                            this.close_omnibox_dropdown(cx);
-                        }
-                    }))
-                    .child(Input::new(&self.url_input).small())
-                    .when(self.omnibox.open, |d| {
-                        d.child(self.render_omnibox_dropdown(cx))
-                    }),
-            )
+            .child(self.render_address(window,cx))
             .child(
                 div()
                     .flex()
@@ -14648,21 +14634,7 @@ impl BrowserApp {
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let tab = self.active_tab();
-        let origin_label = tab
-            .map(|t| {
-                let label = if t.is_new_tab() {
-                    "New Tab".to_string()
-                } else if webview_host::canvas::is_canvas(&t.url) {
-                    "Built-in Canvas".to_string()
-                } else if !t.origin.is_empty() {
-                    t.origin.clone()
-                } else {
-                    t.url.clone()
-                };
-                if t.is_inprivate { format!("InPrivate · {label}") } else { label }
-            })
-            .unwrap_or_else(|| "New Tab".to_string());
-        let is_https = tab.is_some_and(|t| t.url.starts_with("https://"));
+        let (origin_label, site_icon, site_color) = self.status_identity(cx);
         let native_active = self
             .webview_host
             .as_ref()
@@ -14705,17 +14677,7 @@ impl BrowserApp {
                             .items_center()
                             .gap_1()
                             .child(
-                                Icon::new(if is_https {
-                                    IconName::Lock
-                                } else {
-                                    IconName::Globe
-                                })
-                                .size(px(11.0))
-                                .text_color(if is_https {
-                                    theme.success
-                                } else {
-                                    theme.muted_foreground
-                                }),
+                                Icon::new(site_icon).size(px(11.)).text_color(site_color),
                             )
                             .child(truncate_str(&origin_label, 42)),
                     )
@@ -15256,6 +15218,8 @@ impl BrowserApp {
 
 impl Render for BrowserApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_location();
+        self.prepare_drop_targets(window);
         // The settings sheet covers the agent chat, so the hidden composer must not
         // keep keyboard focus: typing or Enter there would send a prompt unseen.
         if (self.settings_sheet_open || self.companion_visible())
@@ -15332,6 +15296,9 @@ impl Render for BrowserApp {
 
         div()
             .id("browser-root").role(Role::Group).aria_label("Ternlet")
+            .on_drag_move(cx.listener(Self::chrome_drag_move))
+            .capture_any_mouse_up(cx.listener(Self::chrome_drag_end))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::chrome_drag_end))
             .key_context("Browser")
             .track_focus(&self.root_focus)
             .on_action(cx.listener(|this, _: &AddFavorite, window, cx| {
@@ -15451,7 +15418,7 @@ impl Render for BrowserApp {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(self.render_title_bar(cx))
-            .child(self.render_nav_bar(cx))
+            .child(self.render_nav_bar(window, cx))
             .when(
                 self.settings.show_bookmarks_bar,
                 |d| d.child(self.render_bookmarks_bar(window, cx)),
@@ -15504,6 +15471,7 @@ impl Render for BrowserApp {
             )
             .child(self.render_status_bar(cx))
             .children(self.chrome_overlay(window, cx))
+            .children(self.drag_indicator(cx))
             .when(self.command_palette_open, |d| {
                 d.child(self.render_command_palette_overlay(cx))
             })

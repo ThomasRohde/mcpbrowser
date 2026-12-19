@@ -356,6 +356,7 @@ impl BrowserApp {
                 let tip = format!("{title}\n{}", line(&b.url));
                 Some(
                     base.aria_label(tip.clone())
+                        .on_drag(drag::Payload::Favorite(id.clone()), drag::ghost)
                         .tooltip(move |window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(tip.clone())
                                 .build(window, cx)

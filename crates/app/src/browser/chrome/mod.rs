@@ -2,9 +2,14 @@
 //! at dispatch. The page, picker, bar and shortcuts share BrowserApp's state.
 use super::*;
 
+mod address;
 mod bar;
+pub(super) mod drag;
 mod editor;
+mod ole;
 mod picker;
+mod site;
+pub(super) use site::Evidence;
 
 use bar::FavoritesBar;
 use editor::FavoriteEditor;
@@ -12,7 +17,10 @@ use picker::{Picker, Section};
 
 pub(super) struct Chrome {
     _keys: Subscription,
+    pub(super) drag: drag::DragState,
     bar: FavoritesBar,
+    location: site::Location,
+    request: u64,
     panel: Option<Panel>,
     hint: Option<Hint>,
 }
@@ -30,13 +38,14 @@ struct Hint {
 enum Panel {
     Picker(Picker),
     Favorite(FavoriteEditor),
+    Site(site::SitePanel),
 }
 
 impl Chrome {
-    pub(super) fn new(window: &Window, cx: &mut Context<BrowserApp>) -> Self {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<BrowserApp>) -> Self {
         // Text inputs consume cursor actions before GPUI delivers raw key-down
         // events. Intercept only the keys belonging to this window's open panel.
-        let owner = window.window_handle();
+        let owner = Window::window_handle(window);
         let browser = cx.weak_entity();
         let keys = cx.intercept_keystrokes(move |ev, window, cx| {
             if Window::window_handle(window).window_id() == owner.window_id() {
@@ -45,6 +54,9 @@ impl Chrome {
         });
         Self {
             bar: FavoritesBar::new(cx),
+            location: site::Location::default(),
+            request: 0,
+            drag: drag::DragState::new(window, cx),
             panel: None,
             hint: None,
             _keys: keys,
@@ -97,7 +109,11 @@ impl BrowserApp {
             }
             return;
         }
-        if self.chrome.panel.is_some() || self.omnibox.open || self.command_palette_open {
+        if self.chrome.panel.is_some()
+            || self.omnibox.open
+            || self.command_palette_open
+            || self.chrome.drag.dragging()
+        {
             return;
         }
         let timer = cx.spawn(async move |this, cx| {
@@ -145,10 +161,15 @@ impl BrowserApp {
     fn chrome_key(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         let mods = ev.keystroke.modifiers;
+        if key == "escape" && self.cancel_chrome_drag(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let handled = match &self.chrome.panel {
             Some(_) if key == "escape" => self.dismiss_panel(window, cx),
             Some(Panel::Picker(_)) => self.picker_key(key, mods, window, cx),
             Some(Panel::Favorite(_)) => self.editor_key(key, mods, window, cx),
+            None if self.address_focused(window, cx) => self.address_key(key, mods, window, cx),
             None if self.chrome.bar.focus.is_focused(window) => {
                 self.favorites_key(key, mods, window, cx)
             }
@@ -169,6 +190,9 @@ impl BrowserApp {
         let height = f32::from(view.height);
         let (right, top, w, h, content) = match &self.chrome.panel {
             None => {
+                if self.omnibox.open {
+                    return None;
+                }
                 let Some(hint) = self
                     .chrome
                     .hint
@@ -236,23 +260,12 @@ impl BrowserApp {
                     if editor.error.is_some() { 334. } else { 310. },
                     self.render_favorite_editor(cx),
                 ),
+                Panel::Site(panel) => (458., 74., 358., 0., self.render_site(panel, cx)),
             },
         };
         let left = (right - w).min(width - w - 8.).max(8.);
         let top = top.min(height - h - 8.).max(6.);
-        let scale = window.scale_factor();
         let radius = 10.;
-        if let Some(host) = &self.webview_host {
-            host.set_chrome_popup(Some(webview_host::Cutout {
-                bounds: webview_host::PhysicalRect {
-                    x: (left * scale).round() as i32,
-                    y: (top * scale).round() as i32,
-                    width: (w * scale).round() as i32,
-                    height: (h * scale).round() as i32,
-                },
-                radius: (radius * scale).round() as i32,
-            }));
-        }
         let theme = cx.theme();
         Some(
             div()
@@ -261,7 +274,8 @@ impl BrowserApp {
                 .top(px(top))
                 .left(px(left))
                 .w(px(w))
-                .h(px(h))
+                .when(h > 0., |d| d.h(px(h)))
+                .when(h == 0., |d| d.max_h(px(height - top - 8.)))
                 .flex()
                 .flex_col()
                 .occlude()
@@ -272,6 +286,8 @@ impl BrowserApp {
                 .border_color(theme.muted_foreground.opacity(0.52))
                 .shadow_lg()
                 .overflow_hidden()
+                .when(h == 0., |d| d.overflow_y_scroll())
+                .child(self.popup_cutout(radius))
                 .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                     this.dismiss_panel(window, cx);
                 }))

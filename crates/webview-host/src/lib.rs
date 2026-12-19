@@ -6,6 +6,7 @@
 //! executor.
 
 pub mod canvas;
+pub mod security;
 #[cfg(windows)]
 mod viewport;
 #[cfg(windows)]
@@ -172,6 +173,20 @@ pub enum HostEvent {
     NavigationStarting {
         tab_id: TabId,
         url: String,
+        document: u64,
+    },
+    ConnectionChanged {
+        tab_id: TabId,
+        document: u64,
+        initial: String,
+        source: String,
+        state: security::Connection,
+    },
+    PermissionsRead {
+        tab_id: TabId,
+        request: u64,
+        origin: String,
+        permissions: Option<Vec<security::Permission>>,
     },
     /// The renderer has committed a new document. Downloads never reach this point.
     ContentLoading {
@@ -180,6 +195,8 @@ pub enum HostEvent {
     NavigationCompleted {
         tab_id: TabId,
         success: bool,
+        document: u64,
+        connection: security::Connection,
         /// A download can cancel navigation while leaving the old document live.
         retained_source: Option<String>,
     },
@@ -651,6 +668,14 @@ mod win {
             }
         }
 
+        /// Query just the active document's saved site decisions, on demand.
+        pub fn read_site_permissions(&self, id: TabId, request: u64, origin: String) -> bool {
+            let inner = self.inner.borrow();
+            inner.tabs.get(&id).filter(|tab| !tab.canvas).is_some_and(|tab| {
+                security::engine::permissions(&tab.webview, id, request, origin, inner.event_tx.clone()).is_ok()
+            })
+        }
+
         /// Switch the visible WebView2 controller to `tab_id`.
         pub fn set_active_tab(&self, tab_id: TabId) {
             let mut guard = self.inner.borrow_mut();
@@ -1096,6 +1121,16 @@ mod win {
                     .context("PostWebMessageAsJson failed")?;
             }
             Ok(())
+        }
+
+        pub fn focus_page(&self, id: TabId) {
+            use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+            let inner = self.inner.borrow();
+            if inner.active_tab == Some(id) {
+                if let Some(tab) = inner.tabs.get(&id) {
+                    let _ = unsafe { tab.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+                }
+            }
         }
 
         /// Return Win32 focus from the WebView2 child HWND back to the parent GPUI window.
@@ -1894,11 +1929,13 @@ mod win {
 
         // 2. NavigationStarting
         let latest_navigation = Rc::new(std::cell::Cell::new(None));
+        let security = Rc::new(RefCell::new(security::engine::Observer::default()));
         {
             let tx = tx.clone();
             let latest = latest_navigation.clone();
             let published = published.clone();
-            let handler = NavigationStartingEventHandler::create(Box::new(move |_wv, args| {
+            let observer = security.clone();
+            let handler = NavigationStartingEventHandler::create(Box::new(move |wv, args| {
                 if let Some(args) = args {
                     let mut id = 0;
                     latest.set(unsafe { args.NavigationId(&mut id) }.ok().map(|_| id));
@@ -1910,7 +1947,8 @@ mod win {
                             return Ok(());
                         }
                         published.borrow_mut().start(latest.get(), &url);
-                        let _ = tx.send(HostEvent::NavigationStarting { tab_id, url });
+                        let document = observer.borrow_mut().begin(wv.as_ref());
+                        let _ = tx.send(HostEvent::NavigationStarting { tab_id, url, document });
                     } else if canvas {
                         unsafe { args.SetCancel(true)?; }
                     }
@@ -1951,6 +1989,7 @@ mod win {
             let handler = NavigationCompletedEventHandler::create(Box::new(move |wv, args| {
                 let mut success = false;
                 let mut canceled = false;
+                let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                 if let Some(args) = args {
                     // A superseded request can complete after the next one has started.
                     let mut id = 0;
@@ -1964,7 +2003,6 @@ mod win {
                         success = ok.as_bool();
                     }
                     if !success {
-                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                         // WebView2 reports an attachment as CONNECTION_ABORTED before
                         // it delivers DownloadStarting, even in a fresh controller.
                         canceled = unsafe { args.WebErrorStatus(&mut status) }.is_ok()
@@ -1976,12 +2014,27 @@ mod win {
                 let retained_source = if !canceled {
                     None
                 } else {
-                    wv.and_then(|wv| {
+                    wv.as_ref().and_then(|wv| {
                         let mut raw = PWSTR::null();
                         unsafe { wv.Source(&mut raw) }.ok().map(|_| take_pwstr(raw))
                     })
                 };
-                let _ = tx.send(HostEvent::NavigationCompleted { tab_id, success, retained_source });
+                let document = security.borrow().document.get();
+                let connection = if success || retained_source.is_some() {
+                    security::Connection::Unknown
+                } else {
+                    security::engine::problem(status)
+                };
+                let _ = tx.send(HostEvent::NavigationCompleted {
+                    tab_id, success, retained_source, document, connection,
+                });
+                if !canvas && (success || canceled) {
+                    if let Some(view) = wv {
+                        if let Err(e) = security.borrow_mut().observe(&view, tab_id, tx.clone()) {
+                            tracing::debug!("Cannot observe WebView2 connection information: {e}");
+                        }
+                    }
+                }
                 Ok(())
             }));
             let mut token = 0i64;

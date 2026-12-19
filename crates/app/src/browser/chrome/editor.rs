@@ -51,7 +51,7 @@ impl BrowserApp {
         Ok(outcome.result)
     }
 
-    fn favorite_location(&mut self, id: &str, window: &Window) -> &'static str {
+    pub(super) fn favorite_location(&mut self, id: &str, window: &Window) -> &'static str {
         self.chrome.bar.measure(&self.settings.bookmarks, window);
         self.chrome.bar.recent = None;
         match self

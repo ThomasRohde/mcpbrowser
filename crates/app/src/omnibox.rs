@@ -1,3 +1,5 @@
+pub mod transfer;
+
 use serde::{Deserialize, Serialize};
 
 use crate::storage::NEW_TAB_URL;
@@ -47,13 +49,17 @@ impl SearchEngine {
 
 /// Classify an Omnibox entry as either a direct URL navigation or a web search query.
 pub fn resolve_omnibox_input(raw: &str, engine: SearchEngine) -> String {
+    direct_destination(raw).unwrap_or_else(|| engine.search_url(raw.trim()))
+}
+
+fn direct_destination(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return NEW_TAB_URL.to_string();
+        return Some(NEW_TAB_URL.to_string());
     }
 
     if let Some(url) = crate::storage::new_tab_alias(trimmed) {
-        return url;
+        return Some(url);
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://")
@@ -62,7 +68,7 @@ pub fn resolve_omnibox_input(raw: &str, engine: SearchEngine) -> String {
         || lower.starts_with("about:")
         || lower.starts_with("ternlet://")
     {
-        return trimmed.to_string();
+        return Some(trimmed.to_string());
     }
 
     // Never treat input containing whitespace as a bare hostname
@@ -76,7 +82,7 @@ pub fn resolve_omnibox_input(raw: &str, engine: SearchEngine) -> String {
             || authority.starts_with("[::1]:")
             || is_ipv4_host(host_no_port)
         {
-            return format!("http://{trimmed}");
+            return Some(format!("http://{trimmed}"));
         }
 
         // Check for domain-like host (contains '.', non-empty labels, plausible TLD)
@@ -86,12 +92,12 @@ pub fn resolve_omnibox_input(raw: &str, engine: SearchEngine) -> String {
                 && tld.len() >= 2
                 && tld.chars().all(|c| c.is_ascii_alphabetic())
             {
-                return format!("https://{trimmed}");
+                return Some(format!("https://{trimmed}"));
             }
         }
     }
 
-    engine.search_url(trimmed)
+    None
 }
 
 fn is_ipv4_host(host: &str) -> bool {
