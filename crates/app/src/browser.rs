@@ -97,7 +97,7 @@ use crate::playground_server;
 use crate::report::WebMcpReport;
 use crate::settings::{APPROVAL_TIMEOUT_CHOICES, AppSettings, Bookmark, DockLayout, DrawerTab, ThemePreset};
 use crate::storage::{
-    self, CustomToolSkillStore, ProfileTools, HistoryEntry, HistoryStore, CANVAS_URL, NEW_TAB_URL,
+    self, CustomToolSkillStore, ProfileTools, HistoryEntry, HistoryStore, NEW_TAB_URL,
     SavedSession, SavedTab, SiteSkillStore, SiteToolMode,
 };
 use crate::theme as app_theme;
@@ -187,6 +187,7 @@ struct ResizeDrawer;
 #[derive(Debug, Clone)]
 struct TabState {
     id: TabId,
+    binding_epoch: Uuid,
     title: String,
     url: String,
     origin: String,
@@ -241,6 +242,7 @@ impl TabState {
             native_doc_api: false,
             native_nav_api: false,
             native_tools: Vec::new(),
+            binding_epoch: Uuid::new_v4(),
             has_site_tools_control: false,
             rescan_pending: false,
             tools: Vec::new(),
@@ -287,6 +289,16 @@ impl TabState {
     fn agent_starters(&self, can_compare: bool) -> Vec<(&'static str, &'static str)> {
         if self.is_inprivate {
             return Vec::new();
+        }
+        if webview_host::canvas::is_canvas(&self.url) {
+            if self.tools.iter().any(|t| t.name == "canvas_context") {
+                return vec![
+                    ("Build a personal start page", "Use ternlet_describe with topic canvas and canvas_guide with topic connections. Create my-ternlet with canvas_create, personalize a start page with favorites, tabs and agent activity, and validate then propose the edits. Show me how to review access and install as New tab."),
+                    ("Organize my tabs", "Use ternlet_describe, canvas_guide with topic connections and canvas_create with example tab-gardener. Design a live dashboard for finding duplicates, filtering tabs and pinning important pages. Validate and propose your edits, then help me review and install it."),
+                    ("Design this browser", "Use ternlet_describe with topic settings and canvas_guide with topic connections. Create browser-designer with canvas_create. Propose a design for my preferences that I can preview, apply and restore myself."),
+                ];
+            }
+            return vec![("How do I customize Canvas?", "Use ternlet_describe with topic canvas. Explain how I can open App options, edit the original, review access and update a Canvas installation.")];
         }
         let mut prompts = Vec::new();
         if self.can_attach() && !self.loading && self.creation_error.is_none() {
@@ -366,6 +378,7 @@ impl TabState {
     }
 
     fn reset_tools(&mut self) {
+        self.binding_epoch = Uuid::new_v4();
         self.native_tools.clear();
         self.has_site_tools_control = false;
         self.rescan_pending = false;
@@ -722,6 +735,7 @@ enum PaletteAction {
     ToggleBookmarksBar,
     ToggleBookmark,
     OpenFavorites,
+    Canvas(&'static str),
     NewTab,
     NewInPrivateTab,
     ReopenClosedTab,
@@ -1005,6 +1019,7 @@ fn startup_tabs(
     saved: SavedSession,
     favorites_base_url: &str,
     playground_url: &str,
+    canvas: &canvas::CanvasHost,
 ) -> (Vec<TabState>, usize) {
     let mut tabs = Vec::new();
     let mut active = 0;
@@ -1032,11 +1047,13 @@ fn startup_tabs(
     if tabs.is_empty() {
         tabs.push(TabState::new(TabId(1), NEW_TAB_URL.to_string()));
     }
-    // Closing the last page also leaves one native Search tab in the saved session.
+    // Keep saved public URLs on their own storage origin. Only the automatic
+    // welcome page uses the bundled editor, and installed apps replace it.
+    canvas.restore_tabs(&mut tabs);
     if tabs.len() == 1 && tabs[0].is_new_tab() {
-        let mut canvas = TabState::new(TabId(2), CANVAS_URL.to_string());
-        canvas.title = "Ternlet Canvas".to_string();
-        tabs.push(canvas);
+        let mut welcome = TabState::new(TabId(2), webview_host::canvas::CANVAS.to_string());
+        welcome.title = "Ternlet Canvas".to_string();
+        tabs.push(welcome);
     }
     (tabs, active)
 }
@@ -1267,8 +1284,9 @@ impl BrowserApp {
         } else {
             SavedSession::default()
         };
+        let canvas = canvas::CanvasHost::load(&settings_path);
         let (mut initial_tabs, active_tab_index) =
-            startup_tabs(saved, &favorites_base_url, &playground_url);
+            startup_tabs(saved, &favorites_base_url, &playground_url, &canvas);
         let next_tab_id = initial_tabs.len() as u64 + 1;
 
         let active_tab_id = initial_tabs[active_tab_index].id;
@@ -1293,7 +1311,7 @@ impl BrowserApp {
 
         if active_initial_url != NEW_TAB_URL {
             url_input.update(cx, |s, cx| {
-                s.set_value(active_initial_url.clone(), window, cx);
+                s.set_value(canvas::address(&active_initial_url), window, cx);
             });
         }
 
@@ -1363,7 +1381,7 @@ impl BrowserApp {
 
         let agent_selectors = settings.cached_agent_selectors();
         let mut app = Self {
-            canvas: canvas::CanvasHost::default(),
+            canvas,
             playground_url,
             favorites_base_url,
             runtime,
@@ -1929,6 +1947,7 @@ impl BrowserApp {
 
     /// Expands the bottom drawer of the right dock on `tab` and closes the settings sheet.
     fn show_drawer(&mut self, tab: DrawerTab) {
+        self.canvas.sidebar = false;
         self.settings_sheet_open = false;
         if !self.settings.dock.drawer_open || self.settings.dock.drawer_tab != tab {
             self.settings.dock.drawer_open = true;
@@ -1948,6 +1967,7 @@ impl BrowserApp {
     }
 
     fn show_agent_panel(&mut self) {
+        self.canvas.sidebar = false;
         self.inspector_open = true;
         self.settings_sheet_open = false;
         self.drawer_maximized = false;
@@ -2562,7 +2582,7 @@ impl BrowserApp {
         self.omnibox = OmniboxDropdown::default();
         let display = self.active_tab()
             .filter(|tab| !tab.is_new_tab())
-            .map(|tab| tab.url.clone())
+            .map(|tab| canvas::address(&tab.url))
             .unwrap_or_default();
         self.url_input.update(cx, |s, cx| {
             s.set_value(display, window, cx);
@@ -2571,14 +2591,18 @@ impl BrowserApp {
 
     fn set_search_engine(&mut self, engine: SearchEngine, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.search_engine = engine;
+        self.update_search_placeholders(engine,window,cx);
+        self.save_settings();
+        self.set_status_toast(format!("Search engine -> {}", engine.label()), false, cx);
+    }
+
+    fn update_search_placeholders(&mut self, engine: SearchEngine, window: &mut Window, cx: &mut Context<Self>) {
         self.url_input.update(cx, |s, cx| {
             s.set_placeholder(format!("Search with {} or enter address", engine.label()), window, cx);
         });
         self.start_search_input.update(cx, |s, cx| {
             s.set_placeholder(format!("Search with {} or enter a URL...", engine.label()), window, cx);
         });
-        self.save_settings();
-        self.set_status_toast(format!("Search engine -> {}", engine.label()), false, cx);
     }
 
     fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2680,6 +2704,7 @@ impl BrowserApp {
             }
             PaletteAction::ToggleBookmark => self.toggle_bookmark_active(cx),
             PaletteAction::OpenFavorites => self.open_favorites_page(window, cx),
+            PaletteAction::Canvas(place) => self.open_canvas(place,window,cx),
             PaletteAction::NewTab => {
                 self.open_new_tab(NEW_TAB_URL.to_string(), window, cx);
             }
@@ -3525,6 +3550,11 @@ impl BrowserApp {
         self.next_tab_id += 1;
         let mut resolved = self.resolve_url(&url);
         if private && webview_host::canvas::is_canvas(&resolved) { resolved = NEW_TAB_URL.into(); }
+        if url == "ternlet://search" {
+            resolved = NEW_TAB_URL.to_string();
+        } else if !private && resolved == NEW_TAB_URL && self.canvas.installed("newTab") {
+            resolved = canvas::slot_url("newTab");
+        }
         let is_nt = resolved == NEW_TAB_URL;
         let mut tab = TabState::new(tab_id, resolved.clone());
         tab.is_inprivate = private;
@@ -4162,10 +4192,10 @@ impl BrowserApp {
                     return;
                 }
                 if url.trim().to_ascii_lowercase().starts_with("javascript:")
-                    && target.is_some_and(|t| self.is_favorites_tab(t))
+                    && target.is_some_and(|t| self.is_favorites_tab(t) || webview_host::canvas::is_canvas(&t.url))
                 {
                     let _ = response_tx.send(Err(
-                        "javascript: URLs cannot run on the Favorites page.".to_string(),
+                        "javascript: URLs cannot run on built-in Favorites or Canvas.".to_string(),
                     ));
                     return;
                 }
@@ -4797,6 +4827,7 @@ impl BrowserApp {
                     tab.last_result = None;
                 }
             }
+            if tab.tools != effective { tab.binding_epoch = Uuid::new_v4(); }
             tab.tools = effective;
         }
 
@@ -5191,6 +5222,7 @@ impl BrowserApp {
         context_destroyed: bool,
         cx: &mut Context<Self>,
     ) -> usize {
+        self.cancel_canvas_site(tab_id, None, cx);
         let mut stopped = 0;
         if context_destroyed {
             self.forget_document_state(tab_id);
@@ -6574,6 +6606,7 @@ impl BrowserApp {
                     false
                 };
                 if let Some(tab) = self.tab_mut(tab_id) {
+                    if changed { tab.binding_epoch = Uuid::new_v4(); }
                     tab.url = url.clone();
                     let new_origin = origin_from_url(&url);
                     if !new_origin.is_empty() {
@@ -6864,6 +6897,10 @@ impl BrowserApp {
                 op,
                 args,
             } => {
+                if let Some(op) = op.strip_prefix("canvas.") {
+                    self.handle_canvas(tab_id,&source_url,request_id,op,args,window,cx);
+                    return;
+                }
                 self.handle_internal_request(
                     tab_id,
                     &source_url,
@@ -8758,6 +8795,18 @@ impl BrowserApp {
                             }),
                     )
                     .child(
+                        Button::new("btn-canvas")
+                            .small().ghost().icon(IconName::Compass)
+                            .tooltip("Open Canvas · Ctrl+K for installed apps")
+                            .on_click(cx.listener(|this,_,window,cx| this.open_canvas("canvas",window,cx))),
+                    )
+                    .when(self.canvas.installed("sidebar"), |row| row.child(
+                        Button::new("btn-companion")
+                            .small().ghost().icon(IconName::PanelRightOpen)
+                            .tooltip("Toggle Canvas companion")
+                            .on_click(cx.listener(|this,_,window,cx| this.open_canvas("sidebar",window,cx))),
+                    ))
+                    .child(
                         Button::new("btn-devtools")
                             .small()
                             .ghost()
@@ -9734,7 +9783,9 @@ impl BrowserApp {
                         let name = origin_from_url(&tab.url);
                         let name = name.split_once("://").map_or(name.as_str(), |(_, host)| host)
                             .trim_start_matches("www.");
-                        let site = if name.is_empty() { tab.title.as_str() } else { name };
+                        let site = if webview_host::canvas::is_canvas(&tab.url) {
+                            "Ternlet Canvas"
+                        } else if name.is_empty() { tab.title.as_str() } else { name };
                         let label = if self.agent_task.is_none() {
                             format!("Return to {site}")
                         } else if paused.is_some() {
@@ -14815,6 +14866,8 @@ impl BrowserApp {
             .map(|t| {
                 let label = if t.is_new_tab() {
                     "New Tab".to_string()
+                } else if webview_host::canvas::is_canvas(&t.url) {
+                    "Built-in Canvas".to_string()
                 } else if !t.origin.is_empty() {
                     t.origin.clone()
                 } else {
@@ -15242,6 +15295,26 @@ impl BrowserApp {
                     PaletteAction::CheckForUpdates,
                 ),
                 (
+                    "Open Canvas".to_string(), IconName::Compass,
+                    vec!["canvas","editor","build"], PaletteAction::Canvas("canvas"),
+                ),
+                (
+                    "Manage Canvas apps and connections".to_string(), IconName::Settings,
+                    vec!["canvas","remove","revoke","install"], PaletteAction::Canvas("manage"),
+                ),
+                (
+                    "Open Canvas dashboard".to_string(), IconName::Compass,
+                    vec!["canvas","pinned","dashboard"], PaletteAction::Canvas("dashboard"),
+                ),
+                (
+                    "Toggle Canvas companion".to_string(), IconName::PanelRightOpen,
+                    vec!["canvas","sidebar","companion"], PaletteAction::Canvas("sidebar"),
+                ),
+                (
+                    "Open regular search tab".to_string(), IconName::Search,
+                    vec!["fallback","search","new tab"], PaletteAction::Canvas("search"),
+                ),
+                (
                     "Open Built-in WebMCP Test Fixture".to_string(),
                     IconName::Compass,
                     vec!["fixture", "playground", "webmcp", "test", "demo"],
@@ -15399,7 +15472,7 @@ impl Render for BrowserApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The settings sheet covers the agent chat, so the hidden composer must not
         // keep keyboard focus: typing or Enter there would send a prompt unseen.
-        if self.settings_sheet_open
+        if (self.settings_sheet_open || self.companion_visible())
             && self
                 .prompt_input
                 .read(cx)
@@ -15416,6 +15489,11 @@ impl Render for BrowserApp {
         let env_ready = self.env_ready;
 
         let is_new_tab = self.active_tab_is_new_tab();
+        let companion = self.companion_visible();
+        self.canvas_visibility(companion);
+        if !companion {
+            if let Some(host) = &self.webview_host { host.set_companion_bounds(None); }
+        }
         let dock_width = DockLayout::fit_width(
             self.settings.dock.width,
             window.viewport_size().width.into(),
@@ -15615,7 +15693,8 @@ impl Render for BrowserApp {
                                 .flex_none()
                                 .h_full()
                                 .w(px(dock_width))
-                                .child(self.render_inspector_panel(cx))
+                                .when(companion, |dock| dock.child(self.render_companion(cx)))
+                                .when(!companion, |dock| dock.child(self.render_inspector_panel(cx)))
                                 .child(
                                     resize_handle("dock-width", Axis::Horizontal)
                                         .inside(HandleEdge::Leading)
@@ -16000,6 +16079,7 @@ fn ui_link_handler(
 
 #[cfg(test)]
 mod tests {
+    use crate::storage::CANVAS_URL;
     use super::*;
 
     fn saved_tab(url: &str) -> SavedTab {
@@ -16127,13 +16207,13 @@ mod tests {
                 active_index: 0,
             },
         ] {
-            let (tabs, active) = startup_tabs(saved, "", "");
+            let (tabs, active) = startup_tabs(saved, "", "", &Default::default());
             assert_eq!(tabs.len(), 2);
             assert_eq!(active, 0);
             assert_eq!(tabs[0].id, TabId(1));
             assert!(tabs[0].is_new_tab());
             assert_eq!(tabs[1].id, TabId(2));
-            assert_eq!(tabs[1].url, CANVAS_URL);
+            assert_eq!(tabs[1].url, webview_host::canvas::CANVAS);
             assert_eq!(tabs[1].title, "Ternlet Canvas");
         }
     }
@@ -16149,7 +16229,7 @@ mod tests {
             ],
             active_index: 2,
         };
-        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:1234/", "http://127.0.0.1:5678/");
+        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:1234/", "http://127.0.0.1:5678/", &Default::default());
         assert!(tabs[0].is_new_tab());
         assert_eq!(tabs[1].url, "http://127.0.0.1:1234/favorites");
         assert_eq!(tabs[active].url, "http://127.0.0.1:5678/");
@@ -16170,7 +16250,7 @@ mod tests {
             tabs: vec![favorites, saved_tab(""), saved_tab("https://example.org/")],
             active_index: 2,
         };
-        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:5123/", "");
+        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:5123/", "", &Default::default());
         assert_eq!(tabs.len(), 2);
         assert_eq!(active, 1);
         assert_eq!(tabs[0].url, "http://127.0.0.1:5123/favorites");
@@ -16187,7 +16267,7 @@ mod tests {
                 tabs: urls.iter().map(|url| saved_tab(url)).collect(),
                 active_index: urls.len() - 1,
             };
-            let (tabs, active) = startup_tabs(saved, "", "");
+            let (tabs, active) = startup_tabs(saved, "", "", &Default::default());
             assert_eq!(tabs.len(), urls.len());
             assert_eq!(active, urls.len() - 1);
             assert_eq!(tabs[active].url, CANVAS_URL);
@@ -16206,7 +16286,7 @@ mod tests {
             tabs: vec![saved_tab(other), saved_tab(alias)],
             active_index: 1,
         };
-        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:3456/", new);
+        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:3456/", new, &Default::default());
         assert_eq!(tabs[0].url, other);
         assert_eq!(tabs[active].url, new);
     }

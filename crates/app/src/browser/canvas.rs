@@ -1,5 +1,8 @@
 //! Native boundary for the built-in Canvas. Discovery is intentionally a projection,
 //! never a serialization of AppSettings, messages or agent configuration.
+mod library;
+mod runtime;
+mod surfaces;
 use super::{
     AgentKind, AgentTask, BrowserApp, TabExposurePolicy, TabId, TabState, ThemePreset, Uuid,
     storage,
@@ -11,8 +14,26 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct CanvasHost {
+    library: library::Library,
+    pub(super) sidebar: bool,
+    companion_created: bool,
+    foreground: Option<TabId>,
+    showing_sidebar: bool,
+    pending: HashMap<TabId, runtime::SiteCall>,
     current: Option<Activity>,
     recent: Vec<Activity>,
+}
+
+pub(super) fn slot_url(slot: &str) -> String {
+    format!("{}#app={slot}", webview_host::canvas::CANVAS)
+}
+
+pub(super) fn address(url: &str) -> String {
+    if webview_host::canvas::is_canvas(url) {
+        url.replacen(webview_host::canvas::CANVAS, "ternlet://canvas", 1)
+    } else {
+        url.to_string()
+    }
 }
 
 // A bounded session journal. Never retain prompts, responses, raw tool names,
@@ -76,6 +97,9 @@ fn clipped(s: &str) -> String {
 }
 
 fn domain(url: &str) -> String {
+    if webview_host::canvas::is_canvas(url) {
+        return "Ternlet Canvas".into();
+    }
     reqwest::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
@@ -102,7 +126,8 @@ fn tab_rows(tabs: &[&TabState], active: TabId) -> Vec<Value> {
     tabs.iter().map(|t| json!({
         "id":t.id.0, "title":safe_title(&t.title,&t.url), "domain":domain(&t.url),
         "active":t.id==active, "pinned":t.pinned, "duplicates":duplicates[&t.url.as_str()],
-        "tools":t.tools.len(), "status":if t.loading {"Loading"} else if t.pinned {"Pinned"} else {"Open"}
+        "tools":t.tools.len(), "status":if t.loading {"Loading"} else if t.pinned {"Pinned"} else {"Open"},
+        "copies":if duplicates[&t.url.as_str()]>1 {format!("{} copies",duplicates[&t.url.as_str()])} else {String::new()}
     })).collect()
 }
 
@@ -216,10 +241,12 @@ impl BrowserApp {
                 "sources":["tabs","favorites","tasks","preferences","tools","website"],
                 "actions":["activate","openFavorite","open","pin","surface","refresh","preferences","restore","invoke"],
                 "surfaces":["newTab","dashboard","sidebar"],
+                "examples":["my-ternlet","mission-control","tab-gardener","browser-designer","site-companion"],
+                "start":{"tool":"canvas_create","arguments":{"example":"my-ternlet"}},
                 "permissions":{"standalone":"disconnected","private":"disabled","grant":"user only, per profile and document",
                     "website":"user chooses a live registration and approves the arguments"},
                 "favorites":"Use the favorites tools on ternlet://favorites, or bind favorites for the user. No history or cookies in feeds.",
-                "example":"Open the built-in Canvas, call canvas_guide with topic connections, create My Ternlet, then propose edits with canvas_edit. Ask the user to review and install."
+                "example":"Open the built-in Canvas. Use canvas_guide with topic connections, canvas_create and canvas_edit (validate then propose). Ask the user to review access and install. Use App options > Edit original to update an installed copy."
             }),
             _ => return Err("Unknown topic. Start with ternlet_describe({})".into()),
         })
@@ -236,6 +263,9 @@ mod tests {
         let b = TabState::new(TabId(2), a.url.clone());
         let rows = tab_rows(&[&a, &b], a.id);
         assert_eq!(rows[0]["duplicates"], 2);
+        assert_eq!(rows[1]["copies"], "2 copies");
+        assert_eq!(address(&slot_url("newTab")), "ternlet://canvas#app=newTab");
+        assert_eq!(address(&a.url), a.url);
         assert!(!json!(rows).to_string().contains("hidden"));
         let slice = page(
             &Query {
@@ -260,5 +290,45 @@ mod tests {
         assert_eq!(host.recent.len(), 1);
         assert_eq!(host.recent[0].steps, 1);
         assert_eq!(host.recent[0].status, "Completed");
+    }
+
+    #[test]
+    fn navigation_invalidates_row_targets() {
+        let mut tab = TabState::new(TabId(7), "https://example.test/".into());
+        let first = tab.binding_epoch;
+        tab.reset_tools();
+        assert_ne!(first, tab.binding_epoch);
+    }
+
+    #[test]
+    fn startup_respects_installations_and_excludes_private_tabs() {
+        use crate::browser::{NEW_TAB_URL, startup_tabs};
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let path = dir.join("settings.json");
+        let mut host = CanvasHost::load(&path);
+        let doc = json!({"blocks":[{"id":"a"}],"title":"First"});
+        for slot in ["dashboard", "newTab"] {
+            host.library.install(slot, "c_work", &doc).unwrap();
+        }
+        let loaded = CanvasHost::load(&path);
+        let (tabs, active) = startup_tabs(Default::default(), "", "", &loaded);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[active].url, slot_url("newTab"));
+        assert!(
+            tabs.iter()
+                .any(|t| t.pinned && t.url == slot_url("dashboard"))
+        );
+        let mut private = vec![
+            TabState::new(TabId(1), NEW_TAB_URL.into()),
+            TabState::new(TabId(2), slot_url("newTab")),
+        ];
+        private.iter_mut().for_each(|t| t.is_inprivate = true);
+        loaded.restore_tabs(&mut private);
+        assert!(
+            private[..2]
+                .iter()
+                .all(|t| t.is_new_tab() && t.is_inprivate)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

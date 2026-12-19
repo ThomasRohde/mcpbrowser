@@ -25,6 +25,16 @@ fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
+/// Render Canvas's confirmation sample from the same colors as native chrome.
+pub(crate) fn canvas_palette(preset: ThemePreset, dark: bool) -> serde_json::Value {
+    let p = palette_for(preset, dark);
+    serde_json::json!({
+        "tab":format!("#{:06x}",p.tab_bar), "chrome":format!("#{:06x}",p.chrome),
+        "page":format!("#{:06x}",p.background), "border":format!("#{:06x}",p.border),
+        "accent":format!("#{:06x}",p.primary), "accentText":format!("#{:06x}",p.primary_fg)
+    })
+}
+
 fn palette_for(preset: ThemePreset, dark_mode: bool) -> Palette {
     match (preset, dark_mode) {
         // Soft Nordic slate-blue: calm light mode with zero harsh black buttons on white.

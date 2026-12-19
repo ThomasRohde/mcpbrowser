@@ -5,11 +5,16 @@ use webview_host::{PhysicalRect, WebViewHost};
 /// child HWND's physical pixel bounds with GPUI's computed layout rectangle.
 pub struct WebViewViewport {
     host: Option<WebViewHost>,
+    companion: bool,
 }
 
 impl WebViewViewport {
     pub fn new(host: Option<WebViewHost>) -> Self {
-        Self { host }
+        Self { host, companion: false }
+    }
+
+    pub fn companion(host: Option<WebViewHost>) -> Self {
+        Self { host, companion: true }
     }
 }
 
@@ -67,7 +72,11 @@ impl Element for WebViewViewport {
                 width: (f32::from(bounds.size.width) * scale).round().max(0.0) as i32,
                 height: (f32::from(bounds.size.height) * scale).round().max(0.0) as i32,
             };
-            host.set_bounds(rect);
+            if self.companion {
+                host.set_companion_bounds(Some(rect));
+            } else {
+                host.set_bounds(rect);
+            }
         }
     }
 }

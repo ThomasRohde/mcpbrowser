@@ -442,6 +442,7 @@ mod win {
         pending_cookies: Vec<CookieSpec>,
         active_tab: Option<TabId>,
         last_bounds: PhysicalRect,
+        companion_bounds: Option<PhysicalRect>,
         captures: HashMap<TabId, usize>,
         viewport_visible: bool,
         taskbar: Option<ITaskbarList3>,
@@ -478,8 +479,10 @@ mod win {
     impl HostInner {
         fn layout_tab(&self, id: TabId) {
             let Some(tab) = self.tabs.get(&id) else { return };
-            let visible = self.viewport_visible && self.active_tab == Some(id);
-            let mut bounds = self.last_bounds;
+            let companion = id == TabId(0) && tab.canvas;
+            let visible = if companion { self.companion_bounds.is_some() }
+                else { self.viewport_visible && self.active_tab == Some(id) };
+            let mut bounds = if companion { self.companion_bounds.unwrap_or_default() } else { self.last_bounds };
             let capture = self.captures.contains_key(&id);
             if capture && !visible {
                 bounds.x = -bounds.width - 1;
@@ -526,6 +529,7 @@ mod win {
                 pending_cookies: Vec::new(),
                 active_tab: None,
                 last_bounds: PhysicalRect::default(),
+                companion_bounds: None,
                 captures: HashMap::new(),
                 viewport_visible: true,
                 taskbar: None,
@@ -607,7 +611,7 @@ mod win {
             let request = PendingTab::new(tab_id, initial_url, in_private);
             let env_opt = {
                 let mut guard = self.inner.borrow_mut();
-                if guard.active_tab.is_none() {
+                if guard.active_tab.is_none() && tab_id != TabId(0) {
                     guard.active_tab = Some(tab_id);
                 }
                 guard.pending_tabs.push(request.clone());
@@ -642,6 +646,16 @@ mod win {
                 unsafe {
                     let _ = tab.controller.Close();
                 }
+            }
+        }
+
+        /// Controller zero is reserved for the companion. It is never a tab
+        /// in the workspace or an addressable target on either MCP channel.
+        pub fn set_companion_bounds(&self, bounds: Option<PhysicalRect>) {
+            let mut state = self.inner.borrow_mut();
+            if state.companion_bounds != bounds {
+                state.companion_bounds = bounds;
+                state.layout_tab(TabId(0));
             }
         }
 
@@ -1298,6 +1312,7 @@ mod win {
                     let _ = controller.NotifyParentWindowPositionChanged();
                 }
 
+                if tab_id == TabId(0) { inner_cb.borrow().layout_tab(tab_id); }
                 // Inject the WebMCP JS bridge BEFORE navigating to the initial URL.
                 let init_script = webmcp_bridge_js::build_init_script(&config);
                 let init_script_h = HSTRING::from(init_script.as_str());
