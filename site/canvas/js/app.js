@@ -81,7 +81,7 @@ function sync() {
   document.body.classList.toggle("previewing",!!ui.preview);
   saveStatus();
   if (document.activeElement !== title) title.value = d.title;
-  document.title = s.atHome ? "WebMCP Canvas" : d.title + " · WebMCP Canvas";
+  document.title = s.atHome ? "Ternlet Canvas" : d.title + " · Ternlet Canvas";
   requestAnimationFrame(()=>{positionTools(ui); renderPins();});
 }
 

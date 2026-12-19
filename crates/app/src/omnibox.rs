@@ -52,12 +52,15 @@ pub fn resolve_omnibox_input(raw: &str, engine: SearchEngine) -> String {
         return NEW_TAB_URL.to_string();
     }
 
+    if let Some(url) = crate::storage::new_tab_alias(trimmed) {
+        return url;
+    }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("file://")
         || lower.starts_with("about:")
-        || lower.starts_with("mcpbrowser://")
+        || lower.starts_with("ternlet://")
     {
         return trimmed.to_string();
     }
@@ -145,8 +148,8 @@ mod tests {
             "https://example.com/a"
         );
         assert_eq!(
-            resolve_omnibox_input("github.com/ThomasRohde/mcpbrowser", SearchEngine::Google),
-            "https://github.com/ThomasRohde/mcpbrowser"
+            resolve_omnibox_input("github.com/ThomasRohde/ternlet", SearchEngine::Google),
+            "https://github.com/ThomasRohde/ternlet"
         );
         assert_eq!(
             resolve_omnibox_input("localhost:3000/app", SearchEngine::Google),

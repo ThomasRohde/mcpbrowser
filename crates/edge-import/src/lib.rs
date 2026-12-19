@@ -4,7 +4,7 @@
 //! Edge 127+ uses Windows App-Bound Encryption (`v20`) for many cookies, which is
 //! restricted by Windows `IElevationService` to `msedge.exe`. This crate never attempts
 //! to bypass OS encryption: it transparently reports how many `v20` cookies were skipped
-//! so `mcpbrowser` can guide the user to the bundled Manifest V3 Edge Companion Extension
+//! so `Ternlet` can guide the user to the bundled Manifest V3 Edge Companion Extension
 //! for 100% live session transfer.
 
 use std::path::{Path, PathBuf};
@@ -248,7 +248,7 @@ fn open_sqlite_shadow_copy(db_path: &Path) -> Result<(Connection, TempDirGuard)>
     if !db_path.exists() {
         return Err(anyhow!("SQLite database not found: {}", db_path.display()));
     }
-    let temp_dir = std::env::temp_dir().join(format!("mcpbrowser-edge-{}", Uuid::new_v4()));
+    let temp_dir = std::env::temp_dir().join(format!("Ternlet-edge-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir)?;
     let guard = TempDirGuard(temp_dir.clone());
     let dest = temp_dir.join("db.sqlite");

@@ -1,3 +1,19 @@
+/* The browser identity belongs to the home screen. Documents keep their own palettes. */
+body[data-mode=home] {
+  --ui-bg:#fffdf9; --ui-ink:#161519; --ui-muted:#635e5b; --ui-line:#e4ddd4;
+  --ui-fill:#f5eee4; --blue:#b52918; --on-blue:white;
+}
+:root[data-appearance=dark] body[data-mode=home] {
+  --ui-bg:#19191d; --ui-ink:#fff8ee; --ui-muted:#c6c1bd; --ui-line:#39383f;
+  --ui-fill:#28282f; --blue:#ff8c76; --on-blue:#221816;
+}
+.home-brand strong { font:700 1.4em/1 Newsreader,Georgia,serif; letter-spacing:-.055em; padding-top:.14em; }
+.home-browser { display:flex; flex-wrap:wrap; align-items:center; gap:15px; border-top:1px solid var(--ui-line); padding-top:28px; margin-top:42px; }
+.home-browser div { flex:1 1 270px; }
+.home-browser h2 { font-size:18px; letter-spacing:-.03em; }
+.home-browser p { color:var(--ui-muted); }
+.home-browser a { display:inline-flex; align-items:center; gap:5px; font-weight:600; color:var(--blue); text-underline-offset:4px; }
+
 /* The bare Canvas URL has no open file or editor toolbar. */
 body[data-mode=home] #stage {
   padding:0 clamp(24px,6vw,104px) 48px;
@@ -10,7 +26,7 @@ body[data-mode=home] #stage {
   align-items:center;
 }
 .home-bar { min-height:82px; gap:18px; border-bottom:1px solid var(--ui-line); }
-.home-brand { margin-right:auto; gap:11px; font-size:21px; font-weight:650; letter-spacing:-.04em; }
+.home-brand { margin-right:auto; gap:8px; font-size:21px; font-weight:500; letter-spacing:-.04em; }
 #home .btn { font-size:14px; padding:9px 14px; border-radius:9px; }
 #home .home-files { border:1px solid var(--ui-line); box-shadow:0 1px 2px #12244309; }
 #home .home-about { color:var(--ui-muted); }
@@ -30,7 +46,7 @@ body[data-mode=home] #stage {
 }
 .home-copy h1 span {
   display:block;
-  color:var(--blue);
+  color:var(--ui-ink);
   font:470 1.18em/1.05 Newsreader,Georgia,serif;
   letter-spacing:-.06em;
   margin-top:.08em;
@@ -136,7 +152,8 @@ body[data-mode=home] #stage {
 }
 @media (max-width:370px) {
   body[data-mode=home] #stage { padding-inline:14px; }
-  .home-brand { font-size:15px; gap:6px; }
+  .home-brand { font-size:14px; gap:5px; }
+  .home-brand img { width:22px; height:22px; }
   #home .home-bar .home-files { padding-inline:6px; font-size:12px; }
   #home .home-files svg { display:none; }
   #home .home-actions .btn { font-size:14px; padding-inline:12px; }

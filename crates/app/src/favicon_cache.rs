@@ -224,7 +224,7 @@ mod tests {
 
     fn temp_cache() -> FaviconCache {
         let dir =
-            std::env::temp_dir().join(format!("mcpbrowser-favicons-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("Ternlet-favicons-{}", uuid::Uuid::new_v4()));
         FaviconCache::load(dir)
     }
 
@@ -239,7 +239,7 @@ mod tests {
             Some("localhost")
         );
         assert_eq!(host_key("file:///C:/x.html"), None);
-        assert_eq!(host_key("mcpbrowser://favorites"), None);
+        assert_eq!(host_key("ternlet://favorites"), None);
         assert_eq!(host_key("http://[2001:db8::1]:8080/"), None);
         assert_eq!(file_name("docs.rs"), "docs.rs.png");
         assert_eq!(file_name("..\\..\\evil"), "_.._evil.png");

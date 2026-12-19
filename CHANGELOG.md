@@ -1,10 +1,20 @@
 # Changelog
 
-All notable changes to `mcpbrowser` are documented in this file.
+All notable changes to Ternlet are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [1.14.0] - 2026-12-19
+
+### Changed
+- Renamed MCP Browser to Ternlet across the Windows app, installer, Edge companion, embedded agents and documentation. The repository is now [ThomasRohde/ternlet](https://github.com/ThomasRohde/ternlet).
+- Added the Arctic tern logo, including small Windows icons and a matching Canvas favicon. New installations use the Ternlet folder. Upgrades keep previous profiles, pairing tokens and built-in page links.
+- Moved [Ternlet Canvas](https://thomasrohde.github.io/ternlet/) to the new Pages path. Ternlet recognizes links to the old site in saved tabs and bookmarks.
+
+### Upgrading
+- Download [Ternlet Setup](https://github.com/ThomasRohde/ternlet/releases/download/v1.14.0/Ternlet-Setup-1.14.0-x64.exe) manually. Earlier versions only allow automatic downloads from the previous repository path.
 
 ## [1.13.1] - 2026-12-18
 
@@ -24,13 +34,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - The chat composer remembers each agent’s model and effort in your browser profile. Choose from the saved menu before connecting, or use **Connect to load models** to see a new agent’s options without sending a greeting. If a saved choice is unavailable, the browser holds your first message for review.
-- On fresh starts, the second tab now opens [Canvas home](https://thomasrohde.github.io/mcpbrowser/canvas/). Try the ferry fare slider, explore five more examples, import JSON or reopen saved work from **Your canvases**. Visiting the introduction leaves your library unchanged.
+- On fresh starts, the second tab now opens [Canvas home](https://thomasrohde.github.io/ternlet/canvas/). Try the ferry fare slider, explore five more examples, import JSON or reopen saved work from **Your canvases**. Visiting the introduction leaves your library unchanged.
 - Restored document links still open the saved canvas. To return to the introduction, press **Esc** to leave Present, then choose **Canvas → Home**.
 
 ## [1.12.0] - 2026-12-18
 
 ### Changed
-- On a fresh start, MCP Browser selects **Search** in the first tab and loads [WebMCP Canvas](https://thomasrohde.github.io/mcpbrowser/) in the second. This also applies when session restore is off or the only saved tab is a blank New Tab. Restored pages keep their order and the active tab. **Ctrl+T** still opens a single Search tab.
+- On a fresh start, MCP Browser selects **Search** in the first tab and loads [WebMCP Canvas](https://thomasrohde.github.io/ternlet/) in the second. This also applies when session restore is off or the only saved tab is a blank New Tab. Restored pages keep their order and the active tab. **Ctrl+T** still opens a single Search tab.
 - The GitHub Pages site and old Playground bookmarks open Canvas directly. The built-in WebMCP test fixture remains available through **Ctrl+K** and Settings.
 
 ### Added
@@ -192,8 +202,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **GitHub Releases Auto-Updater:**
-  - Periodically checks `https://api.github.com/repos/ThomasRohde/mcpbrowser/releases` on startup and on a user-configurable interval (**1h · 6h · 24h · 7d**) with optional pre-release support, **Skip Version**, and optional background auto-download.
-  - Verifies downloaded installers strictly from `https://github.com/ThomasRohde/mcpbrowser/releases/download/...` against the release's `SHA256SUMS.txt` before allowing installation, and launches Inno Setup with `/SILENT /SP- /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS` on **Install & Restart**.
+  - Periodically checks `https://api.github.com/repos/ThomasRohde/ternlet/releases` on startup and on a user-configurable interval (**1h · 6h · 24h · 7d**) with optional pre-release support, **Skip Version**, and optional background auto-download.
+  - Verifies downloaded installers strictly from `https://github.com/ThomasRohde/ternlet/releases/download/...` against the release's `SHA256SUMS.txt` before allowing installation, and launches Inno Setup with `/SILENT /SP- /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS` on **Install & Restart**.
   - Added a TitleBar update pill, an inline Update Bar above the WebView2 viewport, a **Settings → Software Updates (GitHub Releases)** panel, and a **Check for Updates** `Ctrl+K` Command Palette action.
 
 ### Fixed

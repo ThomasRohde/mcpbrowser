@@ -86,7 +86,7 @@ const TOOL_DISCOVERY_QUICKSTART: &str = r#"# Before creating custom tools
 
 "#;
 
-const CUSTOM_TOOL_RUNTIME_LIMITS: &str = "\n\n## Runtime Limits (enforced by mcpbrowser)\n- A custom tool runs on the page's main thread. While it runs, the page cannot draw or take input.\n- Return within about 1 s. mcpbrowser stops a custom tool after 30 s and reports an error.\n- Do not run heavy searches (for example expectimax or minimax over many moves) in one call. Keep look-ahead shallow, or do the planning yourself and send moves in small batches.\n- In loops, `await new Promise(r => setTimeout(r, 100))` or more between steps so the page can render. Never use delays under 50 ms between synthetic input events.\n- Cap batch tools at about 50 steps per call. Do not offer \"play until the end\" options.\n- Do not keep large tables or caches on `window` between calls.\n";
+const CUSTOM_TOOL_RUNTIME_LIMITS: &str = "\n\n## Runtime Limits (enforced by Ternlet)\n- A custom tool runs on the page's main thread. While it runs, the page cannot draw or take input.\n- Return within about 1 s. Ternlet stops a custom tool after 30 s and reports an error.\n- Do not run heavy searches (for example expectimax or minimax over many moves) in one call. Keep look-ahead shallow, or do the planning yourself and send moves in small batches.\n- In loops, `await new Promise(r => setTimeout(r, 100))` or more between steps so the page can render. Never use delays under 50 ms between synthetic input events.\n- Cap batch tools at about 50 steps per call. Do not offer \"play until the end\" options.\n- Do not keep large tables or caches on `window` between calls.\n";
 
 use crate::favicon_cache::{self, FaviconCache};
 use crate::favorites;
@@ -96,7 +96,7 @@ use crate::playground_server;
 use crate::report::WebMcpReport;
 use crate::settings::{APPROVAL_TIMEOUT_CHOICES, AppSettings, Bookmark, ThemePreset};
 use crate::storage::{
-    self, CustomToolSkillStore, CustomToolStore, HistoryEntry, HistoryStore, NEW_TAB_URL,
+    self, CustomToolSkillStore, CustomToolStore, HistoryEntry, HistoryStore, CANVAS_URL, NEW_TAB_URL,
     SavedSession, SavedTab, SiteSkillStore, SiteToolMode,
 };
 use crate::theme as app_theme;
@@ -105,7 +105,7 @@ use crate::url_suggest::{self, InlineCompletion, UrlSuggestion};
 use crate::webview_element::WebViewViewport;
 
 gpui_kit::actions!(
-    mcpbrowser,
+    ternlet,
     [
         OpenCommandPalette,
         FocusUrlBar,
@@ -217,7 +217,7 @@ struct TabState {
     in_flight_call_id: Option<String>,
     pending_hitl: Option<String>,
     last_result: Option<ToolInvocationResult>,
-    /// When mcpbrowser last reloaded this tab after a renderer crash or hang.
+    /// When Ternlet last reloaded this tab after a renderer crash or hang.
     last_auto_reload_at: Option<std::time::Instant>,
 }
 
@@ -870,6 +870,7 @@ pub struct BrowserApp {
     mcp_hub: McpHubHandle,
     root_focus: FocusHandle,
     app_logo: Arc<gpui_kit::Image>,
+    title_icon: Arc<gpui_kit::Image>,
 
     profile_name: String,
     settings_path: PathBuf,
@@ -1014,7 +1015,6 @@ pub struct BrowserApp {
     webview_browser_exited: bool,
 }
 
-const CANVAS_URL: &str = "https://thomasrohde.github.io/mcpbrowser/canvas/";
 
 fn startup_tabs(
     saved: SavedSession,
@@ -1033,6 +1033,8 @@ fn startup_tabs(
         // Built-in pages are saved by alias because their local ports change per run.
         let url = favorites::resolve_alias(&saved_tab.url, favorites_base_url)
             .or_else(|| playground_server::resolve_alias(&saved_tab.url, playground_url))
+            .or_else(|| storage::new_tab_alias(&saved_tab.url))
+            .or_else(|| storage::moved_canvas_url(&saved_tab.url))
             .unwrap_or(saved_tab.url);
         let mut tab = TabState::new(TabId(tabs.len() as u64 + 1), url);
         if !saved_tab.title.trim().is_empty() {
@@ -1048,7 +1050,7 @@ fn startup_tabs(
     // Closing the last page also leaves one native Search tab in the saved session.
     if tabs.len() == 1 && tabs[0].is_new_tab() {
         let mut canvas = TabState::new(TabId(2), CANVAS_URL.to_string());
-        canvas.title = "WebMCP Canvas".to_string();
+        canvas.title = "Ternlet Canvas".to_string();
         tabs.push(canvas);
     }
     (tabs, active)
@@ -1158,7 +1160,7 @@ impl BrowserApp {
         root_focus.focus(window, cx);
         let app_logo = Arc::new(gpui_kit::Image::from_bytes(
             gpui_kit::ImageFormat::Png,
-            include_bytes!("../../../assets/mcpbrowser-logo.png").to_vec(),
+            include_bytes!("../../../assets/ternlet.png").to_vec(),
         ));
 
         let custom_cmd_input = cx.new(|cx| {
@@ -1388,6 +1390,10 @@ impl BrowserApp {
             mcp_hub,
             root_focus,
             app_logo,
+            title_icon: Arc::new(gpui_kit::Image::from_bytes(
+                gpui_kit::ImageFormat::Png,
+                include_bytes!("../../../assets/ternlet-small.png").to_vec(),
+            )),
             profile_name,
             settings_path,
             settings_save_failed: false,
@@ -1783,7 +1789,7 @@ impl BrowserApp {
                 self.save_session();
                 self.save_settings();
                 self.set_status_toast(
-                    format!("Launching mcpbrowser {} installer...", rel.tag_name),
+                    format!("Launching Ternlet {} installer...", rel.tag_name),
                     false,
                     cx,
                 );
@@ -1813,7 +1819,7 @@ impl BrowserApp {
                 ));
                 if manual {
                     self.set_status_toast(
-                        format!("mcpbrowser v{} is up to date", updater::current_version()),
+                        format!("Ternlet v{} is up to date", updater::current_version()),
                         false,
                         cx,
                     );
@@ -1839,7 +1845,7 @@ impl BrowserApp {
                 if !is_skipped {
                     self.update_banner_dismissed = false;
                     self.set_status_toast(
-                        format!("mcpbrowser {} is available on GitHub Releases", release.tag_name),
+                        format!("Ternlet {} is available on GitHub Releases", release.tag_name),
                         false,
                         cx,
                     );
@@ -1884,7 +1890,7 @@ impl BrowserApp {
                 ));
                 self.set_status_toast(
                     format!(
-                        "mcpbrowser {} downloaded ({badge}) — click Install & Restart",
+                        "Ternlet {} downloaded ({badge}) — click Install & Restart",
                         release.tag_name
                     ),
                     false,
@@ -2957,7 +2963,7 @@ impl BrowserApp {
             self.settings.active_profile = clean.clone();
         }
         self.set_status_toast(
-            format!("Profile '{clean}' selected — restart mcpbrowser to switch WebView2 session"),
+            format!("Profile '{clean}' selected — restart Ternlet to switch WebView2 session"),
             false,
             cx,
         );
@@ -3333,6 +3339,7 @@ impl BrowserApp {
     fn resolve_url(&self, raw: &str) -> String {
         if let Some(url) = favorites::resolve_alias(raw, &self.favorites_base_url)
             .or_else(|| playground_server::resolve_alias(raw, &self.playground_url))
+            .or_else(|| storage::moved_canvas_url(raw))
         {
             return url;
         }
@@ -3472,7 +3479,7 @@ impl BrowserApp {
     }
 
     /// Open a link that was clicked in the browser's own UI (agent chat,
-    /// tool results, skills). Web links open in an MCP Browser tab, so the
+    /// tool results, skills). Web links open in a Ternlet tab, so the
     /// system default browser is never involved. The New Tab page is reused
     /// when it is the active tab.
     fn open_ui_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -3741,7 +3748,7 @@ impl BrowserApp {
             hasDocumentModelContext: Boolean(document.modelContext),
             hasNavigatorModelContext: Boolean(navigator.modelContext),
             documentContextKeys: document.modelContext ? Object.keys(document.modelContext) : [],
-            bridgeInstalled: Boolean(window.__MCPBROWSER_BRIDGE_INSTALLED__),
+            bridgeInstalled: Boolean(window.__TERNLET_BRIDGE_INSTALLED__),
             declarativeFormCount: document.querySelectorAll('form[toolname]').length
         }, null, 2)"#;
 
@@ -4082,7 +4089,7 @@ impl BrowserApp {
                     host.bring_to_front();
                 }
                 window.activate_window();
-                let msg = format!("Continued in mcpbrowser with {injected} cookies");
+                let msg = format!("Continued in Ternlet with {injected} cookies");
                 self.set_status_toast(msg.clone(), false, cx);
                 self.push_trace(
                     self.active_tab_id,
@@ -5009,7 +5016,7 @@ impl BrowserApp {
         let secs = CUSTOM_TOOL_TIMEOUT.as_secs();
         self.terminate_custom_exec(pending.tab_id, req_id.to_string());
         let err = format!(
-            "Custom tool '{}' did not finish within {secs} s, so mcpbrowser stopped its running script to keep the page responsive. Make the tool return within about 1 s: do less work per call and wait between steps. If the tool still has pending async steps, reload the tab before calling another custom tool.",
+            "Custom tool '{}' did not finish within {secs} s, so Ternlet stopped its running script to keep the page responsive. Make the tool return within about 1 s: do less work per call and wait between steps. If the tool still has pending async steps, reload the tab before calling another custom tool.",
             pending.tool.name
         );
         let res = pending.failure(&err);
@@ -5107,7 +5114,7 @@ impl BrowserApp {
             if !self.webview_browser_exited {
                 self.webview_browser_exited = true;
                 let text = format!(
-                    "The {what}. Pages cannot load until you restart mcpbrowser."
+                    "The {what}. Pages cannot load until you restart Ternlet."
                 );
                 self.push_chat_entry(
                     ChatEntry::Notice {
@@ -5158,7 +5165,7 @@ impl BrowserApp {
             })
             .unwrap_or_default();
         let action = if reload {
-            "mcpbrowser reloaded it."
+            "Ternlet reloaded it."
         } else {
             "Reload the tab to recover."
         };
@@ -5884,7 +5891,7 @@ impl BrowserApp {
         if let Some(tab) = active.filter(|t| !t.is_inprivate) {
             let names: Vec<&str> = tab.tools.iter().map(|t| t.name.as_str()).collect();
             prefix.push_str(&format!(
-                "[mcpbrowser active tab {}: \"{}\" ({}) | WebMCP tools: {} | Universal tools: browser_read_page, browser_get_selection, browser_extract_links, browser_capture_screenshot]\n",
+                "[Ternlet active tab {}: \"{}\" ({}) | WebMCP tools: {} | Universal tools: browser_read_page, browser_get_selection, browser_extract_links, browser_capture_screenshot]\n",
                 tab.id.0,
                 tab.title,
                 tab.url,
@@ -5897,7 +5904,7 @@ impl BrowserApp {
             if !tab.is_new_tab() {
                 let custom = tab.tools.iter().any(|t| t.source.is_custom());
                 if let Some(hint) = tab.discovery().guidance(custom) {
-                    prefix.push_str(&format!("[mcpbrowser tool access] {hint}\n"));
+                    prefix.push_str(&format!("[Ternlet tool access] {hint}\n"));
                 }
             }
         }
@@ -7441,7 +7448,7 @@ impl BrowserApp {
     fn render_title_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let is_dark = self.settings.dark_mode;
-        let app_logo = self.app_logo.clone();
+        let app_logo = self.title_icon.clone();
         let profile_name = self.profile_name.clone();
         let update_badge_tag = self
             .available_update
@@ -7704,7 +7711,7 @@ impl BrowserApp {
                                     } else {
                                         format!("Update {tag}")
                                     })
-                                    .tooltip("New mcpbrowser release available on GitHub")
+                                    .tooltip("New Ternlet release available on GitHub")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.update_banner_dismissed = false;
                                         this.open_settings_section(SettingsSection::Updates, cx);
@@ -7844,7 +7851,7 @@ impl BrowserApp {
                                 div()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
-                                    .child("Browse the web with Microsoft Edge WebView2, WebMCP, and your embedded AI agent."),
+                                    .child("Browse with Ternlet. Ask your agent to explore the page with you."),
                             ),
                     )
                     // Centered Smart Omnibox search card
@@ -7953,7 +7960,7 @@ impl BrowserApp {
                                                     div()
                                                         .text_xs()
                                                         .text_color(theme.muted_foreground)
-                                                        .child("Bring your Edge bookmarks, browsing history, and signed-in sessions into mcpbrowser."),
+                                                        .child("Bring your Edge bookmarks, browsing history, and signed-in sessions into Ternlet."),
                                                 ),
                                         ),
                                 )
@@ -8633,17 +8640,17 @@ impl BrowserApp {
         let headline = if let Some((_, _, verified)) = &downloaded {
             if *verified {
                 format!(
-                    "mcpbrowser {} downloaded & SHA-256 verified — ready to install",
+                    "Ternlet {} downloaded & SHA-256 verified — ready to install",
                     release.tag_name
                 )
             } else {
-                format!("mcpbrowser {} downloaded — ready to install", release.tag_name)
+                format!("Ternlet {} downloaded — ready to install", release.tag_name)
             }
         } else if downloading {
-            format!("Downloading & verifying mcpbrowser {}...", release.tag_name)
+            format!("Downloading & verifying Ternlet {}...", release.tag_name)
         } else {
             format!(
-                "mcpbrowser {} is available on GitHub Releases (current: v{})",
+                "Ternlet {} is available on GitHub Releases (current: v{})",
                 release.tag_name,
                 updater::current_version()
             )
@@ -13312,7 +13319,7 @@ impl BrowserApp {
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(theme.warning)
-                                    .child("Restart mcpbrowser to apply WebView2 engine flag."),
+                                    .child("Restart Ternlet to apply WebView2 engine flag."),
                             )
                         })
                         .child(
@@ -15284,11 +15291,15 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Strip noisy internal MCP prefixes (e.g. `mcp_mcpbrowser_filter_products` -> `filter_products`)
+/// Strip noisy internal MCP prefixes (e.g. `mcp_ternlet_filter_products` -> `filter_products`)
 /// so tool cards inside the Agent Chat stay crisp and human-readable.
 fn clean_tool_display_name(name: Option<&str>, title: &str) -> String {
     let raw = name.unwrap_or(title);
-    for prefix in ["mcp__mcpbrowser__", "mcp_mcpbrowser_", "mcpbrowser__", "mcpbrowser_"] {
+    for prefix in [
+        "mcp__ternlet__", "mcp_ternlet_", "ternlet__", "ternlet_",
+        // Conversations saved before the rename.
+        "mcp__mcpbrowser__", "mcp_mcpbrowser_", "mcpbrowser__", "mcpbrowser_",
+    ] {
         if let Some(stripped) = raw.strip_prefix(prefix) {
             return stripped.to_string();
         }
@@ -15438,7 +15449,7 @@ struct LinkCheckRow {
 async fn favorites_link_check(targets: Vec<(String, String)>) -> Vec<LinkCheckRow> {
     let client = match reqwest::Client::builder()
         .user_agent(format!(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) mcpbrowser/{}",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Ternlet/{}",
             env!("CARGO_PKG_VERSION")
         ))
         .timeout(std::time::Duration::from_secs(8))
@@ -15508,7 +15519,7 @@ async fn favorites_link_check(targets: Vec<(String, String)>) -> Vec<LinkCheckRo
 fn slow_tool_note(duration_ms: u64) -> Option<String> {
     (duration_ms > SLOW_TOOL_NOTE_MS).then(|| {
         format!(
-            "Note from mcpbrowser: this tool blocked the page for {:.1} s. While a tool runs, the page cannot draw or take input. Make calls return within about 1 s: use smaller batches, shallower searches, and waits of 100 ms or more between steps.",
+            "Note from Ternlet: this tool blocked the page for {:.1} s. While a tool runs, the page cannot draw or take input. Make calls return within about 1 s: use smaller batches, shallower searches, and waits of 100 ms or more between steps.",
             duration_ms as f64 / 1000.0
         )
     })
@@ -15574,7 +15585,7 @@ fn init_webview_host(
 /// Where a link clicked in the browser's own UI should open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UiLinkTarget {
-    /// A web page: open it in an MCP Browser tab.
+    /// A web page: open it in a Ternlet tab.
     InApp,
     /// A non-web scheme that the OS handles (mail, phone).
     System,
@@ -15595,7 +15606,7 @@ fn classify_ui_link(url: &str) -> UiLinkTarget {
     }
 }
 
-/// A `TextView::on_link_click` handler that opens links inside MCP Browser
+/// A `TextView::on_link_click` handler that opens links inside Ternlet
 /// instead of handing them to the system default browser.
 fn ui_link_handler(
     app: WeakEntity<BrowserApp>,
@@ -15752,7 +15763,28 @@ mod tests {
             assert!(tabs[0].is_new_tab());
             assert_eq!(tabs[1].id, TabId(2));
             assert_eq!(tabs[1].url, CANVAS_URL);
-            assert_eq!(tabs[1].title, "WebMCP Canvas");
+            assert_eq!(tabs[1].title, "Ternlet Canvas");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn pre_rename_sessions_and_chat_tool_names_still_resolve() {
+        let saved = SavedSession {
+            tabs: vec![
+                saved_tab("mcpbrowser://newtab"),
+                saved_tab("mcpbrowser://favorites"),
+                saved_tab("mcpbrowser://playground"),
+                saved_tab("https://thomasrohde.github.io/mcpbrowser/#doc=abc"),
+            ],
+            active_index: 2,
+        };
+        let (tabs, active) = startup_tabs(saved, "http://127.0.0.1:1234/", "http://127.0.0.1:5678/");
+        assert!(tabs[0].is_new_tab());
+        assert_eq!(tabs[1].url, "http://127.0.0.1:1234/favorites");
+        assert_eq!(tabs[active].url, "http://127.0.0.1:5678/");
+        assert_eq!(tabs[3].url, format!("{CANVAS_URL}#doc=abc"));
+        for name in ["mcp__ternlet__lookup", "mcp__mcpbrowser__lookup"] {
+            assert_eq!(clean_tool_display_name(Some(name), ""), "lookup");
         }
     }
 
@@ -15988,7 +16020,7 @@ mod tests {
             origin_from_url("http://127.0.0.1:47891/path#hash"),
             "http://127.0.0.1:47891"
         );
-        assert_eq!(origin_from_url("mcpbrowser://newtab"), "mcpbrowser://newtab");
+        assert_eq!(origin_from_url("ternlet://newtab"), "ternlet://newtab");
         assert_eq!(origin_from_url("about:blank"), "");
     }
 

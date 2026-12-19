@@ -89,7 +89,7 @@ async fn exercise(acp: bool) {
                 AgentEvent::SessionReady { agent_name, selectors, .. } => {
                     eprintln!("Ready {agent_name} {:?}", selectors.iter().map(|s| (&s.config_id,&s.current_id,s.choices.len())).collect::<Vec<_>>());
                     anyhow::ensure!(selectors.iter().any(|s| s.role == SessionSelectorRole::Model && s.current_name().is_some()),"Missing active model");
-                    handle.send_prompt(format!("{CODEX_BROWSER_CONTEXT}[mcpbrowser active tab 1: \"Test\" (https://example.invalid/) | WebMCP tools: get_game_state, play_moves]\n\nHello"))?;
+                    handle.send_prompt(format!("{CODEX_BROWSER_CONTEXT}[Ternlet active tab 1: \"Test\" (https://example.invalid/) | WebMCP tools: get_game_state, play_moves]\n\nHello"))?;
                 }
                 AgentEvent::ToolCallStarted {title, ..} => {
                     eprintln!("Tool: {title}");
@@ -102,7 +102,7 @@ async fn exercise(acp: bool) {
                         anyhow::ensure!(!reply.trim().is_empty() && !reply.contains("model_not_found"), "Missing greeting or model error");
                         greeting = false;
                         reply.clear();
-                        handle.send_prompt("Call only mcpbrowser browser_list_tabs once. Return only the exact active tab title. No shell or other tools.".into())?;
+                        handle.send_prompt("Call only Ternlet browser_list_tabs once. Return only the exact active tab title. No shell or other tools.".into())?;
                         continue;
                     }
                     if stopping {

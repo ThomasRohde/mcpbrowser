@@ -1,6 +1,6 @@
-# Contributing to `mcpbrowser`
+# Contributing to `Ternlet`
 
-Thank you for your interest in contributing to `mcpbrowser`!
+Thank you for your interest in contributing to `Ternlet`!
 
 ## Prerequisites (Windows)
 
@@ -27,7 +27,7 @@ Thank you for your interest in contributing to `mcpbrowser`!
 cargo test --workspace
 
 # Run the browser locally (opens the built-in WebMCP Playground)
-cargo run --bin mcpbrowser
+cargo run --bin ternlet
 
 # Build the release executable and lightweight Windows installer
 .\installer\build-installer.ps1

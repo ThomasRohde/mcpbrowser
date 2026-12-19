@@ -3,23 +3,26 @@ import { install, call, read, edit, text, click } from "./contract.mjs";
 
 // Mirror the project prefix used on GitHub Pages without duplicating the site.
 test.beforeEach(async ({ context }) => {
-  await context.route("**/mcpbrowser/**", route => route.continue({
-    url: route.request().url().replace("/mcpbrowser/", "/"),
+  await context.route("**/ternlet/**", route => route.continue({
+    url: route.request().url().replace("/ternlet/", "/"),
   }));
 });
 
-const base = "/mcpbrowser/canvas/";
+const base = "/ternlet/canvas/";
 async function home(page, url = base) {
   await page.goto(url);
   await expect(page.locator("#home")).toBeVisible();
-  await expect(page).toHaveTitle("WebMCP Canvas");
-  await expect(page).toHaveURL(/\/mcpbrowser\/canvas\/$/);
+  await expect(page).toHaveTitle("Ternlet Canvas");
+  await expect(page.locator(".home-brand")).toHaveText("Ternlet Canvas");
+  await expect(page.locator(".home-brand img")).toHaveJSProperty("complete",true);
+  await expect(page.getByRole("link",{name:"Windows downloads"})).toHaveAttribute("href","https://github.com/ThomasRohde/ternlet/releases/latest");
+  await expect(page).toHaveURL(/\/ternlet\/canvas\/$/);
   await expect(page.locator("#top")).toBeHidden();
 }
 
 test("the Pages root and the browser startup URL never reopen or overwrite recent work", async ({ page, context }) => {
   await install(context);
-  await home(page,"/mcpbrowser/");
+  await home(page,"/ternlet/");
   await expect(page.locator("#home .example")).toHaveCount(5);
   expect(await call(page,"files")).toMatchObject({open:null,canvases:[]});
   await click(page,"New canvas");
@@ -27,7 +30,7 @@ test("the Pages root and the browser startup URL never reopen or overwrite recen
   const first = await edit(page,[{action:"title",value:"Private report"},text("draft","Saved privately")]);
   const saved = new URL(page.url());
   expect(saved.hash).toMatch(/^#doc=c_/);
-  for (const url of [base, "/mcpbrowser/"]) {
+  for (const url of [base, "/ternlet/"]) {
     await home(page,url);
     await page.reload();
     await expect(page.locator("#home")).toBeVisible();
@@ -45,8 +48,8 @@ test("the Pages root and the browser startup URL never reopen or overwrite recen
   await click(page,"Canvases and files");
   await click(page,"Canvas home");
   await expect(page.locator("#home")).toBeVisible();
-  await expect(page).toHaveURL(/\/mcpbrowser\/canvas\/$/);
-  await page.goto("/mcpbrowser/index.html" + saved.hash);
+  await expect(page).toHaveURL(/\/ternlet\/canvas\/$/);
+  await page.goto("/ternlet/index.html" + saved.hash);
   await expect(page).toHaveURL(saved.href);
   await expect(page.locator("body")).toHaveAttribute("data-mode","present");
   await expect(page.locator("#page")).toContainText("Saved privately");
@@ -183,21 +186,21 @@ test("a proposal or snapshot can be the first write from the welcome page", asyn
 });
 
 test("a blank editor link is restored on the canonical path", async ({ page }) => {
-  await page.goto("/mcpbrowser/");
+  await page.goto("/ternlet/");
   await click(page,"New canvas");
   await expect(page.locator("#welcome")).toBeVisible();
-  await expect(page).toHaveURL(/\/mcpbrowser\/canvas\/#doc=.+/);
+  await expect(page).toHaveURL(/\/ternlet\/canvas\/#doc=.+/);
   const saved = new URL(page.url());
-  await page.goto("/mcpbrowser/index.html" + saved.hash);
+  await page.goto("/ternlet/index.html" + saved.hash);
   await expect(page.locator("#save")).toHaveText("Saved locally");
   await expect(page).toHaveURL(saved.href);
 });
 
 test("example links enter Present, Escape edits, and Back skips the redirect", async ({ page }) => {
-  await page.goto("/mcpbrowser/canvas/");
+  await page.goto("/ternlet/canvas/");
   await expect(page.locator("#home")).toBeVisible();
   const previous = page.url();
-  await page.goto("/mcpbrowser/#example=ferry");
+  await page.goto("/ternlet/#example=ferry");
   await expect(page.locator("#page [data-id=profit]")).toContainText("€122,110");
   await expect(page.locator("body")).toHaveAttribute("data-mode", "present");
   await expect(page.locator("#top")).toBeHidden();
@@ -209,8 +212,8 @@ test("example links enter Present, Escape edits, and Back skips the redirect", a
 });
 
 test("old Playground bookmarks open only Canvas, preserving query and fragment", async ({ page }) => {
-  await page.goto("/mcpbrowser/playground/?mode=edit#example=ferry");
+  await page.goto("/ternlet/playground/?mode=edit#example=ferry");
   await expect(page.locator("#page [data-id=profit]")).toContainText("€122,110");
   await expect(page.locator("#top")).toBeVisible();
-  await expect(page).toHaveURL(/\/mcpbrowser\/canvas\/\?mode=edit#doc=.+/);
+  await expect(page).toHaveURL(/\/ternlet\/canvas\/\?mode=edit#doc=.+/);
 });

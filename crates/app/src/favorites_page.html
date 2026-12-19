@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Favorites</title>
+<link rel="icon" href="/ternlet.png">
+  <title>Favorites · Ternlet</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -148,10 +149,10 @@
   const pending = new Map();
   let seq = 0;
 
-  // --- Host channel (only works inside mcpbrowser; the host checks this page's URL) ---
+  // --- Host channel (only works inside Ternlet; the host checks this page's URL) ---
   function host(op, args) {
     return new Promise((resolve, reject) => {
-      if (!webview) { reject(new Error("Open this page in mcpbrowser.")); return; }
+      if (!webview) { reject(new Error("Open this page in Ternlet.")); return; }
       const requestId = "fav-" + (++seq);
       pending.set(requestId, { resolve, reject });
       webview.postMessage({ type: "internalRequest", requestId, op: "favorites." + op, args: args || {} });
@@ -314,7 +315,7 @@
     if (!tr) return;
     const id = tr.dataset.id;
     const b = state.all.find((x) => x.id === id);
-    if (e.target.classList.contains("open") && b.url === "mcpbrowser://playground") {
+    if (e.target.classList.contains("open") && /^(?:ternlet|mcpbrowser):\/\/playground\/?$/i.test(b.url)) {
       e.preventDefault();
       await run("open", { id });
     } else if (e.target.classList.contains("sel")) {
@@ -526,7 +527,7 @@
   tool("delete_favorite_folder", "Remove a folder. Its favorites stay (with no folder) unless deleteFavorites is true. The user must approve.",
     { folder: { type: "string" }, deleteFavorites: { type: "boolean", default: false } }, "delete_folder", { readOnlyHint: false, destructiveHint: true }, ["folder"]);
   tool("list_favorite_import_sources", "List other browsers and profiles on this PC (Edge, Chrome, Brave, Vivaldi, Opera, Firefox and others) that have favorites to import, with how many each holds.", {}, "import_sources", RO);
-  tool("import_favorites", "Import all favorites from one browser profile into mcpbrowser, keeping folders and the favorites bar. Favorites that already exist are skipped. undo_favorites_change removes the import.",
+  tool("import_favorites", "Import all favorites from one browser profile into Ternlet, keeping folders and the favorites bar. Favorites that already exist are skipped. undo_favorites_change removes the import.",
     { source: { type: "string", description: "A source from list_favorite_import_sources, for example \"chrome:Default\"." } }, "import", { readOnlyHint: false, destructiveHint: false }, ["source"]);
   tool("undo_favorites_change", "Undo the last change to the favorites (up to 20 steps back).", {}, "undo", { readOnlyHint: false, destructiveHint: false });
 

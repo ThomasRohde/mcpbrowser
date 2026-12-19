@@ -12,7 +12,7 @@ function introduction(ui) {
     part("Start with a page", "Write, sketch a layout or import a table. Link a slider to a formula and a chart to let readers try their own scenarios."),
     part("Work with an agent", ui.host
       ? "Ask your agent to try “Build a travel budget with a slider for the number of nights.” You can review proposed edits, leave notes and undo changes in History."
-      : "Open Canvas in MCP Browser or another WebMCP browser to let an agent work on your page. You can also use every editing tool yourself."),
+      : "Open Canvas in Ternlet or another WebMCP browser to let an agent work on your page. You can also use every editing tool yourself."),
     part("Present and share", "Use Present for a full-page view. Press Escape to return to the editor. Export interactive HTML to share a working page or JSON for an editable copy."),
     part("Find your work", "Canvas saves documents in this browser on this device. Choose Your canvases to open one. Keep an exported copy before clearing browser data."));
   d.classList.add("home-guide");
@@ -68,7 +68,7 @@ export function home(ui) {
     gallery(ui,()=>ui.command("present"),others));
   $("#home").replaceChildren(
     el("header",{class:"home-bar"},
-      el("div",{class:"home-brand"},el("img",{src:"mark.svg",alt:"",width:32,height:32}),"WebMCP Canvas"),
+      el("div",{class:"home-brand"},el("img",{src:"mark.svg",alt:"",width:42,height:42}),el("strong",{text:"Ternlet"})," Canvas"),
       button("help","How it works",()=>introduction(ui),"How it works","home-about"),
       button("files","Your canvases","files","Your canvases","home-files")),
     el("div",{class:"home-hero"},
@@ -79,5 +79,11 @@ export function home(ui) {
           button("plus","New canvas","new","New canvas","primary"),
           button("import","Import canvas JSON",()=>pickFile(ui,"canvas"),"Import JSON"))),
       liveExample(ui,featured)),
-    examples);
+    examples,
+    el("footer",{class:"home-browser"},
+      el("img",{src:"mark.svg",alt:"",width:48,height:48}),
+      el("div",{},el("h2",{text:"Ternlet for Windows"}),
+        el("p",{text:"Browse with your own AI agent and work together on the same page using WebMCP."})),
+      el("a",{href:"https://github.com/ThomasRohde/ternlet/releases/latest",target:"_blank",rel:"noopener noreferrer"},
+        "Windows downloads",icon("expand",16))));
 }

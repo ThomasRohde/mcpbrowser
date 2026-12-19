@@ -1,14 +1,16 @@
 <div align="center">
 
-<img src="assets/mcpbrowser-logo.png" alt="mcpbrowser logo" width="84" height="84" />
+<img src="assets/ternlet-logo.png" alt="Ternlet logo" width="184" height="184" />
 
-# mcpbrowser
+# Ternlet
 
-**A Windows-native, GPU-accelerated AI & [WebMCP](https://webmachinelearning.github.io/webmcp/) desktop browser.**
+**A Windows browser where you and your AI agent work on the same page.**
+
+[Windows downloads](https://github.com/ThomasRohde/ternlet/releases/latest) · [Try Ternlet Canvas](https://thomasrohde.github.io/ternlet/) · [WebMCP](https://webmachinelearning.github.io/webmcp/)
 
 Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** (reusing the system Evergreen runtime — no bundled Chromium).
 
-[![Release v1.13.1](https://img.shields.io/badge/Release-v1.13.1-22C55E)](#windows-installer--release)
+[![Version 1.14.0](https://img.shields.io/badge/Version-1.14.0-22C55E)](#windows-installer--release)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white)](#windows-installer--release)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white)](#building-from-source)
 [![GPUI + gpui-kit](https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit%201.0-3B82F6)](#architecture)
@@ -17,18 +19,18 @@ Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** 
 
 <br />
 
-<img src="docs/screenshots/hero-dark.png" alt="mcpbrowser v1.0.0 Dark Theme showing the native New Tab Start Page and embedded AI Agent sidebar" width="100%" />
+<img src="docs/screenshots/hero-dark.png" alt="Ternlet Dark Theme showing the native New Tab Start Page and embedded AI Agent sidebar" width="100%" />
 
 </div>
 
 ---
 
-## Why `mcpbrowser`?
+## Why Ternlet?
 
-`mcpbrowser` is an everyday Windows browser built from the ground up for **AI-assisted browsing and WebMCP**:
+Ternlet is an everyday Windows browser built from the ground up for **AI-assisted browsing and WebMCP**:
 
-- **Continue seamlessly from Microsoft Edge:** Built-in Windows Primary Account SSO, 1-click Edge Bookmarks / History / DPAPI Cookie migration, JSON & Netscape `cookies.txt` import, plus a bundled Manifest V3 **Edge Companion Extension** (`extensions/edge-handoff/`) that transfers any live Edge tab — including `HttpOnly` and Edge 127+ App-Bound Encrypted (`v20`) sessions — into `mcpbrowser` in one click.
-- **Universal AI browsing & AI-Synthesized Custom WebMCP Tools:** Built-in `browser_read_page`, `browser_inspect_dom`, `browser_get_selection`, `browser_extract_links`, and `browser_capture_screenshot` tools, native right-click **"Ask AI Agent about selection"** / **"Summarize page with AI Agent"**, `@tab` multi-tab context chips, links in agent replies that open in a new mcpbrowser tab, and **on-demand Custom WebMCP Tools** — ask any embedded agent to analyze a non-WebMCP site (like `play2048.co`), build & cache CSP-proof custom (including **batch**) tools per origin with mandatory code review, evolve **two-layer Global + Per-Site Skills**, and keep them as a fallback when a site adds native WebMCP tools.
+- **Continue seamlessly from Microsoft Edge:** Built-in Windows Primary Account SSO, 1-click Edge Bookmarks / History / DPAPI Cookie migration, JSON & Netscape `cookies.txt` import, plus a bundled Manifest V3 **Edge Companion Extension** (`extensions/edge-handoff/`) that transfers any live Edge tab — including `HttpOnly` and Edge 127+ App-Bound Encrypted (`v20`) sessions — into Ternlet in one click.
+- **Universal AI browsing & AI-Synthesized Custom WebMCP Tools:** Built-in `browser_read_page`, `browser_inspect_dom`, `browser_get_selection`, `browser_extract_links`, and `browser_capture_screenshot` tools, native right-click **"Ask AI Agent about selection"** / **"Summarize page with AI Agent"**, `@tab` multi-tab context chips, links in agent replies that open in a new Ternlet tab, and **on-demand Custom WebMCP Tools** — ask any embedded agent to analyze a non-WebMCP site (like `play2048.co`), build & cache CSP-proof custom (including **batch**) tools per origin with mandatory code review, evolve **two-layer Global + Per-Site Skills**, and keep them as a fallback when a site adds native WebMCP tools.
 - **First-class WebMCP support:** Native `document.modelContext.registerTool(...)`, declarative `<form toolname="...">`, schema-generated Form Runner, Conformance Scorecards, and multi-tab MCP exposure for **Antigravity, GitHub Copilot, Claude Code, OpenAI Codex, the native Claude API, Direct OpenAI-compatible APIs (Gemini / OpenAI / Ollama), and Custom ACP agents**.
 - **Real daily-driver ergonomics:** Native GPUI New Tab / Start Page, Smart Omnibox (URL vs. Google / DuckDuckGo / Bing / Perplexity / Kagi), Session Restore, `Ctrl+Shift+T` closed-tab recovery, real Favicons, Audio/Mute tabs, Pinned Tabs, Per-Tab Zoom, Find in Page (`Ctrl+F`), Download Manager (`Ctrl+J`), Multi-Profile & InPrivate tabs (`Ctrl+Shift+N`).
 
@@ -38,6 +40,8 @@ Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** 
 
 ### Continue from Microsoft Edge & Settings
 Import Edge bookmarks, browsing history, and cookies directly from your local Edge profiles, paste JSON / `cookies.txt`, or pair the bundled **Edge Companion Extension** for 1-click live `v20` & `HttpOnly` tab handoff.
+
+If another instance is already listening on the default port, use **Copy Server URL** in the instance you want to pair.
 
 ![Continue from Microsoft Edge Settings](docs/screenshots/edge-import.png)
 
@@ -77,22 +81,22 @@ Switching browser tabs keeps an unfinished Form or JSON draft in memory for its 
 ### Continue from Microsoft Edge (`edge-import` + `extensions/edge-handoff`)
 - **Automatic Windows OS Primary Account SSO:** Enabled at WebView2 environment creation (`AllowSingleSignOnUsingOSPrimaryAccount = true`) so Microsoft 365, Entra ID, Azure, and enterprise SSO portals sign in seamlessly.
 - **1-Click Local Edge Profile Migration:** Discovers Edge profiles (`Default`, `Profile 1`, …) from `%LOCALAPPDATA%\Microsoft\Edge\User Data\Local State`, imports Bookmarks (preserving folders), shadow-copies SQLite `History` safely, decrypts DPAPI `v10` cookies into `ICoreWebView2CookieManager`, and transparently reports any Edge 127+ `v20` App-Bound Encrypted cookies.
-- **Bundled Edge Companion Extension (Live 100% Session Handoff):** Load `extensions/edge-handoff/` once in `edge://extensions` (Developer Mode → Load unpacked), paste the pairing URL & token from **Settings → Continue from Microsoft Edge**, and click **Continue Tab in mcpbrowser** to hand off any signed-in tab (including `HttpOnly` & `v20` cookies) over an authenticated localhost `POST /handoff` endpoint.
+- **Bundled Edge Companion Extension (Live Session Handoff):** Load `extensions/edge-handoff/` once in `edge://extensions` (Developer Mode → Load unpacked), paste the pairing URL & token from **Settings → Continue from Microsoft Edge**, and click **Continue Tab in Ternlet** to hand off any signed-in tab (including `HttpOnly` & `v20` cookies) over an authenticated localhost `POST /handoff` endpoint.
 - **Clipboard / File Cookie Import:** Paste Cookie-Editor JSON or Netscape `cookies.txt` directly into Settings to inject cookies immediately into your WebView2 profile.
 
 ### Everyday Browser Capabilities
-- **Per-Profile Persistent Storage:** Stored cleanly under `%LOCALAPPDATA%\mcpbrowser\Profiles\<name>\` (`settings.json`, `history.json`, `session.json`, `chats.json`, and `webview-userdata/`).
+- **Per-Profile Persistent Storage:** Stored by default under `%LOCALAPPDATA%\Ternlet\Profiles\<name>\` (`settings.json`, `history.json`, `session.json`, `chats.json`, and `webview-userdata/`).
 - **InPrivate** excludes the tab from MCP clients, automatic agent context, trace reports and session restore. Text you type into chat still goes to the selected agent and can appear in the saved transcript.
-- **Playground bookmarks** use `mcpbrowser://playground` so they reopen when the local port changes. If you have an older bookmark to an expired loopback port, reopen the built-in fixture from `Ctrl+K` and bookmark it again.
+- **Playground bookmarks** use `ternlet://playground` so they reopen when the local port changes. If you have an older bookmark to an expired loopback port, reopen the built-in fixture from `Ctrl+K` and bookmark it again.
 - **Native New Tab / Start Page & Smart Omnibox:** Fast GPU-rendered Start Page with time-of-day greeting, Smart Omnibox distinguishing URLs / `localhost` / IPv4 vs. web search (**Google, DuckDuckGo, Bing, Perplexity, Kagi**), inline URL completion and a suggestion dropdown ranked by visit frequency and recency from local history (clear it in Settings), Bookmarks & Top Sites speed dial, and Recently Closed Tabs quick restore.
-- **Favorites Page with Agent Tools (`mcpbrowser://favorites`):** Import favorites from Edge, Chrome, Brave, Vivaldi, Opera, Firefox and other browsers on this PC, or from an exported bookmarks HTML file. Favorites show their site icons on the bar and on the page. Search, edit, move and delete favorites by folder, find duplicates and dead links, and undo changes. The page exposes 21 WebMCP tools (`list_favorites`, `import_favorites`, `search_favorites`, `analyze_favorites`, `find_duplicate_favorites`, `get_prune_candidates`, `suggest_new_favorites`, `suggest_folders`, `check_favorite_links`, `add_favorite`, `update_favorite`, `move_favorites`, `sort_favorites`, `delete_favorites`, `undo_favorites_change` and more), so an agent can clean up and organize your favorites. Delete tools always need your approval.
+- **Favorites Page with Agent Tools (`ternlet://favorites`):** Import favorites from Edge, Chrome, Brave, Vivaldi, Opera, Firefox and other browsers on this PC, or from an exported bookmarks HTML file. Favorites show their site icons on the bar and on the page. Search, edit, move and delete favorites by folder, find duplicates and dead links, and undo changes. The page exposes 21 WebMCP tools (`list_favorites`, `import_favorites`, `search_favorites`, `analyze_favorites`, `find_duplicate_favorites`, `get_prune_candidates`, `suggest_new_favorites`, `suggest_folders`, `check_favorite_links`, `add_favorite`, `update_favorite`, `move_favorites`, `sort_favorites`, `delete_favorites`, `undo_favorites_change` and more), so an agent can clean up and organize your favorites. Delete tools always need your approval.
 - **Tabs & Browsing Controls:** Real tab Favicons (`ICoreWebView2_15::GetFavicon`), live Audio indicator & click-to-mute (`ICoreWebView2_8`), Pinned Tabs, middle-click close, Duplicate / Close Other Tabs, Session Restore, `Ctrl+Shift+T` reopen closed tabs, Per-Tab Zoom (`Ctrl+`/`Ctrl-`/`Ctrl+0` + zoom reset pill), Find in Page (`Ctrl+F`), Download Manager (`Ctrl+J`) with Open, Show in Folder, Delete (to the Recycle Bin) and a choice of download folder, Multi-Profile switcher, and ephemeral **InPrivate Tabs** (`Ctrl+Shift+N`).
 
-### WebMCP Canvas
+### Ternlet Canvas
 
-[Open WebMCP Canvas](https://thomasrohde.github.io/mcpbrowser/) or [run this branch locally](docs/canvas/README.md). GitHub Pages serves Canvas directly. Existing `/canvas/` links still work, and old `/playground/` bookmarks now open Canvas. The WebMCP Playground remains available inside MCP Browser through **Ctrl+K** or Settings.
+[Open Ternlet Canvas](https://thomasrohde.github.io/ternlet/) or [run this branch locally](docs/canvas/README.md). GitHub Pages serves Canvas directly. Both the **/canvas/** and **/playground/** paths under the new site open Canvas. The WebMCP Playground remains available inside Ternlet through **Ctrl+K** or Settings.
 
-On a fresh start MCP Browser selects **Search** in the first tab and loads **Canvas** in the second. This also happens when session restore is off or the previous session contains only a single New Tab. If there are pages to restore, MCP Browser keeps their order and the active tab. **Ctrl+T** still opens just one Search tab.
+On a fresh start Ternlet selects **Search** in the first tab and loads **Canvas** in the second. This also happens when session restore is off or the previous session contains only a single New Tab. If there are pages to restore, Ternlet keeps their order and the active tab. **Ctrl+T** still opens just one Search tab.
 
 The Canvas start page lets you try a live example, create a page, import JSON or choose **Your canvases**. The welcome page keeps your last document closed. Links with `#doc=` still open that specific document in the browser where you saved it.
 
@@ -108,13 +112,13 @@ The website is static and needs no account or build. Documents, revisions, snaps
 
 Each browser profile remembers the last agent you used and keeps its model and effort choices separately for each agent. You can pick from the saved menu while offline. For a new agent, open the model menu in the composer and choose **Connect to load models**. You can also choose **Refresh models** to update a saved menu. Neither action sends a chat message.
 
-When you start a chat, MCP Browser checks the saved model against the agent’s current options, then checks the available effort levels for that model. If the agent rejects a choice, your message stays unsent so you can review the new options and retry. The cache excludes permission settings and session modes. The available controls depend on the agent.
+When you start a chat, Ternlet checks the saved model against the agent’s current options, then checks the available effort levels for that model. If the agent rejects a choice, your message stays unsent so you can review the new options and retry. The cache excludes permission settings and session modes. The available controls depend on the agent.
 
 | Agent Backend | Transport | Notes |
 |---|---|---|
 | **Antigravity** | Native ACP (`agy acp --stdio`) + `--mcp-stdio-bridge` | Live Model, Thinking Level & Mode dropdowns inside the composer |
 | **GitHub Copilot** | Native ACP (`copilot --acp`) | Connects automatically to the local MCP hub |
-| **Claude Code** | `claude-agent-acp` (ACP) or direct `claude -p --input-format stream-json --output-format stream-json --mcp-config` | Uses your Claude subscription. The CLI mode keeps one `--input-format stream-json` process per chat (fast follow-ups, `--resume` after Stop), streams text live, and has saved Model & Effort pickers. Limited to the mcpbrowser tools: no shell, file edits or other MCP servers |
+| **Claude Code** | `claude-agent-acp` (ACP) or direct `claude -p --input-format stream-json --output-format stream-json --mcp-config` | Uses your Claude subscription. The CLI mode keeps one `--input-format stream-json` process per chat (fast follow-ups, `--resume` after Stop), streams text live, and has saved Model & Effort pickers. Limited to the Ternlet tools: no shell, file edits or other MCP servers |
 | **OpenAI Codex** | `codex-acp` (ACP) or direct `codex exec --json` | Multi-turn `resume` support with MCP server config |
 | **Direct LLM API** | In-process tool loop: native Claude Messages API when the base URL is `https://api.anthropic.com/v1`, else OpenAI-compatible `/v1/chat/completions` | Claude (default `claude-opus-5-5`, key from Settings or `ANTHROPIC_API_KEY`): streamed text and thinking summaries, adaptive thinking, prompt caching, refusal fallbacks, retries. Also works with Gemini, OpenAI, OpenRouter, or local Ollama |
 | **Custom ACP** | User-configured executable, args, env & extra system context | Bring any ACP-compatible agent binary |
@@ -139,7 +143,7 @@ Direct API reads `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY` only
 
 ### Using Codex
 
-MCPBrowser prefers `codex-acp` and points it at your installed Codex CLI. Set `CODEX_PATH` to an absolute path to the native executable to override discovery. With only the adapter installed, its bundled runtime is used. With only Codex installed, `codex exec` runs in a read-only sandbox and cannot request elevated local access. Browser tools have their own approval policy.
+Ternlet prefers `codex-acp` and points it at your installed Codex CLI. Set `CODEX_PATH` to an absolute path to the native executable to override discovery. With only the adapter installed, its bundled runtime is used. With only Codex installed, `codex exec` runs in a read-only sandbox and cannot request elevated local access. Browser tools have their own approval policy.
 
 Check the CLI version and sign-in method in the agent header and select a model in the composer. If Codex rejects a model, select another and use **Restore prompt** to review the request before sending it again. **Reconnect** starts a fresh session. Neither action replays previous tool calls.
 
@@ -190,7 +194,7 @@ All shortcuts work globally **and** when keyboard focus is inside Edge WebView2:
 
 ```mermaid
 flowchart LR
-    subgraph App["mcpbrowser v1.0.0 (GPUI + gpui-kit 1.0)"]
+    subgraph App["Ternlet (GPUI + gpui-kit 1.0)"]
         UI["Chrome, New Tab, Tabs, Omnibox,\nCommand Palette, Inspector, Agent Chat"]
         WV["webview-host\n(Edge WebView2 COM, SSO, Cookies,\nFavicons, Audio, Downloads, CDP)"]
         EDGE["edge-import\n(Edge Bookmarks, History, DPAPI v10,\nJSON & cookies.txt)"]
@@ -218,7 +222,7 @@ flowchart LR
 ### Workspace Layout
 
 ```text
-mcpbrowser/
+ternlet/
 ├── assets/                    # App icon (.ico) & TitleBar logo (.png)
 ├── crates/
 │   ├── webmcp-protocol/       # Shared WebMCP descriptors, CookieSpec, bridge messages & trace types
@@ -231,7 +235,7 @@ mcpbrowser/
 ├── extensions/edge-handoff/   # Bundled Manifest V3 Microsoft Edge Companion Extension
 ├── docs/screenshots/          # README screenshots
 ├── fixtures/playground/       # Bundled WebMCP test fixture (accessible via Ctrl+K or Settings)
-├── site/                      # GitHub Pages for WebMCP Canvas (site/canvas/)
+├── site/                      # GitHub Pages for Ternlet Canvas (site/canvas/)
 ├── installer/                 # Lightweight Inno Setup 6 Windows installer script
 └── .github/workflows/         # Windows CI & tag-triggered GitHub Release workflows
 ```
@@ -240,10 +244,16 @@ mcpbrowser/
 
 ## Windows Installer & Release
 
-`mcpbrowser` reuses the **system Microsoft Edge WebView2 Evergreen Runtime** (pre-installed on Windows 11 and modern Windows 10), keeping the installer lightweight (~12 MB) with zero bundled Chromium. The installer also bundles `extensions/edge-handoff/` cleanly without requiring administrator privileges.
+Ternlet uses the **Microsoft Edge WebView2 Evergreen Runtime** on your PC. The per-user installer includes the Edge companion extension and requires no administrator privileges.
 
 ### Download from GitHub Releases
-Grab the [current Windows installer](https://github.com/ThomasRohde/mcpbrowser/releases/latest) or standalone portable `mcpbrowser.exe` plus `SHA256SUMS.txt` from the **Releases** page.
+Get the latest published build from [GitHub Releases](https://github.com/ThomasRohde/ternlet/releases/latest). For Ternlet, choose `Ternlet-Setup-<version>-x64.exe` or the standalone **ternlet.exe**. Verify the download against **SHA256SUMS.txt**.
+
+### Upgrading from MCP Browser
+
+Install Ternlet over the previous version. The installer keeps the same Windows application ID and replaces the old shortcuts. If you pinned the old executable to the taskbar, pin Ternlet again. Versions through 1.13.1 only accept automatic downloads from the old repository. Open **Release Notes** in the update bar and download the Ternlet installer manually for this upgrade.
+
+Fresh installations store profiles under **%LOCALAPPDATA%\Ternlet**. Existing installations continue using **%LOCALAPPDATA%\mcpbrowser** for profiles, WebView2 data and Edge pairing. Keep that folder. Existing `mcpbrowser://` bookmarks for Favorites, New Tab and the Playground still work. Update any external launch commands to use **ternlet.exe**. Canvas now lives at [thomasrohde.github.io/ternlet/](https://thomasrohde.github.io/ternlet/). Ternlet redirects restored tabs and saved bookmarks for the old site. In other browsers, replace the first **/mcpbrowser/** in the address with **/ternlet/** and keep the rest of the link. Open **Your canvases** in the same browser profile to find your local documents.
 
 ### Build the Windows Installer Locally
 Prerequisites: Rust toolchain (edition 2024), Windows SDK (`rc.exe`), and [Inno Setup 6](https://jrsoftware.org/isinfo.php).
@@ -268,8 +278,8 @@ cargo test --workspace
 # Test WebMCP registration, cancellation and forms using Node.js
 node --test tests/webmcp/bridge.test.mjs
 
-# Launch mcpbrowser
-cargo run --bin mcpbrowser
+# Launch Ternlet
+cargo run --bin ternlet
 ```
 
 ---

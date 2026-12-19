@@ -82,6 +82,7 @@ test("from a blank page, write and format, compose, group, copy and navigate",as
   await click(p,"Share 12 columns evenly");
   await expectAlignedTops(block(p,"heading").or(block(p,"text")));
   await p.keyboard.press("Control+g");
+  await expect(selected(p)).toHaveCount(1);
   await expect(selected(p)).toHaveAttribute("data-type","group");
   await expect(p.locator(".cv-root > section")).toHaveCount(1);
   await p.keyboard.press("Control+d");

@@ -54,7 +54,7 @@ fn main() {
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .thread_name("mcpbrowser-tokio")
+            .thread_name("ternlet-tokio")
             .build()
             .expect("failed to build Tokio runtime"),
     );
@@ -96,6 +96,7 @@ fn main() {
             let cmd_rx = mcp_cmd_rx.take();
 
             gpui_kit::open_window(options, cx, move |window, cx| {
+                window.set_window_title("Ternlet");
                 cx.new(|cx| BrowserApp::new(
                     profile, initial_settings, initial_url, favorites_base, rt, hub, cmd_rx, window, cx,
                 ))

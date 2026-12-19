@@ -1,6 +1,6 @@
 //! Favicons from the local `Favicons` SQLite database of Chromium-based browsers
 //! (Edge, Chrome, Brave, ...). Used to show icons for imported favorites before the
-//! user has visited them in mcpbrowser.
+//! user has visited them in Ternlet.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

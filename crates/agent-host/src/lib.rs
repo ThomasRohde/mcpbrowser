@@ -502,7 +502,7 @@ pub fn spawn_agent_session_with_preferences(
         let ev_for_connect = ev_tx.clone();
         let run_result = agent_client_protocol::Client
             .v1()
-            .name("mcpbrowser")
+            .name("ternlet")
             .on_receive_notification(
                 async move |notification: SessionNotification, _cx| {
                     if let SessionUpdate::ConfigOptionUpdate(update) = notification.update {
@@ -551,14 +551,14 @@ pub fn spawn_agent_session_with_preferences(
                             "Creating ACP session with HTTP MCP ({mcp_url})..."
                         )));
                         new_session = new_session.mcp_servers(vec![McpServer::Http(
-                            McpServerHttp::new("mcpbrowser", mcp_url.clone()),
+                            McpServerHttp::new("ternlet", mcp_url.clone()),
                         )]);
                         "ACP + HTTP MCP".to_string()
                     } else if let Ok(current_exe) = std::env::current_exe() {
                         let _ = ev_tx.send(AgentEvent::Status(format!(
                             "Creating ACP session with stdio MCP bridge ({stdio_addr})..."
                         )));
-                        let stdio_srv = McpServerStdio::new("mcpbrowser", current_exe).args(vec![
+                        let stdio_srv = McpServerStdio::new("ternlet", current_exe).args(vec![
                             "--mcp-stdio-bridge".to_string(),
                             stdio_addr.clone(),
                         ]);
@@ -746,9 +746,9 @@ pub fn spawn_agent_session_with_preferences(
     Ok((handle, ev_rx))
 }
 
-/// Claude Code CLI flags that keep the embedded agent on the mcpbrowser tools only:
+/// Claude Code CLI flags that keep the embedded agent on the Ternlet tools only:
 /// no built-in tools (shell, file edits, file reads), no MCP servers from the user's own
-/// config, and the mcpbrowser tools pre-approved so print mode does not deny them.
+/// config, and the Ternlet tools pre-approved so print mode does not deny them.
 /// Mutating page tools still go through the browser's own approval cards.
 fn claude_cli_browser_only_args() -> Vec<String> {
     vec![
@@ -756,7 +756,7 @@ fn claude_cli_browser_only_args() -> Vec<String> {
         String::new(),
         "--strict-mcp-config".to_string(),
         "--allowedTools".to_string(),
-        "mcp__mcpbrowser".to_string(),
+        "mcp__ternlet".to_string(),
     ]
 }
 
@@ -819,7 +819,7 @@ fn claude_cli_model_args(model: &str, effort: &str) -> Vec<String> {
 }
 
 /// `_meta` for `session/new` on `claude-agent-acp`: no built-in tools, so the ACP session
-/// can only use the mcpbrowser MCP server, and no bypass-permissions mode.
+/// can only use the Ternlet MCP server, and no bypass-permissions mode.
 fn claude_acp_browser_only_meta() -> serde_json::Map<String, Value> {
     let mut meta = serde_json::Map::new();
     meta.insert(
@@ -1017,7 +1017,7 @@ fn spawn_codex_cli_session(
                         let _ = ev_tx.send(AgentEvent::Error(error));
                         continue;
                     }
-                    let mcp_override = format!("mcp_servers.mcpbrowser.url=\"{mcp_endpoint_url}\"");
+                    let mcp_override = format!("mcp_servers.ternlet.url=\"{mcp_endpoint_url}\"");
                     let mut args = vec!["exec".to_string()];
                     if let Some(tid) = &thread_id {
                         args.push("resume".to_string());
@@ -1362,7 +1362,7 @@ fn build_acp_config(
         AgentKind::GitHubCopilot => {
             let mcp_cfg = serde_json::json!({
                 "mcpServers": {
-                    "mcpbrowser": {
+                    "ternlet": {
                         "type": "http",
                         "url": mcp_endpoint_url,
                         "tools": ["*"]
@@ -1531,7 +1531,7 @@ fn spawn_direct_api_session(
 
         let mut messages: Vec<Value> = vec![serde_json::json!({
             "role": "system",
-            "content": "You are a concise WebMCP browser assistant embedded in mcpbrowser. \
+            "content": "You are a concise WebMCP browser assistant embedded in Ternlet. \
                         Use the provided webpage WebMCP tools and browser tools directly to fulfill the user's request."
         })];
 

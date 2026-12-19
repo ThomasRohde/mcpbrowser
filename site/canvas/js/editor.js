@@ -6,7 +6,7 @@ import { bindGestures } from "./gestures.js";
 const fields = { heading:"text", text:"text", callout:"text", quote:"text", code:"code", stat:"value", list:"items", button:"label", group:"title", image:"caption" };
 export const fieldFor = block => fields[block?.type];
 const interactive = "input,select,button,textarea,summary,a,[role=button],[contenteditable]";
-const clipboardTag = "WebMCP Canvas blocks\n";
+const clipboardTag = "Ternlet Canvas blocks\n";
 
 function selectedRoots(ui) {
   return ui.s.doc.blocks.filter(b => {
@@ -523,7 +523,8 @@ export function bindEditing(ui) {
     if (!text) return;
     e.preventDefault();
     guard(() => {
-      if (text.startsWith(clipboardTag)) return paste(ui,JSON.parse(text.slice(clipboardTag.length)).map(normalizeBlock));
+      const prefix = [clipboardTag, "WebMCP Canvas blocks\n"].find(tag=>text.startsWith(tag));
+      if (prefix) return paste(ui,JSON.parse(text.slice(prefix.length)).map(normalizeBlock));
       return ui.insert("text",{props:{text}});
     });
   });

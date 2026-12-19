@@ -178,7 +178,7 @@ body { margin: 0; font: 14px/1.4 "Instrument Sans", system-ui, sans-serif; }
   .story > .cv-root { display: block; }
 }`;
 
-const license = `WebMCP Canvas reader · MIT License
+const license = `Ternlet Canvas reader · MIT License
 
 Copyright (c) 2026 mcpbrowser contributors
 

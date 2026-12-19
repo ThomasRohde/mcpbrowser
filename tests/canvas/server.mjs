@@ -18,4 +18,4 @@ createServer(async (req, res) => {
   } catch {
     res.writeHead(404).end("Not found");
   }
-}).listen(port, "127.0.0.1", () => console.log("WebMCP Canvas on http://127.0.0.1:" + port + "/canvas/"));
+}).listen(port, "127.0.0.1", () => console.log("Ternlet Canvas on http://127.0.0.1:" + port + "/canvas/"));

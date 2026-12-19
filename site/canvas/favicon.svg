@@ -1,0 +1,9 @@
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 480 480' width='480' height='480'>
+  <title>Ternlet</title>
+  <rect width='480' height='480' rx='106' fill='#FBF5EA'/>
+  <path fill='#ED3419' d='M39 319 Q122 330 194 324 L149 380 L212 366 Q125 389 35 432 L123 357 Z'/>
+  <path fill='#ED3419' d='M392 242 L456 272 L374 279 L353 259 Z'/>
+  <path fill='#111115' d='M55 43 C140 148 228 115 277 260 L287 273 Q236 294 192 329 C179 263 71 237 55 43 Z'/>
+  <path fill='#111115' d='M195 370 Q301 357 376 276 Q326 400 195 370 Z'/>
+  <path fill='#111115' d='M252 265 C296 193 375 198 394 244 Q381 269 348 259 Q317 245 252 265 Z'/>
+</svg>

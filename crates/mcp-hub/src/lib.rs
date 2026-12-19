@@ -278,7 +278,7 @@ impl McpHubHandle {
             .store(secs, Ordering::Relaxed);
     }
 
-    /// Loopback TCP address for `mcpbrowser --mcp-stdio-bridge <addr>` (used by ACP agents
+    /// Loopback TCP address for `ternlet --mcp-stdio-bridge <addr>` (used by ACP agents
     /// that connect to MCP servers over stdio, such as Antigravity `agy acp`).
     pub fn stdio_bridge_addr(&self) -> &str {
         &self.stdio_bridge_addr
@@ -288,7 +288,7 @@ impl McpHubHandle {
     pub fn mcp_json_snippet(&self) -> String {
         serde_json::to_string_pretty(&serde_json::json!({
             "mcpServers": {
-                "mcpbrowser": {
+                "ternlet": {
                     "type": "http",
                     "url": self.endpoint_url
                 }
@@ -369,12 +369,33 @@ impl McpHubHandle {
     }
 }
 
-/// Load or create a persistent pairing token stored in `%LOCALAPPDATA%\mcpbrowser\handoff-token`
+/// Keep WebView2 profiles, permissions and the handoff token together on upgrade.
+/// Never move or copy a live profile. A fresh install uses the new name.
+pub fn data_root(local: &std::path::Path) -> std::path::PathBuf {
+    let current = local.join("Ternlet");
+    let legacy = local.join("mcpbrowser");
+    if !current.exists() && legacy.is_dir() { legacy } else { current }
+}
+
+#[test]
+fn data_root_keeps_existing_profiles_and_pairing_together() {
+    let local = std::env::temp_dir().join(format!("ternlet-test-{}", Uuid::new_v4()));
+    assert_eq!(data_root(&local), local.join("Ternlet"));
+    let legacy = local.join("mcpbrowser");
+    std::fs::create_dir_all(&legacy).unwrap();
+    assert_eq!(data_root(&local), legacy);
+    std::fs::create_dir(local.join("Ternlet")).unwrap();
+    assert_eq!(data_root(&local), local.join("Ternlet"));
+    std::fs::remove_dir(local.join("Ternlet")).unwrap();
+    std::fs::remove_dir(legacy).unwrap();
+    std::fs::remove_dir(local).unwrap();
+}
+
+/// Load or create a persistent pairing token stored in `%LOCALAPPDATA%\Ternlet\handoff-token`
 /// so the Edge Companion Extension only needs to be paired once across restarts.
 fn load_or_create_handoff_token() -> String {
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let token_path = std::path::PathBuf::from(local_app_data)
-            .join("mcpbrowser")
+        let token_path = data_root(std::path::Path::new(&local_app_data))
             .join("handoff-token");
         if let Ok(existing) = std::fs::read_to_string(&token_path) {
             let trimmed = existing.trim();
@@ -455,8 +476,7 @@ pub async fn start_mcp_hub() -> Result<(McpHubHandle, mpsc::UnboundedReceiver<Mc
     // Only write handoff.json when we own port 47891 so a conflicting instance never clobbers it.
     if !handoff_port_conflict {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            let meta_path = std::path::PathBuf::from(local_app_data)
-                .join("mcpbrowser")
+            let meta_path = data_root(std::path::Path::new(&local_app_data))
                 .join("handoff.json");
             if let Some(parent) = meta_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -622,7 +642,9 @@ async fn handle_challenge_get(
         StatusCode::OK,
         Json(serde_json::json!({
             "ok": true,
+            // Stable wire identifier required by already paired Edge extensions.
             "app": "mcpbrowser",
+            "product": "Ternlet",
             "proof": proof
         })),
     )
@@ -645,7 +667,7 @@ async fn handle_sync_cookies_post(
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
                 "ok": false,
-                "error": "mcpbrowser UI is not running"
+                "error": "Ternlet UI is not running"
             })),
         );
     }
@@ -695,7 +717,7 @@ async fn handle_handoff_post(
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
                 "ok": false,
-                "error": "mcpbrowser UI is not running"
+                "error": "Ternlet UI is not running"
             })),
         );
     }
@@ -837,11 +859,11 @@ fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
 }
 
 /// Runs as a tiny stdio MCP server subprocess that bridges stdin/stdout directly
-/// to the main `mcpbrowser` process's `rmcp` TCP listener.
+/// to the main `Ternlet` process's `rmcp` TCP listener.
 pub async fn run_stdio_bridge(addr: &str) -> Result<()> {
     let stream = tokio::net::TcpStream::connect(addr)
         .await
-        .with_context(|| format!("failed to connect to mcpbrowser stdio-bridge at {addr}"))?;
+        .with_context(|| format!("failed to connect to Ternlet stdio-bridge at {addr}"))?;
     let (mut tcp_read, mut tcp_write) = stream.into_split();
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -869,14 +891,14 @@ impl ServerHandler for McpHubHandler {
         capabilities.tools = Some(tools_cap);
 
         let mut info = Implementation::default();
-        info.name = "mcpbrowser".to_string();
+        info.name = "ternlet".to_string();
         info.version = env!("CARGO_PKG_VERSION").to_string();
 
         let mut cfg = ServerConfig::default();
         cfg.capabilities = capabilities;
         cfg.server_info = info;
         cfg.instructions = Some(
-            "Connected to mcpbrowser (Microsoft Edge WebView2). \
+            "Connected to Ternlet (Microsoft Edge WebView2). \
              Use `browser_get_page_info` to see the active webpage, toolHint, active native or custom WebMCP tools and hasSiteSkill. Check site permissions before proposing custom tools. Use \
              `browser_get_site_skill` to read site-specific workflows/tips for the active site, \
              `browser_read_page` / `browser_inspect_dom` / `browser_get_selection` / `browser_extract_links` / `browser_capture_screenshot` to read and inspect ANY webpage, \
@@ -1186,8 +1208,8 @@ async fn execute_tool_shared(
                 return Err("CDP Page.captureScreenshot returned no image data".to_string());
             };
             let shot_dir = std::env::var("LOCALAPPDATA")
-                .map(|d| std::path::PathBuf::from(d).join("mcpbrowser").join("screenshots"))
-                .unwrap_or_else(|_| std::env::temp_dir().join("mcpbrowser-screenshots"));
+                .map(|d| data_root(std::path::Path::new(&d)).join("screenshots"))
+                .unwrap_or_else(|_| std::env::temp_dir().join("Ternlet-screenshots"));
             let _ = std::fs::create_dir_all(&shot_dir);
             let file_path = shot_dir.join(format!(
                 "tab{}-{}.png",
@@ -1582,7 +1604,7 @@ fn builtin_browser_tools() -> Vec<Tool> {
 
     let mut list_tabs = Tool::default();
     list_tabs.name = Cow::Borrowed("browser_list_tabs");
-    list_tabs.description = Some(Cow::Borrowed("List all open tabs in mcpbrowser."));
+    list_tabs.description = Some(Cow::Borrowed("List all open tabs in Ternlet."));
     list_tabs.input_schema = empty_schema;
     list_tabs.annotations = Some(read_only);
 

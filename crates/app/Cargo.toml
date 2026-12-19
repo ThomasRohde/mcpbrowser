@@ -1,5 +1,5 @@
 [package]
-name = "mcpbrowser"
+name = "ternlet"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

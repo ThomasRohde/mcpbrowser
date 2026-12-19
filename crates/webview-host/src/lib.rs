@@ -1,4 +1,4 @@
-//! Windows Edge WebView2 COM host for `mcpbrowser`.
+//! Windows Edge WebView2 COM host for `Ternlet`.
 //!
 //! All WebView2 COM interfaces live strictly on the Win32 UI thread (the same
 //! foreground thread GPUI renders on). Events are emitted over an unbounded
@@ -770,7 +770,7 @@ mod win {
             self.inner.borrow().native_webmcp_flag_active
         }
 
-        /// Returns `true` if `mcpbrowser` (or any of its child WebView2 HWNDs) is currently the
+        /// Returns `true` if `Ternlet` (or any of its child WebView2 HWNDs) is currently the
         /// foreground Windows window.
         pub fn is_window_foreground(&self) -> bool {
             let parent = self.inner.borrow().parent_hwnd;
@@ -980,7 +980,7 @@ mod win {
             }
         }
 
-        /// Restore and focus the main `mcpbrowser` window (e.g., on Edge Companion Extension handoff).
+        /// Restore and focus the main `Ternlet` window (e.g., on Edge Companion Extension handoff).
         pub fn bring_to_front(&self) {
             let parent_hwnd = self.inner.borrow().parent_hwnd;
             unsafe {

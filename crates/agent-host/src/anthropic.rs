@@ -26,7 +26,7 @@ const MAX_STEPS: usize = 50;
 /// Retries for 429, 529 and 5xx answers.
 const MAX_RETRIES: u32 = 3;
 
-const SYSTEM_PROMPT: &str = "You are the browser agent embedded in mcpbrowser, a desktop browser \
+const SYSTEM_PROMPT: &str = "You are the browser agent embedded in Ternlet, a desktop browser \
 for testing WebMCP-enabled websites.\n\n\
 Your tools come from two places: built-in browser tools (names start with `browser_`), and \
 WebMCP tools that the open web page registers. The page tool list changes when the user \

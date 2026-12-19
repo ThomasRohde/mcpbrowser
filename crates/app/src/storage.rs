@@ -4,7 +4,38 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use webmcp_protocol::CustomToolSpec;
 
-pub const NEW_TAB_URL: &str = "mcpbrowser://newtab";
+pub const NEW_TAB_URL: &str = "ternlet://newtab";
+
+/// Only rewrite the former Pages entry points. Keep queries and document fragments.
+pub fn moved_canvas_url(raw: &str) -> Option<String> {
+    let tail = raw.trim().strip_prefix("https://thomasrohde.github.io/mcpbrowser")?;
+    let boundary = tail.find(['?', '#']).unwrap_or(tail.len());
+    match &tail[..boundary] {
+        "" | "/" | "/index.html" | "/canvas" | "/canvas/" | "/canvas/index.html"
+        | "/playground" | "/playground/" | "/playground/index.html" => {
+            Some(format!("{CANVAS_URL}{}", &tail[boundary..]))
+        }
+        _ => None,
+    }
+}
+
+pub const CANVAS_URL: &str = "https://thomasrohde.github.io/ternlet/canvas/";
+
+#[test]
+fn moved_canvas_links_preserve_the_document_and_ignore_other_paths() {
+    assert_eq!(
+        moved_canvas_url("https://thomasrohde.github.io/mcpbrowser/canvas/?mode=edit#doc=one"),
+        Some(format!("{CANVAS_URL}?mode=edit#doc=one"))
+    );
+    assert!(moved_canvas_url("https://thomasrohde.github.io/mcpbrowser-copy/").is_none());
+    assert!(moved_canvas_url("https://example.com/mcpbrowser/canvas/").is_none());
+}
+
+pub fn new_tab_alias(raw: &str) -> Option<String> {
+    let url = raw.trim().trim_end_matches('/');
+    (url.eq_ignore_ascii_case(NEW_TAB_URL) || url.eq_ignore_ascii_case("mcpbrowser://newtab"))
+        .then(|| NEW_TAB_URL.to_string())
+}
 
 /// Write alongside the destination so a short write or a blocked replacement
 /// cannot truncate the last good profile data. Never delete the old file first.
@@ -28,12 +59,12 @@ pub fn save_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     write_profile_file(path, serde_json::to_vec_pretty(value)?)
 }
 
-/// Returns the root application data directory (`%LOCALAPPDATA%\mcpbrowser` on Windows).
+/// Returns the root application data directory (`%LOCALAPPDATA%\Ternlet` on Windows).
 pub fn app_data_root() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let trimmed = local.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("mcpbrowser");
+            return mcp_hub::data_root(Path::new(trimmed));
         }
     }
     std::env::current_dir()
@@ -41,7 +72,7 @@ pub fn app_data_root() -> PathBuf {
         .join(".mcpbrowser-data")
 }
 
-/// Returns the profile directory (`%LOCALAPPDATA%\mcpbrowser\Profiles\<profile>`).
+/// Returns the profile directory (`%LOCALAPPDATA%\Ternlet\Profiles\<profile>`).
 pub fn profile_dir(profile_name: &str) -> PathBuf {
     let safe: String = profile_name
         .chars()
@@ -61,7 +92,7 @@ pub fn profile_dir(profile_name: &str) -> PathBuf {
     app_data_root().join("Profiles").join(name)
 }
 
-/// Lists existing profile names under `%LOCALAPPDATA%\mcpbrowser\Profiles\`, always including `"Default"`.
+/// Lists existing profile names under `%LOCALAPPDATA%\Ternlet\Profiles\`, always including `"Default"`.
 pub fn list_profiles() -> Vec<String> {
     let mut names = vec!["Default".to_string()];
     let root = app_data_root().join("Profiles");
@@ -340,7 +371,7 @@ pub fn webview_userdata_dir_for_profile(profile_name: &str) -> PathBuf {
     profile_dir(profile_name).join("webview-userdata")
 }
 
-/// One-time migration from legacy CWD `.mcpbrowser-settings.json` into `%LOCALAPPDATA%\mcpbrowser\Profiles\Default\settings.json`.
+/// One-time migration from legacy CWD `.mcpbrowser-settings.json` into `%LOCALAPPDATA%\Ternlet\Profiles\Default\settings.json`.
 pub fn migrate_legacy_settings_if_needed() {
     let target = settings_path_for_profile("Default");
     if target.exists() {
@@ -392,6 +423,7 @@ impl HistoryStore {
         let trimmed = url.trim();
         if trimmed.is_empty()
             || trimmed.starts_with("about:")
+            || trimmed.starts_with("ternlet://")
             || trimmed.starts_with("mcpbrowser://")
             || trimmed.starts_with("http://127.0.0.1:")
         {
@@ -897,7 +929,7 @@ fn infer_google_docs_suite_prefix(tools: &[CustomToolSpec]) -> Option<&'static s
 
 /// Curated default authoring skill seeded into each profile so every embedded AI agent
 /// writes resilient, CSP-proof, concise custom WebMCP tools on the first try.
-pub const DEFAULT_CUSTOM_TOOLS_SKILL: &str = r#"# mcpbrowser Custom WebMCP Tool Authoring Skill (Global)
+pub const DEFAULT_CUSTOM_TOOLS_SKILL: &str = r#"# Ternlet Custom WebMCP Tool Authoring Skill (Global)
 
 Follow this playbook whenever building or refining custom WebMCP tools for a website that does not natively expose `document.modelContext`.
 
@@ -933,7 +965,7 @@ Follow this playbook whenever building or refining custom WebMCP tools for a web
 - **Multi-step async UI:** Use short bounded polling loops (e.g., up to 2000 ms) instead of fixed multi-second sleeps when waiting for DOM updates.
 
 ## 4. Two-Layer Skills (Global vs. Per-Site)
-`mcpbrowser` maintains two complementary skill layers:
+`Ternlet` maintains two complementary skill layers:
 - **`scope: "global"` (`custom-webmcp-authoring.md`):** Only for **reusable cross-site** engineering patterns and pitfalls that apply to many websites. Keep it lean and free of site-specific details.
 - **`scope: "site"` (`skills/sites/<origin>.md`):** For **site-specific** schemas (`localStorage` keys, DOM quirks, routes, selectors) and **site usage strategy** (e.g., optimal workflows, batch sizes, rules of a game or web app). Agents read the Per-Site Skill via `browser_get_site_skill` (and automatically inside `browser_get_authoring_skill`) on future visits.
 - Propose concise, non-redundant updates via `browser_propose_skill_update` with the right `scope` whenever you learn something genuinely valuable.
@@ -1175,7 +1207,7 @@ mod tests {
     #[test]
     fn custom_tool_skill_store_seeds_appends_and_resets() {
         let tmp = std::env::temp_dir().join(format!(
-            "mcpbrowser-skill-test-{}.md",
+            "Ternlet-skill-test-{}.md",
             uuid::Uuid::new_v4().simple()
         ));
         let seeded = CustomToolSkillStore::load_or_seed(&tmp);
@@ -1207,7 +1239,7 @@ mod tests {
         assert!(!site_skill_slug("https://evil.test/../../etc").contains(".."));
 
         let tmp = std::env::temp_dir().join(format!(
-            "mcpbrowser-site-skill-test-{}.md",
+            "Ternlet-site-skill-test-{}.md",
             uuid::Uuid::new_v4().simple()
         ));
         assert!(!SiteSkillStore::exists_non_empty(&tmp));
@@ -1336,7 +1368,7 @@ mod tests {
             "https://play2048.co"
         );
         assert_eq!(
-            default_site_scope_from_url("https://github.com/ThomasRohde/mcpbrowser"),
+            default_site_scope_from_url("https://github.com/ThomasRohde/ternlet"),
             "https://github.com"
         );
 
@@ -1435,7 +1467,7 @@ mod tests {
     #[test]
     fn legacy_unscoped_google_docs_pack_migrates_without_leaking_to_sheets() {
         let tmp_dir = std::env::temp_dir().join(format!(
-            "mcpbrowser-migrate-test-{}",
+            "Ternlet-migrate-test-{}",
             uuid::Uuid::new_v4().simple()
         ));
         let _ = std::fs::create_dir_all(&tmp_dir);

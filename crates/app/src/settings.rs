@@ -12,7 +12,7 @@ use webmcp_protocol::BridgeConfig;
 use crate::omnibox::SearchEngine;
 use crate::storage;
 
-/// Curated color theme palettes for `mcpbrowser` (each tuned for both Light and Dark mode,
+/// Curated color theme palettes for `Ternlet` (each tuned for both Light and Dark mode,
 /// avoiding harsh jet-black buttons on white backgrounds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,7 +66,7 @@ impl ThemePreset {
     }
 }
 
-/// A saved site bookmark (created in mcpbrowser or imported from Microsoft Edge).
+/// A saved site bookmark (created in Ternlet or imported from Microsoft Edge).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bookmark {
@@ -82,7 +82,7 @@ pub struct Bookmark {
     /// Defaults to `true` when absent so bookmarks migrated from v0.1.0 stay visible on the bar.
     #[serde(default = "default_true")]
     pub on_bar: bool,
-    /// When the bookmark was added in mcpbrowser (absent for older and imported entries).
+    /// When the bookmark was added in Ternlet (absent for older and imported entries).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_at: Option<DateTime<Utc>>,
 }
@@ -152,7 +152,7 @@ impl Default for AutoUpdateConfig {
     }
 }
 
-/// Persistent user settings & origin-scoped permission memory stored in `%LOCALAPPDATA%\mcpbrowser\Profiles\<profile>\settings.json`.
+/// Persistent user settings & origin-scoped permission memory stored in `%LOCALAPPDATA%\Ternlet\Profiles\<profile>\settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -384,6 +384,11 @@ impl AppSettings {
             Err(_) => return Self { load_failed: true, ..Self::default() },
         };
         settings.ensure_bookmark_ids();
+        for bookmark in &mut settings.bookmarks {
+            if let Some(url) = storage::moved_canvas_url(&bookmark.url) {
+                bookmark.url = url;
+            }
+        }
         settings
     }
 

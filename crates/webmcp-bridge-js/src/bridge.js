@@ -1,10 +1,10 @@
 (() => {
   "use strict";
 
-  if (window.__MCPBROWSER_BRIDGE_INSTALLED__) {
+  if (window.__TERNLET_BRIDGE_INSTALLED__) {
     return;
   }
-  window.__MCPBROWSER_BRIDGE_INSTALLED__ = true;
+  window.__TERNLET_BRIDGE_INSTALLED__ = true;
 
   const initialConfig = Object.assign(
     {
@@ -12,7 +12,7 @@
       enableDeclarativeForms: true,
       enableNativeWebmcpFlag: false,
     },
-    window.__MCPBROWSER_INITIAL_CONFIG__ || {}
+    window.__TERNLET_INITIAL_CONFIG__ || {}
   );
 
   const state = {

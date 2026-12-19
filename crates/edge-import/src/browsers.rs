@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 
 use crate::{ImportedBookmark, discover_edge_profiles_in, open_sqlite_shadow_copy};
 
-/// A browser family that `mcpbrowser` can import favorites from.
+/// A browser family that `Ternlet` can import favorites from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BrowserKind {
     Edge,
@@ -644,7 +644,7 @@ mod tests {
     #[test]
     fn discovers_chromium_opera_and_firefox_profiles() {
         let tmp =
-            std::env::temp_dir().join(format!("mcpbrowser-discover-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("Ternlet-discover-{}", uuid::Uuid::new_v4()));
         let local = tmp.join("Local");
         let roaming = tmp.join("Roaming");
         let chrome = local.join("Google").join("Chrome").join("User Data");

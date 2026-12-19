@@ -1,4 +1,4 @@
-# WebMCP Canvas
+# Ternlet Canvas
 
 Make a page with live numbers, a spatial board or a story. A human and a connected agent can take turns on the same document, inspect the same calculation and leave each other specific questions. The page has no account, backend, model or API key. The browser supplies any agent integration.
 
@@ -8,7 +8,7 @@ From the repository root with Node 24 or newer, run `node tests/canvas/server.mj
 
 ## Start on Canvas home
 
-The [Canvas home page](https://thomasrohde.github.io/mcpbrowser/canvas/) opens even when you have saved canvases. Try changing the one-way fare on **The island line**. The passengers and annual profit update immediately. **Open full model** creates a copy with your chosen fare. Trying the slider or visiting the page alone leaves your library unchanged.
+The [Canvas home page](https://thomasrohde.github.io/ternlet/canvas/) opens even when you have saved canvases. Try changing the one-way fare on **The island line**. The passengers and annual profit update immediately. **Open full model** creates a copy with your chosen fare. Trying the slider or visiting the page alone leaves your library unchanged.
 
 Choose **New canvas** to write, sketch or import data. **Import JSON** opens a copy of an exported document. Choose **Your canvases** to continue a saved file. From the editor, use **Canvas → Home** to return here.
 
@@ -31,7 +31,7 @@ An address with no fragment opens Canvas home. A restored tab or bookmark with `
 5. Ask a second agent in the same browser and origin to pick up the open note. Use **History** to inspect what changed, revert individual work or save a named snapshot. Branch a snapshot to explore a different strategy.
 6. Choose **Export → Interactive HTML** and open the file offline. Keep **Canvas JSON** for further editing. The [actual handoff file](examples/island-line.json) includes a resolved question and live before/after comparison. Try ten and twelve crossings per day.
 
-![Reviewing an agent proposal in the installed MCP Browser WebView2](screenshots/webview-review.png)
+![Reviewing an agent proposal in Ternlet on Windows](screenshots/webview-review.png)
 
 The alternate [Night trains artifact](examples/night-trains.json) came from two unfamiliar agent sessions. Use **Canvas → Import JSON**. Check why the minimum jumps from 275 to 305 as you slide the original fare from €80 to €73. This comparison discounts the chosen fare by €10 against a fixed €3,200 profit target.
 

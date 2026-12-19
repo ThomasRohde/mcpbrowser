@@ -23,8 +23,8 @@ use crate::{
 
 /// Appended to Claude Code's system prompt. One line on purpose: `claude.cmd` shims run
 /// through `cmd.exe`, which ends a command at a newline.
-const BROWSER_GUIDANCE: &str = "You are running inside mcpbrowser, a desktop browser for \
-testing WebMCP-enabled websites. Your only tools are the mcpbrowser MCP tools: built-in \
+const BROWSER_GUIDANCE: &str = "You are running inside Ternlet, a desktop browser for \
+testing WebMCP-enabled websites. Your only tools are the Ternlet MCP tools: built-in \
 browser tools (names contain `browser_`) and the WebMCP tools that the open page registers. \
 The page tool list changes when the user navigates or switches tabs, so call \
 browser_get_page_info when you are unsure what is open. Prefer the page's own WebMCP tools; \
@@ -173,7 +173,7 @@ pub(crate) fn spawn_claude_cli_session(
 
         let mcp_json = serde_json::json!({
             "mcpServers": {
-                "mcpbrowser": { "type": "http", "url": mcp_endpoint_url }
+                "ternlet": { "type": "http", "url": mcp_endpoint_url }
             }
         })
         .to_string();

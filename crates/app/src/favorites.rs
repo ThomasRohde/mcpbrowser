@@ -1,4 +1,4 @@
-//! Favorites page logic: the operations behind the built-in `mcpbrowser://favorites`
+//! Favorites page logic: the operations behind the built-in `ternlet://favorites`
 //! page and its WebMCP tools. Pure functions over the bookmark list so they are easy
 //! to test; `browser.rs` owns persistence, approval and the network-bound link check.
 
@@ -11,7 +11,7 @@ use crate::settings::Bookmark;
 use crate::storage::HistoryEntry;
 
 /// Alias the user can type in the address bar.
-pub const FAVORITES_ALIAS: &str = "mcpbrowser://favorites";
+pub const FAVORITES_ALIAS: &str = "ternlet://favorites";
 /// Path of the page on the local playground server.
 pub const FAVORITES_PATH: &str = "/favorites";
 /// The page HTML (tools are registered in its script).
@@ -73,7 +73,7 @@ pub fn is_favorites_url(url: &str, server_base: &str) -> bool {
 /// Page URL for the alias, or `None` if `raw` is not the alias.
 pub fn resolve_alias(raw: &str, server_base: &str) -> Option<String> {
     let t = raw.trim().trim_end_matches('/').to_ascii_lowercase();
-    (t == FAVORITES_ALIAS || t == "mcpbrowser://bookmarks")
+    matches!(t.as_str(), FAVORITES_ALIAS | "ternlet://bookmarks" | "mcpbrowser://favorites" | "mcpbrowser://bookmarks")
         .then(|| format!("{}{}", server_base.trim_end_matches('/'), FAVORITES_PATH))
 }
 
@@ -239,7 +239,7 @@ fn ids_arg(args: &Value) -> Result<Vec<String>, String> {
 fn validate_url(url: &str) -> Result<String, String> {
     let u = url.trim();
     let lower = u.to_ascii_lowercase();
-    if lower.trim_end_matches('/') == crate::playground_server::PLAYGROUND_ALIAS {
+    if crate::playground_server::is_alias(u) {
         return Ok(crate::playground_server::PLAYGROUND_ALIAS.to_string());
     }
     if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
@@ -518,7 +518,7 @@ pub fn execute(
                     reasons.push("duplicate".to_string());
                 }
                 match v.last {
-                    None => reasons.push("never visited in mcpbrowser history".to_string()),
+                    None => reasons.push("never visited in Ternlet history".to_string()),
                     Some(l) if l < cutoff => {
                         reasons.push(format!("not visited for {} days", (now - l).num_days()))
                     }
@@ -1010,7 +1010,7 @@ mod tests {
         assert!(!is_favorites_url("http://127.0.0.1:5001/favorites", base));
         assert!(!is_favorites_url("http://127.0.0.1:5000/favoritesX", base));
         assert_eq!(
-            resolve_alias(" mcpbrowser://Favorites/ ", base).as_deref(),
+            resolve_alias(" ternlet://Favorites/ ", base).as_deref(),
             Some("http://127.0.0.1:5000/favorites")
         );
         assert_eq!(resolve_alias("https://x.test", base), None);

@@ -1,22 +1,22 @@
 {
   "manifest_version": 3,
-  "name": "Continue in mcpbrowser",
-  "version": "1.13.1",
-  "description": "Sync all live Microsoft Edge login cookies or hand off the active tab into mcpbrowser in one click.",
+  "name": "Continue in Ternlet",
+  "version": "1.14.0",
+  "description": "Sync all live Microsoft Edge login cookies or hand off the active tab into Ternlet in one click.",
   "icons": {
-    "16": "icon.png",
-    "32": "icon.png",
-    "48": "icon.png",
+    "16": "icon-16.png",
+    "32": "icon-32.png",
+    "48": "icon-48.png",
     "128": "icon.png"
   },
   "permissions": ["tabs", "cookies", "storage"],
   "host_permissions": ["<all_urls>", "http://127.0.0.1/*"],
   "action": {
-    "default_title": "Continue in mcpbrowser",
+    "default_title": "Continue in Ternlet",
     "default_icon": {
-      "16": "icon.png",
-      "32": "icon.png",
-      "48": "icon.png",
+      "16": "icon-16.png",
+      "32": "icon-32.png",
+      "48": "icon-48.png",
       "128": "icon.png"
     },
     "default_popup": "popup.html"

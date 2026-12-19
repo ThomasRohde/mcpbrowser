@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a bug in mcpbrowser, WebMCP bridge, or embedded agent integration
+about: Report a bug in Ternlet, WebMCP bridge, or embedded agent integration
 title: "[Bug]: "
 labels: bug
 ---
@@ -9,13 +9,13 @@ labels: bug
 A clear description of what happened and what you expected.
 
 ## Steps to Reproduce
-1. Open `mcpbrowser`
+1. Open `Ternlet`
 2. Navigate to `...`
 3. Trigger `...`
 
 ## Environment
 - **OS:** Windows 11 / 10 (build)
-- **mcpbrowser Version:** e.g. `0.1.0`
+- **Ternlet Version:** e.g. `0.1.0`
 - **WebView2 Runtime Version:** (visible in Edge DevTools or CDP probe)
 - **Agent Backend:** Antigravity / Copilot / Claude Code / Codex / Direct API / Custom ACP
 

@@ -1,13 +1,13 @@
 param(
     [switch]$CleanTarget,
-    [string]$Version = "1.13.1"
+    [string]$Version = "1.14.0"
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $DistDir = Join-Path $RepoRoot "dist"
-$IssPath = Join-Path $PSScriptRoot "mcpbrowser.iss"
+$IssPath = Join-Path $PSScriptRoot "ternlet.iss"
 
 Push-Location $RepoRoot
 try {
@@ -16,8 +16,8 @@ try {
         cargo clean
     }
 
-    Write-Host "Building release binary (mcpbrowser)..." -ForegroundColor Cyan
-    cargo build --release --bin mcpbrowser
+    Write-Host "Building release binary (ternlet)..." -ForegroundColor Cyan
+    cargo build --release --bin ternlet
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build --release failed with exit code $LASTEXITCODE"
     }
@@ -35,10 +35,6 @@ try {
 
     New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
-    # Remove older superseded installer executables before compiling the new one
-    Get-ChildItem -Path $DistDir -Filter "mcpbrowser-Setup-*-x64.exe" -ErrorAction SilentlyContinue |
-        Remove-Item -Force
-
     Write-Host "Compiling lightweight Windows installer (v$Version) with $Iscc..." -ForegroundColor Cyan
     & $Iscc "/DMyAppVersion=$Version" $IssPath
     if ($LASTEXITCODE -ne 0) {
@@ -46,10 +42,12 @@ try {
     }
 
     # Also copy standalone portable release exe into dist/
-    Copy-Item -Path (Join-Path $RepoRoot "target\release\mcpbrowser.exe") -Destination (Join-Path $DistDir "mcpbrowser.exe") -Force
+    Copy-Item -Path (Join-Path $RepoRoot "target\release\ternlet.exe") -Destination (Join-Path $DistDir "ternlet.exe") -Force
+
+    $Setup = Join-Path $DistDir "Ternlet-Setup-$Version-x64.exe"
 
     # Refresh dist/SHA256SUMS.txt (UTF-8 without BOM)
-    $Artifacts = Get-ChildItem -Path $DistDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
+    $Artifacts = Get-Item -LiteralPath $Setup, (Join-Path $DistDir "ternlet.exe") | Sort-Object Name
     $Lines = foreach ($File in $Artifacts) {
         $Hash = (Get-FileHash -Path $File.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         "$Hash  $($File.Name)"

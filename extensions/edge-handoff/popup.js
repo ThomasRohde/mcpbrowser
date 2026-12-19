@@ -70,13 +70,13 @@ async function verifyServerIdentity(baseUrl, handoffToken) {
   const data = await resp.json().catch(() => null);
   if (!data || !data.ok || data.app !== "mcpbrowser" || typeof data.proof !== "string") {
     throw new Error(
-      `Server at ${baseUrl} did not return a valid mcpbrowser identity challenge — refusing to send cookies.`
+      `Server at ${baseUrl} did not return a valid Ternlet identity challenge — refusing to send cookies.`
     );
   }
   const expected = await computeHmacSha256Hex(handoffToken, nonce);
   if (!constantTimeEqualHex(data.proof.toLowerCase(), expected)) {
     throw new Error(
-      `Server at ${baseUrl} failed pairing-token verification — refusing to send cookies! Check your Pairing Token & Server URL in mcpbrowser Settings.`
+      `Server at ${baseUrl} failed pairing-token verification — refusing to send cookies! Check your Pairing Token & Server URL in Ternlet Settings.`
     );
   }
 }
@@ -112,7 +112,7 @@ async function checkHealth(baseUrl, handoffToken = "") {
         if (handoffToken) {
           const expected = await computeHmacSha256Hex(handoffToken, nonce);
           if (constantTimeEqualHex(data.proof.toLowerCase(), expected)) {
-            connPill.textContent = "mcpbrowser Verified";
+            connPill.textContent = "Ternlet Verified";
             connPill.className = "pill online";
             return true;
           }
@@ -120,13 +120,13 @@ async function checkHealth(baseUrl, handoffToken = "") {
           connPill.className = "pill";
           return false;
         }
-        connPill.textContent = "mcpbrowser Detected";
+        connPill.textContent = "Ternlet Detected";
         connPill.className = "pill online";
         return true;
       }
     }
   } catch (_) {}
-  connPill.textContent = "mcpbrowser Offline";
+  connPill.textContent = "Ternlet Offline";
   connPill.className = "pill";
   return false;
 }
@@ -156,21 +156,21 @@ syncAllBtn.addEventListener("click", async () => {
   const handoffToken = tokenInput.value.trim();
 
   if (!handoffToken) {
-    setStatus("Paste the Pairing Token from mcpbrowser Settings first (saved once).", "err");
+    setStatus("Paste the Pairing Token from Ternlet Settings first (saved once).", "err");
     return;
   }
 
   await chrome.storage.local.set({ handoffUrl: baseUrl, handoffToken });
   syncAllBtn.disabled = true;
   sendTabBtn.disabled = true;
-  setStatus("Verifying mcpbrowser server identity...");
+  setStatus("Verifying Ternlet server identity...");
 
   try {
     await verifyServerIdentity(baseUrl, handoffToken);
     setStatus("Collecting all Edge login cookies...");
     const rawCookies = await chrome.cookies.getAll({});
     const cookies = rawCookies.map(convertCookie);
-    setStatus(`Transferring ${cookies.length} cookies to mcpbrowser...`);
+    setStatus(`Transferring ${cookies.length} cookies to Ternlet...`);
 
     const resp = await fetch(`${baseUrl}/sync-cookies`, {
       method: "POST",
@@ -186,7 +186,7 @@ syncAllBtn.addEventListener("click", async () => {
       throw new Error(data.error || `HTTP ${resp.status}`);
     }
 
-    connPill.textContent = "mcpbrowser Verified";
+    connPill.textContent = "Ternlet Verified";
     connPill.className = "pill online";
     setStatus(data.message || `Synced ${cookies.length} Edge login cookies!`, "ok");
   } catch (err) {
@@ -202,7 +202,7 @@ sendTabBtn.addEventListener("click", async () => {
   const handoffToken = tokenInput.value.trim();
 
   if (!handoffToken) {
-    setStatus("Paste the Pairing Token from mcpbrowser Settings first (saved once).", "err");
+    setStatus("Paste the Pairing Token from Ternlet Settings first (saved once).", "err");
     return;
   }
   if (!activeTab || !activeTab.url || !/^https?:\/\//i.test(activeTab.url)) {
@@ -213,11 +213,11 @@ sendTabBtn.addEventListener("click", async () => {
   await chrome.storage.local.set({ handoffUrl: baseUrl, handoffToken });
   syncAllBtn.disabled = true;
   sendTabBtn.disabled = true;
-  setStatus("Verifying mcpbrowser server identity...");
+  setStatus("Verifying Ternlet server identity...");
 
   try {
     await verifyServerIdentity(baseUrl, handoffToken);
-    setStatus("Sending active tab & cookies to mcpbrowser...");
+    setStatus("Sending active tab & cookies to Ternlet...");
     const rawCookies = await chrome.cookies.getAll({ url: activeTab.url });
     const cookies = rawCookies.map(convertCookie);
 
@@ -238,9 +238,9 @@ sendTabBtn.addEventListener("click", async () => {
       throw new Error(data.error || `HTTP ${resp.status}`);
     }
 
-    connPill.textContent = "mcpbrowser Verified";
+    connPill.textContent = "Ternlet Verified";
     connPill.className = "pill online";
-    setStatus(data.message || `Sent tab + ${cookies.length} cookies to mcpbrowser!`, "ok");
+    setStatus(data.message || `Sent tab + ${cookies.length} cookies to Ternlet!`, "ok");
   } catch (err) {
     setStatus(`Handoff failed: ${err.message}`, "err");
   } finally {

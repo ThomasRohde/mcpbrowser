@@ -6,7 +6,7 @@ labels: enhancement
 ---
 
 ## Summary
-What would you like `mcpbrowser` to support?
+What would you like `Ternlet` to support?
 
 ## Use Case
 Describe how this helps test WebMCP sites or workflows with AI agents.

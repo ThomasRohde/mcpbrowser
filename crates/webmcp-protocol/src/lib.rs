@@ -255,7 +255,7 @@ pub enum BridgeToHostMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<Value>,
     },
-    /// Request from a built-in mcpbrowser page (for example the Favorites page) to the host.
+    /// Request from a built-in Ternlet page (for example the Favorites page) to the host.
     /// The host checks the sending document's URL and ignores requests from other pages.
     InternalRequest {
         request_id: String,
@@ -286,7 +286,7 @@ pub enum HostToBridgeMessage {
     },
     /// Scroll to and briefly highlight a declarative `<form toolname>` in the page.
     HighlightTool { tool_name: String },
-    /// Reply to an `InternalRequest` from a built-in mcpbrowser page.
+    /// Reply to an `InternalRequest` from a built-in Ternlet page.
     InternalResponse {
         request_id: String,
         ok: bool,
@@ -295,7 +295,7 @@ pub enum HostToBridgeMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
-    /// Push notification to a built-in mcpbrowser page (for example `favoritesChanged`).
+    /// Push notification to a built-in Ternlet page (for example `favoritesChanged`).
     InternalEvent {
         name: String,
         #[serde(default)]

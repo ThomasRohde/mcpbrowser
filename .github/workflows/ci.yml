@@ -35,4 +35,4 @@ jobs:
         run: cargo test --workspace
 
       - name: Check release build
-        run: cargo check --release --bin mcpbrowser
+        run: cargo check --release --bin ternlet

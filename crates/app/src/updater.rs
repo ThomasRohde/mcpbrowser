@@ -8,9 +8,9 @@ use serde::Deserialize;
 
 use crate::storage;
 
-pub const GITHUB_REPO: &str = "ThomasRohde/mcpbrowser";
-pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/ThomasRohde/mcpbrowser/releases";
-const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/ThomasRohde/mcpbrowser/releases/download/";
+pub const GITHUB_REPO: &str = "ThomasRohde/ternlet";
+pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/ThomasRohde/ternlet/releases";
+const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/ThomasRohde/ternlet/releases/download/";
 const MAX_INSTALLER_BYTES: usize = 120 * 1024 * 1024;
 
 /// Metadata for a newer GitHub Release discovered by the auto-updater.
@@ -69,12 +69,19 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
-/// Current compiled `mcpbrowser` version from `Cargo.toml`.
+fn installer_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    assets.iter().find(|asset| {
+        let name = asset.name.to_ascii_lowercase();
+        name.starts_with("ternlet-setup-") && name.ends_with(".exe")
+    })
+}
+
+/// Current compiled `Ternlet` version from `Cargo.toml`.
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Directory storing downloaded update installers (`%LOCALAPPDATA%\mcpbrowser\updates`).
+/// Directory storing downloaded update installers (`%LOCALAPPDATA%\Ternlet\updates`).
 pub fn updates_dir() -> PathBuf {
     storage::app_data_root().join("updates")
 }
@@ -141,13 +148,13 @@ pub fn is_newer_version(current_ver: &str, candidate_tag: &str) -> bool {
 
 fn build_http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .user_agent(format!("mcpbrowser/{}", current_version()))
+        .user_agent(format!("Ternlet/{}", current_version()))
         .timeout(Duration::from_secs(30))
         .build()
         .context("failed to initialize HTTPS client for updater")
 }
 
-/// Query GitHub Releases for `ThomasRohde/mcpbrowser` and return the newest release if it is
+/// Query GitHub Releases for `ThomasRohde/ternlet` and return the newest release if it is
 /// strictly newer than `current_version()`.
 pub async fn check_for_update(include_prereleases: bool) -> Result<Option<ReleaseInfo>> {
     let client = build_http_client()?;
@@ -199,10 +206,7 @@ pub async fn check_for_update(include_prereleases: bool) -> Result<Option<Releas
         return Ok(None);
     }
 
-    let installer_asset = rel.assets.iter().find(|a| {
-        let lower = a.name.to_ascii_lowercase();
-        lower.starts_with("mcpbrowser-setup-") && lower.ends_with(".exe")
-    });
+    let installer_asset = installer_asset(&rel.assets);
     let checksums_asset = rel
         .assets
         .iter()
@@ -268,7 +272,7 @@ pub async fn download_and_verify_installer(release: &ReleaseInfo) -> Result<(Pat
     }
 
     let client = reqwest::Client::builder()
-        .user_agent(format!("mcpbrowser/{}", current_version()))
+        .user_agent(format!("Ternlet/{}", current_version()))
         .timeout(Duration::from_secs(180))
         .build()
         .context("failed to initialize download client")?;
@@ -445,6 +449,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prefer_ternlet_setup_regardless_of_release_asset_order() {
+        let asset = |name: &str| GhAsset {
+            name: name.into(),
+            browser_download_url: String::new(),
+        };
+        let assets = [
+            asset("ternlet.exe"),
+            asset("mcpbrowser-Setup-1.14.0-x64.exe"),
+            asset("Ternlet-Setup-1.14.0-x64.exe"),
+        ];
+        assert!(installer_asset(&assets[..1]).is_none());
+        assert!(installer_asset(&assets[..2]).is_none());
+        assert_eq!(installer_asset(&assets).unwrap().name, assets[2].name);
+    }
+
+    #[test]
     fn semver_ordering_handles_v_prefix_and_prereleases() {
         assert!(is_newer_version("1.2.0", "v1.2.1"));
         assert!(is_newer_version("1.2.0", "v1.10.0"));
@@ -460,9 +480,9 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  mcpbrowser-Setup-1.3.0-x64.exe\n";
+        let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  Ternlet-Setup-1.3.0-x64.exe\n";
         assert_eq!(
-            find_expected_sha256(sums, "mcpbrowser-Setup-1.3.0-x64.exe").as_deref(),
+            find_expected_sha256(sums, "Ternlet-Setup-1.3.0-x64.exe").as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
         assert!(find_expected_sha256(sums, "other.exe").is_none());
@@ -471,10 +491,13 @@ mod tests {
     #[test]
     fn release_download_url_allowlist_blocks_untrusted_hosts() {
         assert!(is_allowed_release_download_url(
-            "https://github.com/ThomasRohde/mcpbrowser/releases/download/v1.3.0/mcpbrowser-Setup-1.3.0-x64.exe"
+            "https://github.com/ThomasRohde/ternlet/releases/download/v1.14.0/Ternlet-Setup-1.14.0-x64.exe"
         ));
         assert!(!is_allowed_release_download_url(
-            "https://evil.example/ThomasRohde/mcpbrowser/releases/download/v1.3.0/setup.exe"
+            "https://github.com/ThomasRohde/mcpbrowser/releases/download/v1.14.0/setup.exe"
+        ));
+        assert!(!is_allowed_release_download_url(
+            "https://evil.example/ThomasRohde/ternlet/releases/download/v1.3.0/setup.exe"
         ));
     }
 }

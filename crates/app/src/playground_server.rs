@@ -6,7 +6,7 @@ use anyhow::Result;
 
 /// The test fixture gets a new loopback port on each launch. Only the exact
 /// built-in address gets an alias; other local servers keep their own URLs.
-pub const PLAYGROUND_ALIAS: &str = "mcpbrowser://playground";
+pub const PLAYGROUND_ALIAS: &str = "ternlet://playground";
 
 pub fn persistent_url<'a>(url: &'a str, playground_url: &str) -> &'a str {
     if !playground_url.is_empty() && url.trim_end_matches('/') == playground_url.trim_end_matches('/') {
@@ -16,11 +16,13 @@ pub fn persistent_url<'a>(url: &'a str, playground_url: &str) -> &'a str {
     }
 }
 
+pub fn is_alias(raw: &str) -> bool {
+    let url = raw.trim().trim_end_matches('/');
+    url.eq_ignore_ascii_case(PLAYGROUND_ALIAS) || url.eq_ignore_ascii_case("mcpbrowser://playground")
+}
+
 pub fn resolve_alias(raw: &str, playground_url: &str) -> Option<String> {
-    raw.trim()
-        .trim_end_matches('/')
-        .eq_ignore_ascii_case(PLAYGROUND_ALIAS)
-        .then(|| playground_url.to_string())
+    is_alias(raw).then(|| playground_url.to_string())
 }
 
 /// Starts a tiny loopback HTTP server serving the bundled WebMCP Playground HTML.
@@ -64,6 +66,12 @@ fn start_local_page_server(kind: LocalPage) -> Result<String> {
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..n]);
 
+                if request.starts_with("GET /ternlet.png ") {
+                    let icon = include_bytes!("../../../assets/ternlet-small.png");
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", icon.len());
+                    let _ = stream.write_all(icon);
+                    continue;
+                }
                 let (status, body, extra_headers) = page_for_request(kind, &request);
                 let body = body.as_bytes();
                 let header = format!(

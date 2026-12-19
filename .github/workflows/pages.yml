@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   deploy:
-    name: Deploy WebMCP Canvas to GitHub Pages
+    name: Deploy Ternlet Canvas to GitHub Pages
     runs-on: ubuntu-latest
     environment:
       name: github-pages

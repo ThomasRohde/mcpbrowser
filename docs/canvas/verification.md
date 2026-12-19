@@ -1,6 +1,6 @@
-# Verifying WebMCP Canvas
+# Verifying Ternlet Canvas
 
-These results are for the branch served on loopback. The [deployed site](https://thomasrohde.github.io/mcpbrowser/canvas/) was the baseline. Production user data, the Pages deployment and the desktop browser binaries were left alone.
+The original verification used a local copy of the [Canvas website](https://thomasrohde.github.io/ternlet/canvas/). The Ternlet rebrand was checked separately against the local site with a fresh WebView2 profile, including the ferry handoff, board review, dispatch and offline export.
 
 ## Reproduce the checks
 
@@ -30,7 +30,7 @@ On Windows the browser suite uses installed Chrome by default. To repeat in Edge
 | Node 25.9.0 | 40 passed. Expressions, transactions, migrations, limits, reference remapping, the gallery, agent handoffs and public examples. |
 | Chrome | 90 Playwright tests passed. Welcome page, presentation links, direct editing, rendering, storage, the page tool contract, responsive layouts and offline files. |
 | Edge | The same 90 tests passed. |
-| MCP Browser and WebView2 | 14 tools discovered through the actual stdio bridge. Rebuilt all six examples from blank documents and completed the handoff below. |
+| Desktop browser and WebView2 (original verification) | 14 tools discovered through the actual stdio bridge. Rebuilt all six examples from blank documents and completed the handoff below. |
 | ChatGPT in-app browser | Native discovery and invocation of page tools, round trip between UI and agent, proposal, selective revert, reopen, export and a separate chart selection test. |
 | Downloaded artifacts | All six gallery files, two agent handoffs, Harbour Roast and Northstar Robotics opened offline via `file:`. All block counts matched the editable files, with no error blocks. The two handoffs responded to input changes. |
 
@@ -40,7 +40,7 @@ The browser tests include ordinary UI paths without any agent and a **test-only*
 
 The model test accepts 2,000 elements and rejects the next. The browser test combines 1,000 elements with a 10,000-row table, edits both ends, selectively reverts and reloads. Other checks include malformed data, pre-commit cancellation, an IndexedDB abort between the history and document writes, retry, stale proposals, concurrent tabs, recovering an unsaved paragraph and narrow layouts. A real v1 database fixture exercises upgrade, old undo and redo, snapshots and later formulas. An incompatible record remains downloadable.
 
-## MCP Browser with WebView2
+## Ternlet with WebView2
 
 With the preview running and dependencies installed, from the repository root on Windows run
 
@@ -48,7 +48,7 @@ With the preview running and dependencies installed, from the repository root on
 pwsh -NoProfile -File ./tests/canvas/native.ps1 -Journey
 ```
 
-Pass `-Exe` to choose another installed executable. The tested local binary matched the local distribution build and differed in size from the v1.11.0 release asset. Its SHA-256 was `F658BF830C283419300135425B9363BBC3A542114A26351C969AB219FA3B23ED`. The downloadable release binary was not separately exercised.
+Pass **-Exe .\dist\ternlet.exe** to check the locally packaged browser. On an in-place upgrade the executable may still be under the previous installation directory. The Ternlet 1.14.0 integration run used a release build with the same SHA-256 as the local standalone executable.
 
 The [runner](../../tests/canvas/native.ps1) starts a separate profile under the ignored test directory, approves only the preview origin in that profile and verifies the loopback listener’s owner. [The MCP client](../../tests/canvas/native.mjs) discovers and calls tools through the executable’s `--mcp-stdio-bridge`. With `-Journey`, Playwright drives the human actions and takes screenshots through a temporary loopback debugging port belonging to the isolated WebView2 child. Run that test in a trusted local environment. The default run closes that instance at the end. Profiles, screenshots and exports remain under `tests/canvas/output/native-*`.
 
@@ -60,7 +60,7 @@ The browser tests check that links to examples and saved documents start in **Pr
 
 The [Harbour Roast fixture](../../tests/canvas/board.mjs) builds 45 synthetic blocks covering all 18 types. The WebView2 test uses `canvas_scroll` to reveal the end of the document and return to the top without loading the external map. Plain inspection reads €30,446.94 profit. A proposed €2,100 staff increase per site with a reply survives an unrelated edit. Accepting changes profit to €15,746.94. Undo restores the prior figure and keeps the posted reply.
 
-![A pending reply in the installed MCP Browser](screenshots/board-review.png)
+![A pending reply in Ternlet](screenshots/board-review.png)
 
 The [board tests](../../tests/canvas/board.spec.mjs) also check all nine columns at seven grid spans, phone scrolling, formatted and raw cell values, CSV, link parsing, one-based text positions, nine simultaneous calculation faults, atomic multi-error reporting and a delayed IndexedDB write during Escape. [Review tests](../../tests/canvas/review.spec.mjs) cover acceptance and rejection, intervening edits, undo and redo, old records and a competing tab.
 

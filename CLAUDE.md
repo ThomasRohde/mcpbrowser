@@ -4,31 +4,31 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`mcpbrowser` is a Windows-only desktop browser written in Rust. The UI is GPUI + `gpui-kit` 1.0; pages render in the system Microsoft Edge WebView2 Evergreen runtime (never bundle Chromium). It exposes WebMCP page tools to embedded and external AI agents through a local MCP server.
+`Ternlet` is a Windows-only desktop browser written in Rust. The UI is GPUI + `gpui-kit` 1.0; pages render in the system Microsoft Edge WebView2 Evergreen runtime (never bundle Chromium). It exposes WebMCP page tools to embedded and external AI agents through a local MCP server.
 
 ## Commands
 
 ```powershell
 cargo test --workspace                       # what CI runs (windows-latest); must build with zero warnings
-cargo check --release --bin mcpbrowser       # second CI step
-cargo run --bin mcpbrowser                   # launch; opens the built-in WebMCP playground
+cargo check --release --bin ternlet       # second CI step
+cargo run --bin ternlet                   # launch Ternlet with Search and Canvas on a fresh profile
 cargo test -p mcp-hub <test_name>            # one test in one crate
 .\installer\build-installer.ps1              # release exe + Inno Setup installer + SHA256SUMS.txt into dist/
 ```
 
-On Linux/macOS only the non-UI crates build: `cargo test -p webmcp-protocol -p webmcp-bridge-js -p edge-import -p mcp-hub -p agent-host -p webview-host`. The `mcpbrowser` app crate needs Windows. Off Windows you will see unused-import warnings from `#[cfg(windows)]` code; they are expected there, but the zero-warning rule applies to the Windows build. `webview-host` tests are `#[cfg(all(test, windows))]`.
+On Linux/macOS only the non-UI crates build: `cargo test -p webmcp-protocol -p webmcp-bridge-js -p edge-import -p mcp-hub -p agent-host -p webview-host`. The `ternlet` app crate needs Windows. Off Windows you will see unused-import warnings from `#[cfg(windows)]` code; they are expected there, but the zero-warning rule applies to the Windows build. `webview-host` tests are `#[cfg(all(test, windows))]`.
 
 ## Architecture
 
 Workspace crates (dependency order):
 
 - `webmcp-protocol`: shared serde types. `ToolDescriptor`, `CustomToolSpec`, `BridgeConfig`, `CookieSpec`, `TraceEvent`, and the two JSON message enums `BridgeToHostMessage` / `HostToBridgeMessage` that form the page-to-host wire protocol.
-- `webmcp-bridge-js`: `bridge.js` is injected at document creation. It implements `document.modelContext` (current draft), legacy `navigator.modelContext`, and declarative `<form toolname>` discovery, and talks to the host over `window.chrome.webview.postMessage` / `"message"` events. `build_init_script` prepends `window.__MCPBROWSER_INITIAL_CONFIG__`. It also embeds `fixtures/playground/index.html` via `include_str!`.
+- `webmcp-bridge-js`: `bridge.js` is injected at document creation. It implements `document.modelContext` (current draft), legacy `navigator.modelContext`, and declarative `<form toolname>` discovery, and talks to the host over `window.chrome.webview.postMessage` / `"message"` events. `build_init_script` prepends `window.__TERNLET_INITIAL_CONFIG__`. It also embeds `fixtures/playground/index.html` via `include_str!`.
 - `webview-host`: direct WebView2 COM host (`webview2-com`). All real code is in the `#[cfg(windows)] mod win`; `WebViewHost` owns one WebView2 controller per `TabId` as native child HWNDs and reports back through an `mpsc` channel of `HostEvent`. Also CDP calls, cookies, taskbar badge, shortcut forwarding.
 - `edge-import`: reads local Edge profiles (bookmarks, SQLite history via a shadow copy, DPAPI `v10` cookies) and parses JSON / Netscape cookie files into `CookieSpec`.
 - `mcp-hub`: local `rmcp` Streamable HTTP MCP server plus the `/handoff` endpoint for the Edge companion extension (`extensions/edge-handoff/`). It cannot touch the UI directly. It reads a `BrowserSnapshot` (tabs, tools, exposure policy) that the app pushes with `McpHubHandle::update_snapshot`, and sends `McpCommand` values (each with a `oneshot` reply sender) to the app. `run_stdio_bridge` is a stdio-to-TCP adapter for agents that only speak stdio.
 - `agent-host`: runs embedded agents. ACP agents via `agent-client-protocol` (Antigravity, Copilot, Claude/Codex ACP adapters, custom), direct `claude -p` / `codex exec` CLI modes, and an in-process OpenAI-compatible tool loop that calls `McpHubHandle::execute_tool_direct`. Emits `AgentEvent`s; controlled through `AgentSessionHandle`.
-- `app` (binary `mcpbrowser`): GPUI UI. `main.rs` starts the playground HTTP server, the MCP hub, and the GPUI window. If the first arg is `--mcp-stdio-bridge <addr>`, the same exe runs only the stdio bridge and exits; ACP agents spawn it that way.
+- `app` (binary `ternlet`): GPUI UI. `main.rs` starts the playground HTTP server, the MCP hub, and the GPUI window. If the first arg is `--mcp-stdio-bridge <addr>`, the same exe runs only the stdio bridge and exits; ACP agents spawn it that way.
 
 ### The central loop
 
@@ -44,7 +44,7 @@ AI-authored custom tools (`CustomToolSpec`) run through CDP `Runtime.evaluate`, 
 
 ### Persistence
 
-`storage.rs` owns all files under `%LOCALAPPDATA%\mcpbrowser\Profiles\<profile>\` (`settings.json`, `history.json`, `session.json`, `chats.json`, custom tools, `skills/` and `skills/sites/<slug>.md`, `webview-userdata/`). Startup migrations also live there; keep them idempotent.
+`storage.rs` owns all files under `%LOCALAPPDATA%\Ternlet\Profiles\<profile>\` (`settings.json`, `history.json`, `session.json`, `chats.json`, custom tools, `skills/` and `skills/sites/<slug>.md`, `webview-userdata/`). Existing installations continue using the mcpbrowser folder via mcp_hub::data_root. Startup migrations also live there; keep them idempotent.
 
 ## Rules from CONTRIBUTING.md and the PR template
 
@@ -54,4 +54,4 @@ AI-authored custom tools (`CustomToolSpec`) run through CDP `Runtime.evaluate`, 
 
 ## Releases
 
-The version is set in several places that must match: `Cargo.toml` (`workspace.package.version`), `Cargo.lock`, `installer/build-installer.ps1` (`$Version` default), `installer/mcpbrowser.iss` (`MyAppVersion`), `extensions/edge-handoff/manifest.json`, and the README badge. Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the installer and publishes a GitHub Release with `SHA256SUMS.txt`. The in-app updater (`updater.rs`) only downloads installers from this repo's release URLs and checks them against `SHA256SUMS.txt` when the release has one, so keep that asset in every release.
+The version is set in several places that must match: `Cargo.toml` (`workspace.package.version`), `Cargo.lock`, `installer/build-installer.ps1` (`$Version` default), `installer/ternlet.iss` (`MyAppVersion`), `extensions/edge-handoff/manifest.json`, and the README badge. Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the installer and publishes a GitHub Release with `SHA256SUMS.txt`. The in-app updater (`updater.rs`) only downloads installers from this repo's release URLs and checks them against `SHA256SUMS.txt` when the release has one, so keep that asset in every release.

@@ -138,7 +138,7 @@ pub(super) async fn models(bin: &PathBuf, cwd: &PathBuf) -> Option<SessionSelect
     loop {
         let request = match id {
             0 => {
-                json!({"id":0,"method":"initialize","params":{"clientInfo":{"name":"mcpbrowser","version":env!("CARGO_PKG_VERSION")}}})
+                json!({"id":0,"method":"initialize","params":{"clientInfo":{"name":"ternlet","version":env!("CARGO_PKG_VERSION")}}})
             }
             1 => {
                 input

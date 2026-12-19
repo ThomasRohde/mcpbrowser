@@ -1,4 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect x="1" y="1" width="30" height="30" rx="8" fill="#3454d6"/>
-  <path d="M7 8h13v5h-8v11H7Z" fill="#fff"/><path d="M14 15h6v-5l5 4v10H14Z" fill="#bcebe5"/>
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 480 480' width='480' height='480'>
+  <title>Ternlet</title>
+  <rect width='480' height='480' rx='106' fill='#FBF5EA'/>
+  <path fill='#ED3419' d='M48 324 Q141 336 196 318 Q170 344 155 367 Q177 361 217 362 C154 366 87 402 39 427 L148 350 Z'/>
+  <path fill='#ED3419' d='M385 246 L447 267 Q407 266 377 270 Q374 263 365 260 Q381 258 385 246 Z'/>
+  <path fill='#111115' d='M63 47 C112 103 184 141 222 173 C260 205 250 231 280 269 Q237 285 196 319 C193 258 92 238 63 47 Z'/>
+  <path fill='#111115' d='M213 362 C327 361 329 297 369 273 C339 298 349 376 213 362 Z'/>
+  <path fill='#111115' d='M271 264 C309 207 368 218 386 247 Q374 269 341 255 Q319 242 271 264 Z'/>
+  <circle cx='355' cy='243' r='6' fill='#FBF5EA'/>
 </svg>

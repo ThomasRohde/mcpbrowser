@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>Continue in mcpbrowser</title>
+    <title>Continue in Ternlet</title>
     <style>
       :root {
         color-scheme: light dark;
@@ -12,8 +12,8 @@
         --border: #dce2ec;
         --text: #111827;
         --muted: #5b6475;
-        --accent: #2563eb;
-        --accent-hover: #1d4ed8;
+        --accent: #b82414;
+        --accent-hover: #921d12;
         --secondary: #eef2f8;
         --secondary-hover: #e2e8f2;
         --ok: #15803d;
@@ -28,8 +28,8 @@
           --border: #2a3040;
           --text: #edf0f7;
           --muted: #9aa3b2;
-          --accent: #3b82f6;
-          --accent-hover: #2563eb;
+          --accent: #ca3220;
+          --accent-hover: #b82414;
           --secondary: #222836;
           --secondary-hover: #2d3548;
           --ok: #22c55e;
@@ -59,8 +59,8 @@
         gap: 8px;
       }
       .brand img {
-        width: 20px;
-        height: 20px;
+        width: 26px;
+        height: 26px;
         border-radius: 5px;
       }
       h1 {
@@ -159,21 +159,21 @@
     <div class="header">
       <div class="brand">
         <img src="icon.png" alt="" />
-        <h1>Continue in mcpbrowser</h1>
+        <h1>Continue in Ternlet</h1>
       </div>
       <span id="conn-pill" class="pill">Checking...</span>
     </div>
-    <p class="sub">Transfers live Edge cookies (including HttpOnly &amp; Edge v20 sessions) directly into mcpbrowser.</p>
+    <p class="sub">Transfers live Edge cookies (including HttpOnly &amp; Edge v20 sessions) directly into Ternlet.</p>
 
     <div class="card">
-      <label for="handoff-token">Pairing Token (saved once from mcpbrowser Settings)</label>
-      <input id="handoff-token" type="password" placeholder="Paste pairing token from mcpbrowser" />
-      <label for="handoff-url">mcpbrowser Local Server</label>
+      <label for="handoff-token">Pairing Token (saved once from Ternlet Settings)</label>
+      <input id="handoff-token" type="password" placeholder="Paste pairing token from Ternlet" />
+      <label for="handoff-url">Ternlet Local Server</label>
       <input id="handoff-url" type="text" value="http://127.0.0.1:47891" />
     </div>
 
-    <button id="sync-all-btn" class="primary">Sync ALL Edge Logins to mcpbrowser</button>
-    <button id="send-tab-btn" class="secondary">Continue Current Tab in mcpbrowser</button>
+    <button id="sync-all-btn" class="primary">Sync ALL Edge Logins to Ternlet</button>
+    <button id="send-tab-btn" class="secondary">Continue Current Tab in Ternlet</button>
 
     <div class="card" style="margin-top: 10px; margin-bottom: 0;">
       <div id="tab-title" class="tab-info">Loading active tab...</div>

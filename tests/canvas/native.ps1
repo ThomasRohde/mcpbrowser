@@ -1,6 +1,6 @@
 # Windows integration test. Isolate storage, host permissions and last session.
 param(
-    [string] $Exe = (Join-Path $env:LOCALAPPDATA 'Programs\mcpbrowser\mcpbrowser.exe'),
+    [string] $Exe = (Join-Path $env:LOCALAPPDATA 'Programs\Ternlet\ternlet.exe'),
     [switch] $KeepOpen,
     [switch] $Journey
 )
@@ -8,11 +8,11 @@ $ErrorActionPreference = 'Stop'
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 $origin = 'http://127.0.0.1:4178'
 $url = "$origin/canvas/"
-if ((Invoke-WebRequest -UseBasicParsing -Uri $url).Content -notmatch 'WebMCP Canvas') {
+if ((Invoke-WebRequest -UseBasicParsing -Uri $url).Content -notmatch 'Ternlet Canvas') {
     throw 'Start the Canvas preview on port 4178 first.'
 }
 $out = Join-Path $PSScriptRoot "output\native-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
-$profile = Join-Path $out 'mcpbrowser\Profiles\Default'
+$profile = Join-Path $out 'Ternlet\Profiles\Default'
 New-Item -ItemType Directory -Force $profile | Out-Null
 @{
     edgeImportDismissed = $true

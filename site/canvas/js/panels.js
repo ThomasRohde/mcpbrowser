@@ -190,7 +190,7 @@ function agent(ui) {
   };
   return el("div",{},
     label(on ? ui.tools.length + " tools registered" : "No WebMCP host detected"),
-    hint(on ? "This browser exposes page tools. Use the host’s chat to ask about your selection or notes." : "You can edit everything here. Use MCP Browser or a compatible host for agent actions."),
+    hint(on ? "This browser exposes page tools. Use the host’s chat to ask about your selection or notes." : "You can edit everything here. Use Ternlet or a compatible host for agent actions."),
     el("label",{class:"row"},check,"Review all agent edits"),
     hint("Applies to this tab. Deletions always need review. Opening or creating a canvas can change your view."),
     entry(label("Try it"),el("p",{text:"Select a chart point, then ask your agent to explain it and propose a caption."})),

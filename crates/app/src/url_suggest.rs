@@ -242,8 +242,8 @@ mod tests {
     fn completes_host_first_then_full_url() {
         let now = Utc::now();
         let entries = vec![entry(
-            "https://github.com/ThomasRohde/mcpbrowser",
-            "mcpbrowser",
+            "https://github.com/ThomasRohde/ternlet",
+            "Ternlet",
             5,
             1,
             now,
@@ -255,8 +255,8 @@ mod tests {
 
         let p = predict(&entries, "github.com/T", now, 8);
         let inline = p.inline.unwrap();
-        assert_eq!(inline.text, "github.com/ThomasRohde/mcpbrowser");
-        assert_eq!(inline.url, "https://github.com/ThomasRohde/mcpbrowser");
+        assert_eq!(inline.text, "github.com/ThomasRohde/ternlet");
+        assert_eq!(inline.url, "https://github.com/ThomasRohde/ternlet");
     }
 
     #[test]

@@ -44,7 +44,7 @@ button svg { flex:none; }
 }
 .row { flex-wrap:wrap; }
 #top { height:58px; flex:none; padding:0 15px; border-bottom:1px solid var(--ui-line); z-index:6; }
-#top .brand { font-size:17px; font-weight:680; letter-spacing:-.04em; gap:8px; padding-left:3px; }
+#top .brand { font-size:16px; white-space:nowrap; font-weight:680; letter-spacing:-.04em; gap:8px; padding-left:3px; }
 #title { width:min(30vw,340px); field-sizing:content; max-width:32vw; min-width:40px; font-size:15px; padding:6px 8px;
   font-weight:580; background:transparent; border-radius:6px; border:none; text-overflow:ellipsis; }
 @supports (field-sizing:content) { #title { width:auto; } }

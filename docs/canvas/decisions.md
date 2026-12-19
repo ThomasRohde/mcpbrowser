@@ -1,8 +1,8 @@
-# WebMCP Canvas • design record
+# Ternlet Canvas • design record
 
 ## Starting point
 
-[PR 23](https://github.com/ThomasRohde/mcpbrowser/pull/23) landed as 6375c03. Its final commits serialize snapshots, restore, create and delete. The Pages site is plain ES modules. The original deployment registered 27 tools in ChatGPT's built-in browser. A six-block report rendered from a batch, and reverting a headline edit preserved a later change to its eyebrow. The old editor has no way to add or edit those blocks by hand. Its cross-tab write retry can apply an old intent to changed data.
+[PR 23](https://github.com/ThomasRohde/ternlet/pull/23) landed as 6375c03. Its final commits serialize snapshots, restore, create and delete. The Pages site is plain ES modules. The original deployment registered 27 tools in ChatGPT's built-in browser. A six-block report rendered from a batch, and reverting a headline edit preserved a later change to its eyebrow. The old editor has no way to add or edit those blocks by hand. Its cross-tab write retry can apply an old intent to changed data.
 
 ## One thing to work on together
 
