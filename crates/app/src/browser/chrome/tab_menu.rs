@@ -13,12 +13,7 @@ impl BrowserApp {
             return;
         };
         let strip = &self.tab_strip_scroll;
-        let x = strip
-            .bounds_for_item(index)
-            .map(|b| b.left() + strip.offset().x + px(10.))
-            .unwrap_or_else(|| strip.bounds().left())
-            .max(strip.bounds().left())
-            .min(strip.bounds().right());
+        let x = self.chrome.strip.tab_left(strip, index) + px(10.);
         self.tab_menu(self.active_tab_id, point(x, px(31.)), window, cx);
     }
 

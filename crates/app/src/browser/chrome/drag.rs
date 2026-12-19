@@ -52,6 +52,7 @@ pub(super) struct Layout {
     address: Option<Rect>,
     bar: Option<Rect>,
     strip: ScrollHandle,
+    tab_area: Option<Rect>,
     reserved: Vec<reqwest::Url>,
     blocked: bool,
 }
@@ -70,10 +71,9 @@ impl Layout {
         if self.bar.is_some_and(|b| b.contains(&pos)) {
             return Some(Zone::Bar);
         }
-        let mut strip = self.strip.bounds();
-        // Include the adjacent new-tab button.
-        strip.size.width += px(33.);
-        strip.contains(&pos).then_some(Zone::Strip)
+        self.tab_area
+            .is_some_and(|b| b.contains(&pos))
+            .then_some(Zone::Strip)
     }
     fn permits(&self, data: &Transfer) -> bool {
         match data {
@@ -172,7 +172,7 @@ impl DragState {
                 match zone {
                     Zone::Bar => l.bar = Some(bounds),
                     Zone::Address => l.address = Some(bounds),
-                    Zone::Strip => {}
+                    Zone::Strip => l.tab_area = Some(bounds),
                 }
             },
             |_, _, _, _| {},
@@ -294,24 +294,37 @@ impl BrowserApp {
                 } else {
                     false
                 };
-                let mut slot = (0..count)
-                    .find(|&i| {
-                        strip
-                            .bounds_for_item(i)
-                            .is_some_and(|r| r.center().x + dx > pos.x)
-                    })
-                    .unwrap_or(count);
-                slot = if pinned {
-                    slot.min(pins)
+                let fixed = self.chrome.strip.fixed();
+                let (slot, x) = if pinned && fixed > 0 {
+                    self.chrome.strip.pin_slot(strip, pos.x)
                 } else {
-                    slot.max(pins)
+                    let moving = count.checked_sub(fixed)?;
+                    let first = if pos.x < b.left() {
+                        fixed
+                    } else {
+                        fixed
+                            + (0..moving)
+                                .find(|&i| {
+                                    strip
+                                        .bounds_for_item(i)
+                                        .is_some_and(|r| r.center().x + dx > pos.x)
+                                })
+                                .unwrap_or(moving)
+                    };
+                    let slot = if pinned {
+                        first.min(pins)
+                    } else if pos.x >= b.right() + px(20.) {
+                        count
+                    } else {
+                        first.max(pins)
+                    };
+                    let x = if slot < count {
+                        strip.bounds_for_item(slot.checked_sub(fixed)?)?.left() + dx
+                    } else {
+                        strip.bounds_for_item(moving.checked_sub(1)?)?.right() + dx
+                    };
+                    (slot, x.max(b.left()).min(b.right() - px(2.)))
                 };
-                let x = if slot < count {
-                    strip.bounds_for_item(slot)?.left() + dx
-                } else {
-                    strip.bounds_for_item(count.checked_sub(1)?)?.right() + dx
-                };
-                let x = x.max(b.left()).min(b.right() - px(2.));
                 (
                     slot,
                     Bounds::new(
@@ -441,7 +454,9 @@ impl BrowserApp {
         }
         let marker = self.internal_marker(pos, &payload);
         self.show_marker(marker, cx);
-        if matches!(payload, Payload::Tab(_)) && self.scroll_direction(pos) != 0. {
+        let fixed_pin = matches!(&payload,Payload::Tab(id)
+            if self.tabs.iter().take(self.chrome.strip.fixed()).any(|t|t.id==*id));
+        if !fixed_pin && self.scroll_direction(pos) != 0. {
             if self.chrome.drag.edge.is_none() {
                 self.chrome.drag.edge = Some(cx.spawn_in(window, async move |this, cx| {
                     loop {

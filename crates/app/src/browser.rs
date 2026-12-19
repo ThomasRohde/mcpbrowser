@@ -3627,6 +3627,7 @@ impl BrowserApp {
         self.leave_tab_context(tab_is_inprivate(&self.tabs, tab_id) == Some(true), window, cx);
         self.save_runner_draft(window, cx);
         self.active_tab_id = tab_id;
+        self.mark_tab_seen(tab_id);
         if let Some(tab) = self.active_tab().cloned() {
             if !tab.is_new_tab() {
                 if let Some(host) = &self.webview_host {
@@ -6417,6 +6418,7 @@ impl BrowserApp {
             }
             AgentEvent::TurnCompleted { .. } => {
                 self.canvas.end_task("Completed");
+                self.agent_finished_on_tab();
                 self.release_task(cx);
                 interrupt_pending_cards(&mut self.chat_entries);
                 self.agent_permissions.clear();

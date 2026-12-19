@@ -1,5 +1,5 @@
-//! The strip owns geometry, never page ownership. Its children are *only*
-//! the tabs, so the scroll handle is also the insertion hit map.
+//! The strip owns geometry, never page ownership. The scroll view includes only
+//! the tabs that move. The fixed pins and the scroll view share one insertion map.
 use super::*;
 use gpui_kit::component::spinner::Spinner;
 
@@ -15,6 +15,9 @@ pub(super) struct Strip {
     available: f32,
     // Preserve the next close target under the pointer until it leaves.
     hold_width: Option<f32>,
+    frozen: usize,
+    step: f32,
+    completed: Option<TabId>,
 }
 
 #[derive(Debug)]
@@ -22,23 +25,79 @@ struct Layout {
     normal: f32,
     width: f32,
     scroll: bool,
+    frozen: usize,
+}
+impl Layout {
+    fn moving_width(&self) -> f32 {
+        self.width - self.frozen as f32 * (PIN + GAP)
+    }
 }
 fn fit(available: f32, count: usize, pins: usize, hold: Option<f32>) -> Layout {
     let ordinary = count.saturating_sub(pins);
     let room = (available - PLUS).max(MIN);
     let fixed = pins as f32 * PIN + count.saturating_sub(1) as f32 * GAP;
     let adaptive = ((room - fixed) / ordinary.max(1) as f32).clamp(MIN, MAX);
-    let normal = hold.unwrap_or(MAX).min(adaptive);
+    let mut normal = hold.unwrap_or(MAX).min(adaptive);
     let total = fixed + normal * ordinary as f32;
     let scroll = total > room + 0.1;
+    let width = if scroll { room - 2. * STEP } else { total };
+    let remaining = width - pins as f32 * (PIN + GAP);
+    // Keep a useful set of pinned tabs in place. If pins themselves would
+    // crowd out the scrolling lane, let all tabs move as one strip instead.
+    let frozen = if scroll && remaining >= 2. * MIN + GAP {
+        pins
+    } else {
+        0
+    };
+    if scroll && pins == frozen && hold.is_none() {
+        let fit = ((remaining + GAP) / (MIN + GAP)).floor().max(1.);
+        normal = ((remaining + GAP) / fit - GAP).min(MAX);
+    }
     Layout {
         normal,
-        width: if scroll { room - 2. * STEP } else { total },
+        width,
         scroll,
+        frozen,
+    }
+}
+impl Strip {
+    pub(super) fn fixed(&self) -> usize {
+        self.frozen
+    }
+    pub(super) fn pin_slot(&self, scroll: &ScrollHandle, x: Pixels) -> (usize, Pixels) {
+        let first = scroll.bounds().left() - px(STEP + self.frozen as f32 * (PIN + GAP));
+        let index =
+            ((f32::from(x - first) / (PIN + GAP)).round().max(0.) as usize).min(self.frozen);
+        (index, first + px(index as f32 * (PIN + GAP)))
+    }
+    pub(super) fn tab_left(&self, scroll: &ScrollHandle, index: usize) -> Pixels {
+        if index < self.frozen {
+            return scroll.bounds().left() - px(STEP + (self.frozen - index) as f32 * (PIN + GAP));
+        }
+        scroll
+            .bounds_for_item(index - self.frozen)
+            .map(|b| b.left() + scroll.offset().x)
+            .unwrap_or_else(|| scroll.bounds().left())
+            .max(scroll.bounds().left())
+            .min(scroll.bounds().right())
     }
 }
 
 impl BrowserApp {
+    pub(in crate::browser) fn agent_finished_on_tab(&mut self) {
+        self.chrome.strip.completed = self
+            .agent_task
+            .as_ref()
+            .and_then(AgentTask::id)
+            .filter(|&id| id != self.active_tab_id);
+    }
+
+    pub(in crate::browser) fn mark_tab_seen(&mut self, id: TabId) {
+        if self.chrome.strip.completed == Some(id) {
+            self.chrome.strip.completed = None;
+        }
+    }
+
     pub(super) fn tab_activity(&self, tab: &TabState) -> Option<&'static str> {
         if tab.pending_hitl.is_some()
             || self.pending_approvals.iter().any(|a| a.tab_id == tab.id)
@@ -51,6 +110,9 @@ impl BrowserApp {
             Some("Approval needed")
         } else if self.working_on(tab.id) || tab.in_flight_call_id.is_some() {
             Some("Agent working")
+        } else if self.chrome.strip.completed == Some(tab.id) && self.last_work_tab == Some(tab.id)
+        {
+            Some("Agent finished")
         } else if self.last_work_tab == Some(tab.id) {
             Some("Agent conversation")
         } else {
@@ -148,6 +210,10 @@ impl BrowserApp {
     pub(super) fn tab_domain(&self, url: &str) -> String {
         if url == NEW_TAB_URL {
             "New tab".into()
+        } else if playground_server::persistent_url(url, &self.playground_url)
+            == playground_server::PLAYGROUND_ALIAS
+        {
+            "WebMCP Playground".into()
         } else if favorites::is_favorites_url(url, &self.favorites_base_url) {
             "Favorites".into()
         } else if webview_host::canvas::is_canvas(url) {
@@ -305,9 +371,13 @@ impl BrowserApp {
             .when(pinned, |d| d.justify_center())
             .when(!pinned, |d| d.pl(px(9.)).pr(px(4.)))
             .when(active, |d| {
-                d.bg(theme.popover)
-                    .shadow_sm()
-                    .font_weight(FontWeight::MEDIUM)
+                d.bg(if self.settings.dark_mode {
+                    theme.foreground.opacity(0.135)
+                } else {
+                    theme.popover
+                })
+                .shadow_sm()
+                .font_weight(FontWeight::MEDIUM)
             })
             .when(!active, |d| {
                 d.when(pinned, |d| d.bg(theme.foreground.opacity(0.055)))
@@ -354,38 +424,39 @@ impl BrowserApp {
                         d.child(
                             div()
                                 .absolute()
-                                .right(px(-5.))
-                                .top(px(-3.))
+                                .right(px(-7.))
+                                .top(px(-1.))
                                 .rounded_full()
+                                .size(px(10.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .bg(theme.background)
                                 .child(
                                     Icon::new(IconName::Pin)
-                                        .size(px(9.))
+                                        .size(px(8.))
                                         .text_color(theme.foreground),
                                 ),
                         )
                     })
                     .when_some(activity, |d, note| {
-                        d.when(
-                            note != "Agent conversation" || self.unseen_agent_completion,
-                            |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .bottom(px(-1.))
-                                        .right(px(-3.))
-                                        .size(px(8.))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(theme.background)
-                                        .bg(match note {
-                                            "Approval needed" => theme.warning,
-                                            "Agent working" => theme.primary,
-                                            _ => theme.success,
-                                        }),
-                                )
-                            },
-                        )
+                        d.when(note != "Agent conversation", |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(-1.))
+                                    .right(px(-3.))
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(theme.background)
+                                    .bg(match note {
+                                        "Approval needed" => theme.warning,
+                                        "Agent working" => theme.primary,
+                                        _ => theme.success,
+                                    }),
+                            )
+                        })
                     }),
             )
             .when(!pinned, |d| {
@@ -454,9 +525,12 @@ impl BrowserApp {
                     .icon(icon)
                     .tooltip(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let step =
-                            (f32::from(this.tab_strip_scroll.bounds().size.width) * 0.72).max(MIN);
-                        this.step_tabs(sign * step, cx);
+                        let step = this.chrome.strip.step.max(PIN + GAP);
+                        let page =
+                            (f32::from(this.tab_strip_scroll.bounds().size.width) / step).round();
+                        let x = f32::from(this.tab_strip_scroll.offset().x);
+                        let next = ((x / step).round() + sign * (page - 1.).max(1.)) * step;
+                        this.step_tabs(next - x, cx);
                     })),
             )
             .into_any_element()
@@ -489,6 +563,8 @@ impl BrowserApp {
             pins,
             self.chrome.strip.hold_width,
         );
+        self.chrome.strip.frozen = layout.frozen;
+        self.chrome.strip.step = layout.normal + GAP;
         // Reveal only on a real selection/order/geometry change. A streaming
         // agent or animated spinner must never undo a manual scroll.
         if let Some(index) = self
@@ -496,12 +572,14 @@ impl BrowserApp {
             .iter()
             .position(|tab| tab.id == self.active_tab_id)
         {
-            let state = (index, self.tabs.len(), px(layout.width));
+            let state = (index, self.tabs.len(), px(layout.moving_width()));
             if self.last_tab_layout != Some(state) {
                 if self.chrome.strip.hold_width.is_none()
                     || self.last_tab_layout.is_none_or(|old| old.0 != index)
                 {
-                    self.tab_strip_scroll.scroll_to_item(index);
+                    if let Some(item) = index.checked_sub(layout.frozen) {
+                        self.tab_strip_scroll.scroll_to_item(item);
+                    }
                 }
                 self.last_tab_layout = Some(state);
             }
@@ -511,7 +589,7 @@ impl BrowserApp {
             .role(Role::TabList)
             .aria_label("Browser tabs")
             .flex_none()
-            .w(px(layout.width))
+            .w(px(layout.moving_width()))
             .overflow_x_scroll()
             .track_scroll(&self.tab_strip_scroll)
             .occlude()
@@ -531,16 +609,22 @@ impl BrowserApp {
             .flex()
             .items_center()
             .gap(px(GAP))
-            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
-                self.strip_tab(
-                    tab,
-                    layout.normal,
-                    self.tabs
-                        .get(i + 1)
-                        .is_some_and(|next| next.id != self.active_tab_id),
-                    cx,
-                )
-            }));
+            .children(
+                self.tabs
+                    .iter()
+                    .enumerate()
+                    .skip(layout.frozen)
+                    .map(|(i, tab)| {
+                        self.strip_tab(
+                            tab,
+                            layout.normal,
+                            self.tabs
+                                .get(i + 1)
+                                .is_some_and(|next| next.id != self.active_tab_id),
+                            cx,
+                        )
+                    }),
+            );
         // Measure the slot after layout. The strip can't contribute an
         // intrinsic width to the titlebar or crowd out the caption buttons.
         let weak = cx.weak_entity();
@@ -574,6 +658,27 @@ impl BrowserApp {
                     .flex()
                     .items_center()
                     .overflow_hidden()
+                    .child(self.chrome.drag.measure(drag::Zone::Strip))
+                    .when(layout.frozen > 0, |d| {
+                        d.child(
+                            div()
+                                .id("pinned-tabs")
+                                .role(Role::TabList)
+                                .aria_label("Pinned tabs")
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(GAP))
+                                .pr(px(GAP))
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .children(
+                                    self.tabs[..layout.frozen]
+                                        .iter()
+                                        .map(|tab| self.strip_tab(tab, layout.normal, false, cx)),
+                                ),
+                        )
+                    })
                     .when(layout.scroll, |d| d.child(self.scroll_button(true, cx)))
                     .child(tabs)
                     .when(layout.scroll, |d| d.child(self.scroll_button(false, cx)))
@@ -674,7 +779,16 @@ impl BrowserApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX, MIN, PLUS, STEP, fit};
+    use super::{GAP, MAX, MIN, PLUS, STEP, fit};
+    #[test]
+    fn small_pin_group_stays_fixed_with_a_whole_number_of_tabs() {
+        let mixed = fit(900., 30, 3, None);
+        assert_eq!(mixed.frozen, 3);
+        let visible = (mixed.moving_width() + GAP) / (mixed.normal + GAP);
+        assert!((visible - visible.round()).abs() < 0.001);
+        assert!(mixed.normal >= MIN);
+        assert_eq!(fit(500., 30, 10, None).frozen, 0);
+    }
     #[test]
     fn small_groups_fit_without_stretching_or_squeezing() {
         let one = fit(1140., 1, 0, None);
@@ -693,7 +807,7 @@ mod tests {
         for (n, pins) in [(10, 2), (30, 0), (50, 47), (50, 50)] {
             let layout = fit(500., n, pins, None);
             assert!(layout.scroll);
-            assert_eq!(layout.normal, MIN);
+            assert!((MIN..=MAX).contains(&layout.normal));
             assert_eq!(layout.width + PLUS + STEP * 2., 500.);
         }
     }
