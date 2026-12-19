@@ -6,6 +6,10 @@
 //! executor.
 
 pub mod canvas;
+#[cfg(windows)]
+pub mod closing;
+#[cfg(windows)]
+mod links;
 pub mod security;
 #[cfg(windows)]
 mod viewport;
@@ -42,6 +46,8 @@ pub enum BrowserShortcut {
     CloseTab,
     NextTab,
     PrevTab,
+    SearchTabs,
+    TabContext,
     SelectTab(usize),
     Back,
     Forward,
@@ -224,6 +230,7 @@ pub enum HostEvent {
         zoom_factor: f64,
     },
     DownloadUpdated {
+        tab_id: TabId,
         id: String,
         filename: String,
         path: String,
@@ -243,6 +250,7 @@ pub enum HostEvent {
     NewWindowRequested {
         source_tab_id: TabId,
         url: String,
+        background: bool,
     },
     CanvasGesture {
         tab_id: TabId,
@@ -270,6 +278,7 @@ pub enum HostEvent {
     },
     /// The native WebView2 child took keyboard focus from the browser controls.
     WebViewFocused,
+    CloseDialog(TabId),
     AcceleratorShortcut(BrowserShortcut),
     /// A WebView2 process for this tab failed (crash, hang, or GPU reset).
     ProcessFailed {
@@ -331,7 +340,7 @@ mod win {
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, SetFocus, VK_CONTROL, VK_F5, VK_F12, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT,
-        VK_TAB,
+        VK_F10, VK_NEXT, VK_PRIOR, VK_TAB,
     };
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
@@ -676,18 +685,58 @@ mod win {
             })
         }
 
+        // Otherwise hiding a focused WebView can leave Win32 focus on its
+        // non-interactive clipping parent. Do this before hiding the HWND
+        // and without borrowing HostInner across a synchronous focus change.
+        fn release_plane_focus(&self, companion: bool) -> bool {
+            use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+            use windows::Win32::UI::WindowsAndMessaging::IsChild;
+            let (parent, plane) = {
+                let inner = self.inner.borrow();
+                let viewport = if companion { &inner.companion_plane } else { &inner.page_plane };
+                (inner.parent_hwnd, viewport.hwnd)
+            };
+            unsafe {
+                let focus = GetFocus();
+                if focus == plane || (!focus.is_invalid() && IsChild(plane, focus).as_bool()) {
+                    let _ = SetFocus(Some(parent));
+                    return true;
+                }
+            }
+            false
+        }
+
         /// Switch the visible WebView2 controller to `tab_id`.
         pub fn set_active_tab(&self, tab_id: TabId) {
+            let switching = self.inner.borrow().active_tab != Some(tab_id);
+            let transfer_focus = switching && self.release_plane_focus(false);
             let mut guard = self.inner.borrow_mut();
-            guard.active_tab = Some(tab_id);
+            let previous = guard.active_tab.replace(tab_id);
             guard.arrange_planes();
-            for &id in guard.tabs.keys() {
+            if let Some(id) = previous.filter(|id| *id != tab_id) {
                 guard.layout_tab(id);
             }
+            guard.layout_tab(tab_id);
+            drop(guard);
+            if transfer_focus { self.focus_page(tab_id); }
+        }
+
+        /// Install one-shot listeners only for a user-initiated close.
+        pub fn request_page_close(&self, id: TabId) -> Option<closing::CloseRequest> {
+            let (view, tx) = {
+                let inner = self.inner.borrow();
+                (inner.tabs.get(&id)?.webview.clone(), inner.event_tx.clone())
+            };
+            closing::CloseRequest::new(view, move || {
+                let _ = tx.send(HostEvent::CloseDialog(id));
+            }).ok()
         }
 
         /// Close and destroy the WebView2 controller for `tab_id`.
         pub fn close_tab(&self, tab_id: TabId) {
+            if tab_id == TabId(0) || self.inner.borrow().active_tab == Some(tab_id) {
+                self.release_plane_focus(tab_id == TabId(0));
+            }
             let mut guard = self.inner.borrow_mut();
             guard.pending_tabs.retain(|t| t.tab_id != tab_id);
             let tab = guard.tabs.remove(&tab_id);
@@ -707,6 +756,9 @@ mod win {
         /// Controller zero is reserved for the companion. It is never a tab
         /// in the workspace or an addressable target on either MCP channel.
         pub fn set_companion_bounds(&self, bounds: Option<PhysicalRect>) {
+            if bounds.is_none() && self.inner.borrow().companion_bounds.is_some() {
+                self.release_plane_focus(true);
+            }
             let mut state = self.inner.borrow_mut();
             if state.companion_bounds != bounds {
                 state.companion_bounds = bounds;
@@ -773,13 +825,16 @@ mod win {
 
         /// Temporarily hide/show the active WebView2 controller (e.g., if a modal opens).
         pub fn set_viewport_visible(&self, visible: bool) {
+            if !visible && self.inner.borrow().viewport_visible {
+                self.release_plane_focus(false);
+            }
             let mut guard = self.inner.borrow_mut();
             if guard.viewport_visible == visible {
                 return;
             }
             guard.viewport_visible = visible;
             guard.arrange_planes();
-            for &id in guard.tabs.keys() {
+            if let Some(id) = guard.active_tab {
                 guard.layout_tab(id);
             }
         }
@@ -1125,11 +1180,13 @@ mod win {
 
         pub fn focus_page(&self, id: TabId) {
             use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
-            let inner = self.inner.borrow();
-            if inner.active_tab == Some(id) {
-                if let Some(tab) = inner.tabs.get(&id) {
-                    let _ = unsafe { tab.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
-                }
+            let controller = {
+                let inner = self.inner.borrow();
+                if inner.active_tab != Some(id) || !inner.viewport_visible { return; }
+                inner.tabs.get(&id).map(|t| t.controller.clone())
+            };
+            if let Some(controller) = controller {
+                let _ = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
             }
         }
 
@@ -1270,7 +1327,7 @@ mod win {
                 enable_legacy_navigator_compat: config.enable_legacy_navigator_compat,
                 enable_declarative_forms: config.enable_declarative_forms,
             };
-            let script = HSTRING::from(webmcp_bridge_js::build_init_script(&config).as_str());
+            let script = HSTRING::from(links::init_script(&config).as_str());
             let tabs: Vec<_> = {
                 let mut guard = self.inner.borrow_mut();
                 guard.config = config;
@@ -1420,7 +1477,7 @@ mod win {
                 inner_cb.borrow().arrange_planes();
                 if tab_id == TabId(0) { inner_cb.borrow().layout_tab(tab_id); }
                 // Inject the WebMCP JS bridge BEFORE navigating to the initial URL.
-                let init_script = webmcp_bridge_js::build_init_script(&config);
+                let init_script = links::init_script(&config);
                 let init_script_h = HSTRING::from(init_script.as_str());
                 let webview_for_nav = webview.clone();
                 let inner_for_nav = inner_cb.clone();
@@ -1725,6 +1782,8 @@ mod win {
                         | BrowserShortcut::FocusUrlBar
                         | BrowserShortcut::AddFavorite
                         | BrowserShortcut::FocusFavorites
+                        | BrowserShortcut::SearchTabs
+                        | BrowserShortcut::TabContext
                         | BrowserShortcut::ManageFavorites
                         | BrowserShortcut::FindInPage
                         | BrowserShortcut::Downloads
@@ -1826,6 +1885,10 @@ mod win {
                 return Some(BrowserShortcut::SelectTab((vkey - b'1' as u32) as usize));
             }
             match (vkey, shift) {
+                (k, false) if k == VK_NEXT.0 as u32 => return Some(BrowserShortcut::NextTab),
+                (k, false) if k == VK_PRIOR.0 as u32 => return Some(BrowserShortcut::PrevTab),
+                (k, true) if k == VK_F10.0 as u32 => return Some(BrowserShortcut::TabContext),
+                (k, true) if k == b'A' as u32 => return Some(BrowserShortcut::SearchTabs),
                 (k, false) if k == b'D' as u32 => return Some(BrowserShortcut::AddFavorite),
                 (k, true) if k == b'O' as u32 => return Some(BrowserShortcut::ManageFavorites),
                 (k, false) if k == b'K' as u32 => return Some(BrowserShortcut::CommandPalette),
@@ -1876,8 +1939,10 @@ mod win {
         let tx = inner.borrow().event_tx.clone();
 
         // 1. WebMessageReceived (JS Bridge -> Rust)
+        let link = Rc::new(RefCell::new(links::Gesture::default()));
         {
             let tx = tx.clone();
+            let link = link.clone();
             let handler = WebMessageReceivedEventHandler::create(Box::new(move |_wv, args| {
                 let Some(args) = args else {
                     return Ok(());
@@ -1885,6 +1950,9 @@ mod win {
                 let mut raw = PWSTR::null();
                 if unsafe { args.WebMessageAsJson(&mut raw) }.is_ok() {
                     let json = take_pwstr(raw);
+                    if json.starts_with('"') && link.borrow_mut().observe(&json) {
+                        return Ok(());
+                    }
                     match serde_json::from_str::<BridgeToHostMessage>(&json) {
                         Ok(BridgeToHostMessage::InternalRequest {
                             request_id,
@@ -1935,7 +2003,9 @@ mod win {
             let latest = latest_navigation.clone();
             let published = published.clone();
             let observer = security.clone();
+            let link = link.clone();
             let handler = NavigationStartingEventHandler::create(Box::new(move |wv, args| {
+                link.borrow_mut().clear();
                 if let Some(args) = args {
                     let mut id = 0;
                     latest.set(unsafe { args.NavigationId(&mut id) }.ok().map(|_| id));
@@ -2121,9 +2191,15 @@ mod win {
                             }
                             return Ok(());
                         }
+                        let mut initiated = windows_core::BOOL::from(false);
+                        let _ = unsafe { args.IsUserInitiated(&mut initiated) };
+                        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                        let background = link.borrow_mut().background(initiated.as_bool(), &url, ctrl, shift);
                         let _ = tx.send(HostEvent::NewWindowRequested {
                             source_tab_id: tab_id,
                             url,
+                            background,
                         });
                     }
                 }
@@ -2265,6 +2341,7 @@ mod win {
                     let mut total = 0i64;
                     let _ = unsafe { op.TotalBytesToReceive(&mut total) };
                     let _ = tx.send(HostEvent::DownloadUpdated {
+                        tab_id,
                         id: dl_id.clone(),
                         filename: filename.clone(),
                         path: path.clone(),
@@ -2287,6 +2364,7 @@ mod win {
                                     let _ = unsafe { op.BytesReceived(&mut rec) };
                                     let _ = unsafe { op.TotalBytesToReceive(&mut tot) };
                                     let _ = tx_b.send(HostEvent::DownloadUpdated {
+                                        tab_id,
                                         id: id_b.clone(),
                                         filename: name_b.clone(),
                                         path: path_b.clone(),
@@ -2326,6 +2404,7 @@ mod win {
                                         DownloadState::InProgress
                                     };
                                     let _ = tx_s.send(HostEvent::DownloadUpdated {
+                                        tab_id,
                                         id: id_s.clone(),
                                         filename: name_s.clone(),
                                         path: path_s.clone(),
@@ -2723,6 +2802,18 @@ mod tests {
 
     #[test]
     fn shortcut_mapper_handles_browser_and_agent_keys() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F10, VK_NEXT, VK_PRIOR};
+        for (vk, shift, key) in [
+            (VK_NEXT.0 as u32, false, BrowserShortcut::NextTab),
+            (VK_PRIOR.0 as u32, false, BrowserShortcut::PrevTab),
+            (VK_F10.0 as u32, true, BrowserShortcut::TabContext),
+            (b'A' as u32, true, BrowserShortcut::SearchTabs),
+            (b'D' as u32, false, BrowserShortcut::AddFavorite),
+            (b'O' as u32, true, BrowserShortcut::ManageFavorites),
+        ] {
+            assert_eq!(win::map_virtual_key_to_shortcut(vk,true,shift,false), Some(key));
+            assert_eq!(win::map_virtual_key_to_shortcut(vk,true,shift,true), None);
+        }
         // On US keyboards a literal '+' requires Shift on the equals key.
         for shifted in [true, false] {
             assert_eq!(

@@ -117,6 +117,8 @@ gpui_kit::actions!(
         CloseTab,
         NextTab,
         PrevTab,
+        SearchTabs,
+        TabContext,
         SelectTab1,
         SelectTab2,
         SelectTab3,
@@ -156,6 +158,10 @@ pub fn bind_browser_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-t", ReopenClosedTab, None),
         KeyBinding::new("ctrl-w", CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-pagedown", NextTab, None),
+        KeyBinding::new("ctrl-pageup", PrevTab, None),
+        KeyBinding::new("ctrl-shift-a", SearchTabs, None),
+        KeyBinding::new("ctrl-shift-f10", TabContext, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
         KeyBinding::new("ctrl-1", SelectTab1, None),
         KeyBinding::new("ctrl-2", SelectTab2, None),
@@ -426,23 +432,29 @@ enum SettingsSection {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ClosedTab {
+    id: TabId,
+    position: usize,
     url: String,
     title: String,
     pinned: bool,
 }
 
-fn restore_tab_details(tabs: &mut [TabState], id: TabId, closed: ClosedTab) {
-    if let Some(tab) = tabs.iter_mut().find(|t| t.id == id) {
+fn restore_tab_details(tabs: &mut Vec<TabState>, id: TabId, closed: ClosedTab) {
+    if let Some(index) = tabs.iter().position(|t| t.id == id) {
+        let mut tab = tabs.remove(index);
         tab.pinned = closed.pinned;
         if !closed.title.trim().is_empty() {
             tab.title = closed.title;
         }
+        let pins = tabs.iter().take_while(|t| t.pinned).count();
+        let position = if tab.pinned {closed.position.min(pins)} else {closed.position.clamp(pins, tabs.len())};
+        tabs.insert(position, tab);
     }
-    tabs.sort_by_key(|t| !t.pinned);
 }
 
 #[derive(Debug, Clone)]
 struct DownloadItem {
+    tab_id: TabId,
     id: String,
     filename: String,
     path: String,
@@ -2636,7 +2648,7 @@ impl BrowserApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if reuse_search && self.active_tab().is_some_and(|t| t.is_new_tab() && !t.pinned) {
+        if reuse_search && self.active_tab().is_some_and(|t| t.is_new_tab() && !t.pinned && !t.is_inprivate) {
             self.navigate_active_to(&closed.url, window, cx);
         } else {
             self.open_new_tab(closed.url.clone(), window, cx);
@@ -2822,6 +2834,8 @@ impl BrowserApp {
                 self.reopen_closed_tab(window, cx);
             }
             BrowserShortcut::CloseTab => self.close_tab(active_id, window, cx),
+            BrowserShortcut::SearchTabs => self.search_tabs(window, cx),
+            BrowserShortcut::TabContext => self.active_tab_menu(window, cx),
             BrowserShortcut::NextTab => self.switch_tab_by_offset(1, window, cx),
             BrowserShortcut::PrevTab => self.switch_tab_by_offset(-1, window, cx),
             BrowserShortcut::SelectTab(idx) => self.select_tab_by_index(idx, window, cx),
@@ -2911,29 +2925,10 @@ impl BrowserApp {
         }
         // Keep pinned tabs ordered on the left while preserving relative order
         self.tabs.sort_by_key(|t| !t.pinned);
+        self.last_tab_layout = None;
         self.save_session();
+        self.sync_mcp_hub();
         cx.notify();
-    }
-
-    fn duplicate_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
-            self.open_tab(tab.url.clone(), tab.is_inprivate, window, cx);
-        }
-    }
-
-    fn close_other_tabs(&mut self, keep_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
-        let to_close: Vec<TabId> = self
-            .tabs
-            .iter()
-            .filter(|t| t.id != keep_id && !t.pinned)
-            .map(|t| t.id)
-            .collect();
-        for tid in to_close {
-            self.close_tab(tid, window, cx);
-        }
-        if self.active_tab_id != keep_id {
-            self.switch_tab(keep_id, window, cx);
-        }
     }
 
     fn adjust_zoom(&mut self, delta: Option<f64>, cx: &mut Context<Self>) {
@@ -3656,8 +3651,10 @@ impl BrowserApp {
         cx.notify();
     }
 
-    fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+    fn dispose_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.iter().any(|t| t.id == tab_id) { return; }
         self.interrupt_handoff(tab_id);
+        self.clear_hint(cx);
         if self.agent_task.as_ref().and_then(AgentTask::id) == Some(tab_id) {
             self.stop_agent_turn(window, cx);
             self.push_chat_entry(ChatEntry::Notice {
@@ -3679,11 +3676,13 @@ impl BrowserApp {
                 let old_id = tab.id;
                 if !tab.is_new_tab() && !tab.is_inprivate {
                     self.closed_tabs.push(ClosedTab {
+                        id: old_id,
+                        position: 0,
                         url: tab.url.clone(),
                         title: tab.title.clone(),
                         pinned: tab.pinned,
                     });
-                    if self.closed_tabs.len() > 25 {
+                    if self.closed_tabs.len() > 100 {
                         self.closed_tabs.remove(0);
                     }
                 }
@@ -3709,11 +3708,13 @@ impl BrowserApp {
             let removed = self.tabs.remove(pos);
             if !removed.is_new_tab() && !removed.is_inprivate {
                 self.closed_tabs.push(ClosedTab {
+                    id: tab_id,
+                    position: pos,
                     url: removed.url.clone(),
                     title: removed.title.clone(),
                     pinned: removed.pinned,
                 });
-                if self.closed_tabs.len() > 25 {
+                if self.closed_tabs.len() > 100 {
                     self.closed_tabs.remove(0);
                 }
             }
@@ -3727,7 +3728,7 @@ impl BrowserApp {
             let next_idx = idx.unwrap_or(0).min(self.tabs.len() - 1);
             let next_id = self.tabs[next_idx].id;
             self.switch_tab(next_id, window, cx);
-        } else {
+        } else if !self.defer_close_publish() {
             self.save_session();
             self.sync_mcp_hub();
             cx.notify();
@@ -6760,6 +6761,7 @@ impl BrowserApp {
                 }
             }
             HostEvent::DownloadUpdated {
+                tab_id,
                 id,
                 filename,
                 path,
@@ -6779,6 +6781,7 @@ impl BrowserApp {
                     self.downloads.insert(
                         0,
                         DownloadItem {
+                            tab_id,
                             id,
                             filename: filename.clone(),
                             path,
@@ -6835,8 +6838,15 @@ impl BrowserApp {
             HostEvent::NewWindowRequested {
                 source_tab_id,
                 url,
+                background,
             } => {
-                self.open_child_tab(source_tab_id, url, window, cx);
+                if background {
+                    if let Some(private) = tab_is_inprivate(&self.tabs, source_tab_id) {
+                        self.open_background(&url, private, cx);
+                    }
+                } else {
+                    self.open_child_tab(source_tab_id, url, window, cx);
+                }
                 return;
             }
             HostEvent::CdpResult {
@@ -6895,6 +6905,10 @@ impl BrowserApp {
                         );
                     }
                 }
+            }
+            HostEvent::CloseDialog(id) => {
+                self.reveal_close_dialog(id, window, cx);
+                return;
             }
             HostEvent::WebViewFocused => {
                 self.dismiss_panel(window, cx);
@@ -7464,102 +7478,6 @@ impl BrowserApp {
         .detach();
     }
 
-    fn open_tab_actions_menu(
-        &self,
-        click_pos: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let active_tab_id = self.active_tab_id;
-        let active_is_pinned = self.active_tab().is_some_and(|t| t.pinned);
-        let active_is_muted = self.active_tab().is_some_and(|t| t.is_muted);
-
-        let mut items = vec![
-            NativeMenuItem::Header("Active Tab".to_string()),
-            NativeMenuItem::Action {
-                id: 1,
-                label: if active_is_pinned {
-                    "Unpin Tab".to_string()
-                } else {
-                    "Pin Tab".to_string()
-                },
-                checked: false,
-                enabled: true,
-            },
-            NativeMenuItem::Action {
-                id: 2,
-                label: if active_is_muted {
-                    "Unmute Tab".to_string()
-                } else {
-                    "Mute Tab".to_string()
-                },
-                checked: false,
-                enabled: true,
-            },
-            NativeMenuItem::Action {
-                id: 3,
-                label: "Duplicate Tab".to_string(),
-                checked: false,
-                enabled: true,
-            },
-            NativeMenuItem::Action {
-                id: 4,
-                label: "Close Other Tabs".to_string(),
-                checked: false,
-                enabled: self.tabs.len() > 1,
-            },
-            NativeMenuItem::Separator,
-            NativeMenuItem::Action {
-                id: 5,
-                label: "Find in Page\tCtrl+F".to_string(),
-                checked: false,
-                enabled: !self.active_tab_is_new_tab(),
-            },
-            NativeMenuItem::Action {
-                id: 6,
-                label: "Reopen Closed Tab\tCtrl+Shift+T".to_string(),
-                checked: false,
-                enabled: !self.closed_tabs.is_empty(),
-            },
-        ];
-
-        // A mouse-only route to every tab, even beyond the visible strip. Resolve
-        // against the IDs captured on open, since the tab order can change.
-        let mut tab_ids = Vec::new();
-        if self.tabs.len() > 1 {
-            items.push(NativeMenuItem::Separator);
-            items.push(NativeMenuItem::Header("Open Tabs".to_string()));
-            for tab in &self.tabs {
-                items.push(NativeMenuItem::Action {
-                    id: 100 + tab_ids.len() as u32,
-                    label: truncate_str(&tab_label(tab), 62),
-                    checked: tab.id == active_tab_id,
-                    enabled: true,
-                });
-                tab_ids.push(tab.id);
-            }
-        }
-
-        self.show_native_menu(click_pos, true, items, window, cx, move |this, cmd, window, cx| {
-            match cmd {
-                1 => this.toggle_pin_tab(active_tab_id, cx),
-                2 => this.toggle_tab_mute(active_tab_id, cx),
-                3 => this.duplicate_tab(active_tab_id, window, cx),
-                4 => this.close_other_tabs(active_tab_id, window, cx),
-                5 => this.open_find_bar(window, cx),
-                6 => this.reopen_closed_tab(window, cx),
-                100.. => {
-                    if let Some(&id) = tab_ids.get((cmd - 100) as usize) {
-                        if this.tabs.iter().any(|tab| tab.id == id) {
-                            this.switch_tab(id, window, cx);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        });
-    }
-
     fn open_profile_menu(
         &self,
         click_pos: Point<Pixels>,
@@ -7663,309 +7581,6 @@ impl BrowserApp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.run_update_action(&tag, &action, window, cx);
             }))
-    }
-
-    fn render_title_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let is_dark = self.settings.dark_mode;
-        let app_logo = self.title_icon.clone();
-        let profile_name = self.profile_name.clone();
-        let update_badge = self
-            .available_update
-            .as_ref()
-            .filter(|r| {
-                self.settings.auto_update.skipped_version.as_deref() != Some(r.tag_name.as_str())
-            })
-            .map(|r| (r.tag_name.clone(), self.update_action(r)));
-
-        // Reveal selection after tab changes or resize, without undoing a user's
-        // horizontal scroll on unrelated redraws (e.g. while an agent streams).
-        if let Some(index) = self.tabs.iter().position(|tab| tab.id == self.active_tab_id) {
-            let layout = (index, self.tabs.len(), self.last_window_viewport_size.width);
-            if self.last_tab_layout != Some(layout) {
-                self.tab_strip_scroll.scroll_to_item(index);
-                self.last_tab_layout = Some(layout);
-            }
-        }
-
-        // TitleBar measures its content before laying out the Windows caption
-        // buttons. Keep the tab strip's intrinsic width out of that calculation.
-        let content =
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .pr_2()
-                .gap_2()
-                // Left: App logo + interactive browser tabs (occluded from window drag)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .pr_1()
-                                .child(img(app_logo).size(px(18.0)).rounded_sm()),
-                        )
-                        .child(
-                            div()
-                                .id("browser-tabs")
-                                .role(Role::TabList)
-                                .aria_label("Browser tabs")
-                                .min_w_0()
-                                .overflow_x_scroll()
-                                .track_scroll(&self.tab_strip_scroll)
-                                .occlude()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .children(self.tabs.iter().map(|tab| {
-                                    let id = tab.id;
-                                    let is_active = id == self.active_tab_id;
-                                    let tool_count = tab.tools.len();
-                                    let pinned = tab.pinned;
-                                    let inprivate = tab.is_inprivate;
-                                    let playing_audio = tab.is_playing_audio;
-                                    let muted = tab.is_muted;
-                                    let favicon = tab.favicon.clone();
-                                    let label = tab_label(tab);
-                                    let can_close = !pinned && self.tabs.len() > 1;
-
-                                    div()
-                                        .id(SharedString::from(format!("tab-{}", id.0)))
-                                        .on_drag(chrome::drag::Payload::Tab(id), chrome::drag::ghost)
-                                        .role(Role::Tab)
-                                        .aria_label(label.clone())
-                                        .aria_selected(is_active)
-                                        .tooltip(move |window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(truncate_str(&label, 96))
-                                                .build(window, cx)
-                                        })
-                                        .flex()
-                                        .when(pinned, |d| d.flex_none())
-                                        .when(!pinned, |d| d.w(px(184.0)).min_w(px(116.0)))
-                                        .items_center()
-                                        .gap_1()
-                                        .h(px(26.0))
-                                        .px_2()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .bg(if is_active {
-                                            theme.background
-                                        } else if inprivate {
-                                            theme.primary.opacity(0.10)
-                                        } else {
-                                            gpui_kit::transparent_black()
-                                        })
-                                        .hover(|s| {
-                                            if is_active {
-                                                s
-                                            } else {
-                                                s.bg(theme.secondary.opacity(0.6))
-                                            }
-                                        })
-                                        .text_color(if is_active {
-                                            theme.foreground
-                                        } else {
-                                            theme.muted_foreground
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Middle,
-                                            cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                if !pinned {
-                                                    this.close_tab(id, window, cx);
-                                                }
-                                            }),
-                                        )
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.switch_tab(id, window, cx);
-                                        }))
-                                        .when(inprivate, |d| {
-                                            d.child(
-                                                Icon::new(IconName::EyeOff)
-                                                    .size(px(12.0))
-                                                    .text_color(theme.primary),
-                                            )
-                                        })
-                                        .when(self.agent_task.as_ref().and_then(AgentTask::id) == Some(id), |d| {
-                                            d.child(div().size(px(6.)).flex_shrink_0().rounded_full()
-                                                .bg(if self.agent_task.as_ref().is_some_and(|a| a.paused.is_some()) {
-                                                    theme.warning
-                                                } else { theme.primary }))
-                                        })
-                                        .when_some(favicon.clone(), |d, fav| d.child(
-                                            img(fav)
-                                                .size(px(13.0))
-                                                .rounded_sm(),
-                                        ))
-                                        .when(favicon.is_none() && !inprivate, |d| d.child(
-                                            Icon::new(IconName::Globe)
-                                                .size(px(12.0))
-                                                .text_color(if is_active {
-                                                    theme.primary
-                                                } else {
-                                                    theme.muted_foreground
-                                                }),
-                                        ))
-                                        .when(!pinned, |this| {
-                                            this.child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .child(tab.title.clone()),
-                                            )
-                                        })
-                                        .when(playing_audio || muted, |this| {
-                                            this.child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "tab-mute-{}",
-                                                        id.0
-                                                    )))
-                                                    .p(px(2.0))
-                                                    .rounded_sm()
-                                                    .hover(|s| s.bg(theme.secondary))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.toggle_tab_mute(id, cx);
-                                                        },
-                                                    ))
-                                                    .child(
-                                                        Icon::new(if muted {
-                                                            IconName::VolumeX
-                                                        } else {
-                                                            IconName::Volume2
-                                                        })
-                                                        .size(px(11.0))
-                                                        .text_color(if muted {
-                                                            theme.warning
-                                                        } else {
-                                                            theme.primary
-                                                        }),
-                                                    ),
-                                            )
-                                        })
-                                        .when(tool_count > 0, |this| {
-                                            this.child(
-                                                div()
-                                                    .px(px(5.0))
-                                                    .rounded_full()
-                                                    .bg(theme.success.opacity(0.18))
-                                                    .text_color(theme.success)
-                                                    .text_xs()
-                                                    .child(format!("{tool_count}")),
-                                            )
-                                        })
-                                        .when(can_close, |this| {
-                                            this.child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "close-tab-{}",
-                                                        id.0
-                                                    )))
-                                                    .role(Role::Button)
-                                                    .aria_label("Close tab")
-                                                    .flex_none()
-                                                    .p(px(2.0))
-                                                    .rounded_sm()
-                                                    .hover(|s| s.bg(theme.danger.opacity(0.2)))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.close_tab(id, window, cx);
-                                                        },
-                                                    ))
-                                                    .child(Icon::new(IconName::X).size(px(11.0))),
-                                            )
-                                        })
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .occlude()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    Button::new("new-tab")
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Plus)
-                                        .tooltip("New Tab (Ctrl+T)")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_new_tab(NEW_TAB_URL.to_string(), window, cx);
-                                        })),
-                                ),
-                        ),
-                )
-                // Flexible draggable spacer in the center of the title bar
-                .child(div().flex_1().min_w(px(26.0)).h_full())
-                // Right: Tab actions, Profile / InPrivate menu, and Light/Dark theme switch
-                .child(
-                    div()
-                        .flex_none()
-                        .occlude()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .when_some(update_badge, |row, (tag, action)| {
-                            row.child(Self::update_button(tag, action, UpdatePlacement::TitleBar, cx))
-                        })
-                        .child(
-                            Button::new("tab-actions-menu")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Ellipsis)
-                                .tooltip("Tab actions and all open tabs")
-                                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                                    this.open_tab_actions_menu(event.position(), window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("profile-menu")
-                                .xsmall()
-                                .ghost()
-                                .dropdown_caret(true)
-                                .label(truncate_str(&profile_name, 18))
-                                .tooltip("Profiles & InPrivate")
-                                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                                    this.open_profile_menu(event.position(), window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("toggle-theme")
-                                .xsmall()
-                                .ghost()
-                                .icon(if is_dark { IconName::Sun } else { IconName::Moon })
-                                .tooltip(if is_dark {
-                                    "Switch to Light Theme"
-                                } else {
-                                    "Switch to Dark Theme"
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_theme(window, cx);
-                                })),
-                        ),
-                );
-        TitleBar::new().child(div().relative().flex_1().h_full().child(content))
     }
 
     fn render_new_tab_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -15342,6 +14957,12 @@ impl Render for BrowserApp {
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
                 this.handle_shortcut(BrowserShortcut::NextTab, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &SearchTabs, window, cx| {
+                this.handle_shortcut(BrowserShortcut::SearchTabs, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TabContext, window, cx| {
+                this.handle_shortcut(BrowserShortcut::TabContext, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
                 this.handle_shortcut(BrowserShortcut::PrevTab, window, cx);
             }))
@@ -15867,6 +15488,8 @@ mod tests {
         ];
         tabs[0].pinned = true;
         let closed = ClosedTab {
+            id: TabId(4),
+            position: 2,
             url: tabs[2].url.clone(),
             title: "Reopened".into(),
             pinned: true,
@@ -15880,6 +15503,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn downloads_keep_active_transfers_even_after_many_newer_files() {
         let mut items: Vec<_> = (0..30).map(|id| DownloadItem {
+            tab_id: TabId(1),
             id: id.to_string(),
             filename: "file".into(),
             path: String::new(),

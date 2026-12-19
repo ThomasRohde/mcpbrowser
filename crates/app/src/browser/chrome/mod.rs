@@ -4,6 +4,7 @@ use super::*;
 
 mod address;
 mod bar;
+mod close;
 pub(super) mod drag;
 mod editor;
 mod ole;
@@ -11,6 +12,8 @@ mod picker;
 mod session;
 pub(super) use session::SessionWriter;
 mod site;
+mod tab_menu;
+mod tabs;
 pub(super) use site::Evidence;
 
 use bar::FavoritesBar;
@@ -21,6 +24,8 @@ pub(super) struct Chrome {
     _keys: Subscription,
     pub(super) drag: drag::DragState,
     bar: FavoritesBar,
+    strip: tabs::Strip,
+    closing: close::CloseQueue,
     location: site::Location,
     request: u64,
     panel: Option<Panel>,
@@ -41,6 +46,7 @@ enum Panel {
     Picker(Picker),
     Favorite(FavoriteEditor),
     Site(site::SitePanel),
+    Close(close::ClosePrompt),
 }
 
 impl Chrome {
@@ -56,6 +62,8 @@ impl Chrome {
         });
         Self {
             bar: FavoritesBar::new(cx),
+            strip: tabs::Strip::default(),
+            closing: close::CloseQueue::default(),
             location: site::Location::default(),
             request: 0,
             drag: drag::DragState::new(window, cx),
@@ -171,9 +179,17 @@ impl BrowserApp {
             Some(_) if key == "escape" => self.dismiss_panel(window, cx),
             Some(Panel::Picker(_)) => self.picker_key(key, mods, window, cx),
             Some(Panel::Favorite(_)) => self.editor_key(key, mods, window, cx),
+            Some(Panel::Close(_)) => self.close_key(key, window, cx),
             None if self.address_focused(window, cx) => self.address_key(key, mods, window, cx),
             None if self.chrome.bar.focus.is_focused(window) => {
                 self.favorites_key(key, mods, window, cx)
+            }
+            None if self.root_focus.is_focused(window)
+                && (matches!(key, "menu" | "apps")
+                    || key == "f10" && mods.shift && !mods.control) =>
+            {
+                self.active_tab_menu(window, cx);
+                true
             }
             _ => false,
         };
@@ -249,6 +265,7 @@ impl BrowserApp {
                 )
             }
             Some(panel) => match panel {
+                Panel::Close(p) => (width / 2. + 192., 86., 384., 0., self.render_close(p, cx)),
                 Panel::Picker(picker) => {
                     let top = picker.top;
                     let right = width;
