@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.14.1] - 2026-12-19
+
+### Changed
+- Generated tools now live in individual `tools/sites/<scope>.json` files per profile. Ternlet automatically migrates and verifies `custom-tools.json` before renaming it to `custom-tools.json.bak`. Existing backups and conflicting files are preserved. See [storage and recovery](docs/storage.md).
+
 ### Added
 - Resize the split between chat and Page tools or Trace. Double-click the divider to maximize or restore the drawer. Ternlet remembers the panel width, split position and open drawer tab per profile across restarts.
 

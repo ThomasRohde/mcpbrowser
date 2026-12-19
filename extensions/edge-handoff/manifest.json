@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Continue in Ternlet",
-  "version": "1.14.0",
+  "version": "1.14.1",
   "description": "Sync all live Microsoft Edge login cookies or hand off the active tab into Ternlet in one click.",
   "icons": {
     "16": "icon-16.png",

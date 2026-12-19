@@ -4,6 +4,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use webmcp_protocol::CustomToolSpec;
 
+mod site_tools;
+pub use site_tools::ProfileTools;
+
 pub const NEW_TAB_URL: &str = "ternlet://newtab";
 
 /// Only rewrite the former Pages entry points. Keep queries and document fragments.
@@ -40,15 +43,23 @@ pub fn new_tab_alias(raw: &str) -> Option<String> {
 /// Write alongside the destination so a short write or a blocked replacement
 /// cannot truncate the last good profile data. Never delete the old file first.
 pub fn write_profile_file(path: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
+    atomic_write(path, data.as_ref(), |temp| std::fs::rename(temp, path))
+}
+
+fn atomic_write(
+    path: &Path,
+    data: &[u8],
+    publish: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::{fs, io::Write};
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let mut file = fs::File::create_new(&temp)?;
-    let written = file.write_all(data.as_ref());
+    let written = file.write_all(data);
     drop(file);
-    if let Err(error) = written.and_then(|_| fs::rename(&temp, path)) {
+    if let Err(error) = written.and_then(|_| publish(&temp)) {
         let _ = fs::remove_file(temp);
         return Err(error);
     }
@@ -124,10 +135,6 @@ pub fn session_path_for_profile(profile_name: &str) -> PathBuf {
 
 pub fn chats_path_for_profile(profile_name: &str) -> PathBuf {
     profile_dir(profile_name).join("chats.json")
-}
-
-pub fn custom_tools_path_for_profile(profile_name: &str) -> PathBuf {
-    profile_dir(profile_name).join("custom-tools.json")
 }
 
 pub fn custom_tools_skill_path_for_profile(profile_name: &str) -> PathBuf {
@@ -602,6 +609,10 @@ pub struct SiteCustomToolPack {
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
     pub tools: Vec<CustomToolSpec>,
+    /// Keep site-specific settings written by other versions, including when
+    /// the last tool is removed. An explicit whole-pack deletion clears them.
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl SiteCustomToolPack {
@@ -656,7 +667,7 @@ impl SiteCustomToolPack {
     }
 }
 
-/// Persistent per-profile cache of custom AI-synthesized site tools (`custom-tools.json`).
+/// In-memory matching and editing, also the shape of the former combined store.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomToolStore {
@@ -665,19 +676,6 @@ pub struct CustomToolStore {
 }
 
 impl CustomToolStore {
-    pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => Self::default(),
-        }
-    }
-
-    pub fn save(&self, path: &Path) {
-        if let Err(error) = save_json(path, self) {
-            tracing::warn!(%error, file = ?path.file_name(), "Unable to save profile data");
-        }
-    }
-
     fn pack_matches_scope(pack: &SiteCustomToolPack, origin: &str, prefix: Option<&str>) -> bool {
         if !pack.origin.eq_ignore_ascii_case(origin) {
             return false;
@@ -713,7 +711,10 @@ impl CustomToolStore {
     /// One-time migration for legacy unscoped `https://docs.google.com` packs created before
     /// path-aware multi-app scoping existed. Infers `/document`, `/spreadsheets`, `/presentation`,
     /// or `/forms` from the pack's tool names/code and migrates its companion site skill file too.
-    pub fn migrate_legacy_multi_app_packs(&mut self, site_skills_dir: &Path) -> bool {
+    fn migrate_legacy_multi_app_packs(
+        &mut self,
+        site_skills_dir: Option<&Path>,
+    ) -> std::io::Result<bool> {
         let mut changed = false;
         let legacy_indices: Vec<usize> = self
             .packs
@@ -739,28 +740,30 @@ impl CustomToolStore {
             changed = true;
 
             // Also migrate companion legacy Per-Site Skill file if present.
+            let Some(site_skills_dir) = site_skills_dir else { continue };
             let old_skill = site_skills_dir.join(format!(
                 "{}.md",
                 site_skill_slug("https://docs.google.com")
             ));
             let new_skill = site_skills_dir.join(format!("{}.md", site_skill_slug(&target_scope)));
-            if old_skill.exists() && !new_skill.exists() {
-                if let Ok(raw) = std::fs::read_to_string(&old_skill) {
-                    let updated = raw.replacen(
-                        "# Site Skill — https://docs.google.com",
-                        &format!("# Site Skill — {target_scope}"),
-                        1,
-                    );
-                    SiteSkillStore::save(&new_skill, &updated);
-                    let _ = std::fs::remove_file(&old_skill);
+            if old_skill.try_exists()? {
+                let updated = std::fs::read_to_string(&old_skill)?.replacen(
+                    "# Site Skill — https://docs.google.com",
+                    &format!("# Site Skill — {target_scope}"),
+                    1,
+                );
+                if !new_skill.try_exists()? {
+                    site_tools::create_file(&new_skill, updated.as_bytes())?;
+                }
+                if std::fs::read(&new_skill)? == updated.as_bytes() {
+                    std::fs::remove_file(&old_skill)?;
+                } else {
+                    tracing::warn!(?new_skill, "Kept both differing Google Docs site skills");
                 }
             }
         }
 
-        if changed {
-            self.packs.sort_by_key(|a| a.scope_key());
-        }
-        changed
+        Ok(changed)
     }
 
     /// Saving an edit preserves the user's existing tool preference.
@@ -808,6 +811,7 @@ impl CustomToolStore {
                 created_at: now,
                 updated_at: now,
                 tools,
+                extra: Default::default(),
             });
             self.packs.sort_by_key(|a| a.scope_key());
             count
@@ -831,7 +835,7 @@ impl CustomToolStore {
     }
 
     /// Delete a single custom tool (when `tool_name` is `Some`) or the entire scoped pack (when `None`).
-    /// Removes the pack automatically if its last tool is deleted. Returns `true` if anything changed.
+    /// Keep a deliberate site preference when deleting just the last tool.
     pub fn delete(&mut self, scope: &str, tool_name: Option<&str>) -> bool {
         let (origin, path_prefix) = split_scope_key(scope);
         let Some(pos) = self
@@ -845,7 +849,10 @@ impl CustomToolStore {
             let before = self.packs[pos].tools.len();
             self.packs[pos].tools.retain(|t| t.name != name);
             let removed = self.packs[pos].tools.len() != before;
-            if self.packs[pos].tools.is_empty() {
+            let pack = &self.packs[pos];
+            if removed && pack.tools.is_empty() && pack.extra.is_empty()
+                && !pack.prefer_custom && pack.mode == SiteToolMode::UseCustom
+            {
                 self.packs.remove(pos);
             } else if removed {
                 self.packs[pos].updated_at = Utc::now();
@@ -1201,6 +1208,8 @@ mod tests {
         assert_eq!(parsed.packs[0].tools[0].name, "get_board_state");
 
         assert!(store.delete("https://play2048.co", Some("get_board_state")));
+        assert_eq!(store.get("https://play2048.co").unwrap().mode, SiteToolMode::PreferNative);
+        assert!(store.delete("https://play2048.co", None));
         assert!(store.get("https://play2048.co").is_none());
     }
 
@@ -1499,7 +1508,7 @@ mod tests {
             "# Site Skill — https://docs.google.com\n\nGoogle Docs notes.\n",
         );
 
-        assert!(store.migrate_legacy_multi_app_packs(&tmp_dir));
+        assert!(store.migrate_legacy_multi_app_packs(Some(&tmp_dir)).unwrap());
         assert!(store.get("https://docs.google.com").is_none());
         let migrated = store
             .match_url("https://docs.google.com/document/d/abc/edit")

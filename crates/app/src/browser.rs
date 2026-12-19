@@ -94,7 +94,7 @@ use crate::playground_server;
 use crate::report::WebMcpReport;
 use crate::settings::{APPROVAL_TIMEOUT_CHOICES, AppSettings, Bookmark, DockLayout, DrawerTab, ThemePreset};
 use crate::storage::{
-    self, CustomToolSkillStore, CustomToolStore, HistoryEntry, HistoryStore, CANVAS_URL, NEW_TAB_URL,
+    self, CustomToolSkillStore, ProfileTools, HistoryEntry, HistoryStore, CANVAS_URL, NEW_TAB_URL,
     SavedSession, SavedTab, SiteSkillStore, SiteToolMode,
 };
 use crate::theme as app_theme;
@@ -872,11 +872,10 @@ pub struct BrowserApp {
     history_path: PathBuf,
     session_path: PathBuf,
     chats_path: PathBuf,
-    custom_tools_path: PathBuf,
     skill_path: PathBuf,
     settings: AppSettings,
     history: HistoryStore,
-    custom_tools: CustomToolStore,
+    custom_tools: ProfileTools,
     custom_skill_text: String,
     /// Favicons for favorites, by host.
     favicons: FaviconCache,
@@ -1079,18 +1078,12 @@ impl BrowserApp {
         let history_path = storage::history_path_for_profile(&profile_name);
         let session_path = storage::session_path_for_profile(&profile_name);
         let chats_path = storage::chats_path_for_profile(&profile_name);
-        let custom_tools_path = storage::custom_tools_path_for_profile(&profile_name);
         let skill_path = storage::custom_tools_skill_path_for_profile(&profile_name);
         let history = HistoryStore::load(&history_path);
         let favicons = FaviconCache::load(favicon_cache::favicons_dir(&storage::profile_dir(
             &profile_name,
         )));
-        let mut custom_tools = CustomToolStore::load(&custom_tools_path);
-        if custom_tools.migrate_legacy_multi_app_packs(&storage::site_skills_dir_for_profile(
-            &profile_name,
-        )) {
-            custom_tools.save(&custom_tools_path);
-        }
+        let custom_tools = ProfileTools::load(&storage::profile_dir(&profile_name));
         let custom_skill_text = CustomToolSkillStore::load_or_seed(&skill_path);
         let persisted_store = PersistedChats::load(&chats_path);
         let mut persisted_active_chat = persisted_store.active_entries;
@@ -1393,7 +1386,6 @@ impl BrowserApp {
             history_path,
             session_path,
             chats_path,
-            custom_tools_path,
             skill_path,
             settings,
             history,
@@ -4747,6 +4739,15 @@ impl BrowserApp {
         }
     }
 
+    fn tool_storage_error(&mut self, error: std::io::Error, cx: &mut Context<Self>) -> String {
+        tracing::warn!(%error, "Custom tool change not saved");
+        let message = format!("Could not save custom tools: {error}");
+        self.set_status_toast(message.clone(), true, cx);
+        self.sync_taskbar_attention(false);
+        cx.notify();
+        message
+    }
+
     fn set_origin_tool_mode(
         &mut self,
         origin: &str,
@@ -4754,23 +4755,28 @@ impl BrowserApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.custom_tools.set_mode(origin, mode) {
-            self.custom_tools.save(&self.custom_tools_path);
-            if mode == SiteToolMode::UseCustom {
-                self.native_banner_dismissed_origins.remove(origin);
+        match self.custom_tools.set_mode(origin, mode) {
+            Err(error) => {
+                self.tool_storage_error(error, cx);
+                return;
             }
-            self.reconcile_tabs_for_origin(origin, window, cx);
-            let msg = match mode {
-                SiteToolMode::PreferNative => {
-                    format!("Switched {origin} back to native WebMCP tools")
-                }
-                SiteToolMode::UseCustom => {
-                    format!("Activated cached custom AI tools for {origin}")
-                }
-            };
-            self.set_status_toast(msg, false, cx);
-            cx.notify();
+            Ok(false) => return,
+            Ok(true) => {}
         }
+        if mode == SiteToolMode::UseCustom {
+            self.native_banner_dismissed_origins.remove(origin);
+        }
+        self.reconcile_tabs_for_origin(origin, window, cx);
+        let msg = match mode {
+            SiteToolMode::PreferNative => {
+                format!("Switched {origin} back to native WebMCP tools")
+            }
+            SiteToolMode::UseCustom => {
+                format!("Activated cached custom AI tools for {origin}")
+            }
+        };
+        self.set_status_toast(msg, false, cx);
+        cx.notify();
     }
 
     fn delete_custom_tools_for_origin(
@@ -4780,16 +4786,21 @@ impl BrowserApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.custom_tools.delete(origin, tool_name) {
-            self.custom_tools.save(&self.custom_tools_path);
-            self.reconcile_tabs_for_origin(origin, window, cx);
-            let msg = match tool_name {
-                Some(n) => format!("Deleted custom tool '{n}' from {origin}"),
-                None => format!("Deleted all cached custom tools for {origin}"),
-            };
-            self.set_status_toast(msg, false, cx);
-            cx.notify();
+        match self.custom_tools.delete(origin, tool_name) {
+            Err(error) => {
+                self.tool_storage_error(error, cx);
+                return;
+            }
+            Ok(false) => return,
+            Ok(true) => {}
         }
+        self.reconcile_tabs_for_origin(origin, window, cx);
+        let msg = match tool_name {
+            Some(n) => format!("Deleted custom tool '{n}' from {origin}"),
+            None => format!("Deleted all cached custom tools for {origin}"),
+        };
+        self.set_status_toast(msg, false, cx);
+        cx.notify();
     }
 
     fn start_generate_custom_tools_flow(
@@ -5630,13 +5641,18 @@ impl BrowserApp {
                 } => {
                     let author = self.settings.selected_agent.display_name();
                     let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
-                    let total = self.custom_tools.upsert_tools(
+                    let total = match self.custom_tools.upsert_tools(
                         &req.origin,
                         author,
                         tools,
                         replace_all,
-                    );
-                    self.custom_tools.save(&self.custom_tools_path);
+                    ) {
+                        Ok(total) => total,
+                        Err(error) => {
+                            let _ = response_tx.send(Err(self.tool_storage_error(error, cx)));
+                            return;
+                        }
+                    };
                     self.native_banner_dismissed_origins.remove(&req.origin);
                     self.reconcile_tabs_for_origin(&req.origin, window, cx);
                     let active = self.tabs.iter().find(|t| t.id == req.tab_id).is_some_and(|tab| {
@@ -5665,9 +5681,14 @@ impl BrowserApp {
                     tool_name,
                     response_tx,
                 } => {
-                    let removed = self.custom_tools.delete(&req.origin, tool_name.as_deref());
+                    let removed = match self.custom_tools.delete(&req.origin, tool_name.as_deref()) {
+                        Ok(removed) => removed,
+                        Err(error) => {
+                            let _ = response_tx.send(Err(self.tool_storage_error(error, cx)));
+                            return;
+                        }
+                    };
                     if removed {
-                        self.custom_tools.save(&self.custom_tools_path);
                         self.reconcile_tabs_for_origin(&req.origin, window, cx);
                     }
                     let msg = if removed {

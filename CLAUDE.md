@@ -44,7 +44,7 @@ AI-authored custom tools (`CustomToolSpec`) run through CDP `Runtime.evaluate`, 
 
 ### Persistence
 
-`storage.rs` owns all files under `%LOCALAPPDATA%\Ternlet\Profiles\<profile>\` (`settings.json`, `history.json`, `session.json`, `chats.json`, custom tools, `skills/` and `skills/sites/<slug>.md`, `webview-userdata/`). Existing installations continue using the mcpbrowser folder via mcp_hub::data_root. Startup migrations also live there; keep them idempotent.
+`storage.rs` owns the [profile layout](docs/storage.md) under `%LOCALAPPDATA%\Ternlet\Profiles\<profile>\`. Existing installations continue using the mcpbrowser folder via `mcp_hub::data_root`. `storage/site_tools.rs` stores each custom tool pack in `tools/sites/<slug>.json`, using the same scope slugs as `skills/sites/<slug>.md`. Route mutations through `ProfileTools`. Startup verifies each migrated pack before moving the legacy combined file to `custom-tools.json.bak`. Keep migrations idempotent.
 
 ## Rules from CONTRIBUTING.md and the PR template
 

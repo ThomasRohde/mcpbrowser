@@ -10,7 +10,7 @@
 
 Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** (reusing the system Evergreen runtime — no bundled Chromium).
 
-[![Version 1.14.0](https://img.shields.io/badge/Version-1.14.0-22C55E)](#windows-installer--release)
+[![Version 1.14.1](https://img.shields.io/badge/Version-1.14.1-22C55E)](#windows-installer--release)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white)](#windows-installer--release)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white)](#building-from-source)
 [![GPUI + gpui-kit](https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit%201.0-3B82F6)](#architecture)
@@ -87,7 +87,7 @@ Switching browser tabs keeps an unfinished Form or JSON draft in memory for its 
 - **Clipboard / File Cookie Import:** Paste Cookie-Editor JSON or Netscape `cookies.txt` directly into Settings to inject cookies immediately into your WebView2 profile.
 
 ### Everyday Browser Capabilities
-- **Per-Profile Persistent Storage:** Stored by default under `%LOCALAPPDATA%\Ternlet\Profiles\<name>\` (`settings.json`, `history.json`, `session.json`, `chats.json`, and `webview-userdata/`).
+- **Per-profile storage** lives under `%LOCALAPPDATA%\Ternlet\Profiles\<name>\`. Existing installations using the `mcpbrowser` folder keep their data there. See [Profile storage](docs/storage.md) for the file layout and recovery steps.
 - **InPrivate** excludes the tab from MCP clients, automatic agent context, trace reports and session restore. Text you type into chat still goes to the selected agent and can appear in the saved transcript.
 - **Playground bookmarks** use `ternlet://playground` so they reopen when the local port changes. If you have an older bookmark to an expired loopback port, reopen the built-in fixture from `Ctrl+K` and bookmark it again.
 - **Native New Tab / Start Page & Smart Omnibox:** Fast GPU-rendered Start Page with time-of-day greeting, Smart Omnibox distinguishing URLs / `localhost` / IPv4 vs. web search (**Google, DuckDuckGo, Bing, Perplexity, Kagi**), inline URL completion and a suggestion dropdown ranked by visit frequency and recency from local history (clear it in Settings), Bookmarks & Top Sites speed dial, and Recently Closed Tabs quick restore.
@@ -131,6 +131,12 @@ Direct API reads `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY` only
 - **Native Webpage Right-Click AI Menu:** Right-click any text selection or webpage to choose **Ask AI Agent about selection** or **Summarize page with AI Agent**.
 - **Multi-tab context and saved chats.** Attach tabs from the composer `+` menu. With **Active tab only**, the agent must switch to an attached tab to read it. Reopening a saved chat restores the transcript and starts a fresh agent session on the next prompt. Include any earlier details the agent will need.
 - **Human-in-the-Loop (HITL) Safety & Origin Memory:** Mutating WebMCP tools show inline approval cards (**Allow Once**, **Always Allow Origin**, **Deny**, **Block Origin**) persisted per profile, with optional auto-approval for `readOnlyHint: true` tools.
+
+### Where generated tools are saved
+
+Each profile stores one readable JSON file per site scope under `tools/sites/`, alongside the matching Markdown guidance under `skills/sites/`. For example, Google Docs and Sheets use `https_docs.google.com_document.json` and `https_docs.google.com_spreadsheets.json`. Editing one scope leaves the other files untouched.
+
+The first time you open a profile after upgrading, Ternlet automatically splits `custom-tools.json`, verifies each pack, then renames the original to `custom-tools.json.bak`. Existing backups are kept. If a site file conflicts with the original, Ternlet preserves both and retries at the next launch. See [migration and recovery](docs/storage.md#migration-and-recovery).
 
 ### When a site has tools but the agent cannot see them
 
