@@ -87,6 +87,11 @@ Switching browser tabs keeps an unfinished Form or JSON draft in memory for its 
 - **Clipboard / File Cookie Import:** Paste Cookie-Editor JSON or Netscape `cookies.txt` directly into Settings to inject cookies immediately into your WebView2 profile.
 
 ### Everyday Browser Capabilities
+Read the [guide to favorites, site information and tabs](docs/browser/README.md) or try the [isolated Windows preview](tests/chrome/README.md#interactive-preview). The [verification report](docs/browser/verification.md) includes native before-and-after screenshots.
+
+- **Favorites bar.** Save with the star or `Ctrl+D`. Complete items fit the window and **»** opens the remaining bar items in order. **All favorites** searches the entire profile. Drag to reorder, or drag a link onto the bar to save it.
+- **Site information.** Select the icon beside the address to check the current origin, connection, available certificate details, website permission exceptions and WebMCP access. Dropping text or a link into the address field prepares an edit. Press Enter to submit it.
+- **Tab search.** Press `Ctrl+Shift+A` to find a page by title or site. Use `Ctrl+H` inside the finder for recently closed tabs. Drag to move a live page or right-click its tab to pin, mute or manage it. Bulk close keeps pins and busy tabs open.
 - **Per-profile storage** lives under `%LOCALAPPDATA%\Ternlet\Profiles\<name>\`. Existing installations using the `mcpbrowser` folder keep their data there. See [Profile storage](docs/storage.md) for the file layout and recovery steps.
 - **InPrivate** excludes the tab from MCP clients, automatic agent context, trace reports and session restore. Text you type into chat still goes to the selected agent and can appear in the saved transcript.
 - **Playground bookmarks** use `ternlet://playground` so they reopen when the local port changes. If you have an older bookmark to an expired loopback port, reopen the built-in fixture from `Ctrl+K` and bookmark it again.
@@ -187,17 +192,23 @@ cargo test -p agent-host live_codex -- --ignored --nocapture --test-threads=1
 
 ## Keyboard Shortcuts
 
-All shortcuts work globally **and** when keyboard focus is inside Edge WebView2:
+Browser shortcuts work in the native window and when focus is inside a WebView2 page. Editor and menu shortcuts apply to the focused control.
 
 | Shortcut | Action |
 |---|---|
 | `Ctrl+K` | Open Command Palette (tools, tabs, bookmarks, history, saved chats, agents, actions) |
 | `Ctrl+L` / `Alt+D` | Focus & select Smart Omnibox |
+| `Ctrl+D` | Save the current page or edit its favorite |
+| `Ctrl+Shift+B` / `Alt+Shift+B` | Show or hide the favorites bar / Focus it |
+| `Ctrl+Shift+O` | Manage favorites |
 | `Ctrl+T` / `Ctrl+W` | Open new tab / Close active tab |
 | `Ctrl+Shift+T` | Reopen recently closed tab |
 | `Ctrl+Shift+N` | Open new InPrivate tab |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous tab |
-| `Ctrl+1` – `Ctrl+9` | Jump to tab 1–9 |
+| `Ctrl+Tab` / `Ctrl+PageDown` | Next tab |
+| `Ctrl+Shift+Tab` / `Ctrl+PageUp` | Previous tab |
+| `Ctrl+1` – `Ctrl+8` / `Ctrl+9` | Jump to tab 1–8 / Last tab |
+| `Ctrl+Shift+A` | Search open tabs |
+| `Ctrl+Shift+F10` | Open the active tab’s context menu |
 | `Alt+Left` / `Alt+Right` | Navigate Back / Forward |
 | `Ctrl+R` / `F5` | Reload active tab |
 | `Ctrl+F` | Find in Page |
@@ -208,7 +219,7 @@ All shortcuts work globally **and** when keyboard focus is inside Edge WebView2:
 | `Ctrl+B` | Toggle AI side panel |
 | `F12` | Open Edge DevTools |
 | `Enter` / `Shift+Enter` | Send prompt / Insert newline in Agent composer |
-| `Esc` | Close Command Palette / Find bar / Downloads bar or cancel agent turn |
+| `Esc` | Cancel a drag, dismiss a panel or restore the address. With no overlay, existing find, downloads and agent cancellation shortcuts apply. |
 
 ---
 

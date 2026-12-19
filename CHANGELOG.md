@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- [Everyday browsing](docs/browser/README.md) adds a searchable overflow menu and native favorite editor. Save or edit with `Ctrl+D`. Open the full collection with `Ctrl+Shift+O`.
+- Site information beside the address shows connection evidence from WebView2, available certificate details, website permissions and WebMCP access. Drop a link, text or a supported local document onto the address to edit it before opening.
+- Search open and recently closed tabs with `Ctrl+Shift+A`. Drag tabs to reorder them, drop links into the strip or onto the bar, and use the tab menu for pinning, audio, page tools and guarded close commands.
+
+### Fixed
+- Favorites beyond the first ten and items in large folders remain reachable. Imports preserve existing entries and the management page, agent tools and native bar reflect the same saved changes.
+- Session writes run off the UI thread and retry temporary Windows file locks. Reopened tabs recover their position and pin state. Multi-tab close protects pinned and busy tabs and respects page prompts.
+
 ## [1.17.0] - 2026-12-19
 
 ### Added
