@@ -1,6 +1,6 @@
 # Living Canvas delivery and verification
 
-Local branch `codex/living-canvas` from `d33feed`. No public changes.
+Pre-release checks for Ternlet v1.16.0, using v1.15.0 (`d33feed`) as the baseline.
 [Try the build](living.md) · [Walkthrough](walkthrough.md) · [Architecture and permissions](connections.md) · [Agent tools](webmcp.md)
 
 Verified on Windows on 19 December 2026. All five milestones and ten local journeys passed. The external ChatGPT host remains unverified.
@@ -64,7 +64,7 @@ The native harness uses the actual Windows binary and stdio MCP bridge. Playwrig
 | Windows release | Optimized x64 build in `target\release\ternlet.exe`. Verified two local launcher starts using the same profile and loopback port. The installed browser and personal data directories were left alone. |
 | Native negative cases | Missing app to standard search, pinned copy versus original, update, re-edit, revoke across views and remove. Locked website, stale confirmation after navigation, markup as text, changed schema, cancel, timeout, no duplicate call and reconnect all passed. In the same profile the ordinary WebView2 editor imported the connected JSON through WebMCP and remained disconnected. |
 
-The local release build is 51,013,120 bytes. SHA-256 for the tested executable is `9108BCE0609F939E0C67406D81A70E69F9011272604ABD57E2BF013FA310A882`. The binary is a local, ignored Cargo artifact. Use the launcher to isolate the profile.
+The locally built test executable was 51,013,120 bytes with SHA-256 `9108BCE0609F939E0C67406D81A70E69F9011272604ABD57E2BF013FA310A882`. Use the [release checksums](https://github.com/ThomasRohde/ternlet/releases/download/v1.16.0/SHA256SUMS.txt) for the published Windows downloads.
 
 The five designs were inspected after refinement. The final review covered 1366 × 768 and 1920 × 1080, 320 and 390 CSS pixel widths, light and dark surfaces, large titles, a real resizable sidebar, focus, touch targets, hover and reduced motion. Chrome used 1×, 1.25× and 1.5× device scales. Native captures used the machine's 150% display. Only the Chrome checks simulated additional scales. Targeted fixes covered single-page scrolling, narrow controls, a background WebView2 that needed a visibility signal, stale results and clear labeling in proposal preview. Closing a tab preserves the active search until the user clears it.
 
@@ -101,7 +101,7 @@ The integration harness uses a temporary loopback debugging port and checks its 
 ## Scope and limitations
 
 - The model replies and bookshop are deterministic loopback fixtures. No hosted model or third-party site was used for authoring or tool composition. A private-tab check triggered the browser's existing default DuckDuckGo navigation. The tab was closed without submitting a query or Canvas data.
-- ChatGPT desktop / in-app WebMCP was not verified. Automatic approval review refused to open the loopback editor in that host because it would make local Canvas content available to the connector. Chrome contract checks and Ternlet's own WebView2 results apply only to those environments.
+- ChatGPT desktop and in-app WebMCP were not verified. Chrome contract checks and Ternlet's own WebView2 results apply only to those environments.
 - One installation per placement, one current grant per document and one preference restore point per profile. Activity is bounded to this session and open tabs. The sidebar shares the Agent dock. Website calls always need a live tab and a fresh confirmation. Automatic per-site activation and toolbar popovers are deferred.
 - Existing public documents remain on their original origin. Move a copy with JSON and review access again. The built-in editor restricts remote media. Printing a live page includes what the user sees. For sharing, use disconnected HTML or JSON.
-- The local workflow filters were reviewed, with no remote CI, release, upload or Pages deployment. A future host check can use a separately authorized test origin.
+- This report covers local testing. [GitHub Actions](https://github.com/ThomasRohde/ternlet/actions) records Windows CI, release builds and Pages deployments separately.

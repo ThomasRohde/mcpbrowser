@@ -4,6 +4,15 @@ Try an editable start page, a dashboard that stays pinned or a panel beside the 
 
 [See all five designs](walkthrough.md) · [Agent reference](webmcp.md) · [Privacy and architecture](connections.md)
 
+## Try it in Ternlet for Windows
+
+1. In [Ternlet v1.16.0 or later](https://github.com/ThomasRohde/ternlet/releases/latest), press **Ctrl+K** and choose **Open Canvas**.
+2. Under **Make Ternlet yours**, choose **My Ternlet**. Edit the heading or ask your configured agent for a change. You can use any of the five designs without an agent.
+3. Choose **Review access**, check the data sources and optional actions, then choose **Connect**. Use **Install → Preview** to try the layout and **Esc** to return.
+4. Choose **Install → New tab → Install here**. Press **Ctrl+T** to see your page. You can remove it or revoke access from **Ctrl+K → Manage Canvas apps and connections**.
+
+The [public editor](https://thomasrohde.github.io/ternlet/canvas/) keeps its own library. To bring a design into Ternlet, export **Canvas JSON**, then use **Import JSON** in the built-in editor and review access there.
+
 ## Launch the local playground
 
 Use Windows PowerShell or PowerShell 7 from the worktree root. The preview needs Node 24 or newer, Microsoft Edge WebView2 Runtime and the local release executable. If you have a source checkout without the executable, first build it with `cargo build --locked --release --bin ternlet`.

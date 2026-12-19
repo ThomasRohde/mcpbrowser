@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-19
+
+### Added
+- Open the built-in Canvas with **Ctrl+K → Open Canvas** or `ternlet://canvas`. Customize [five editable designs](docs/canvas/walkthrough.md) by hand or with an agent. Install a reviewed copy as your new tab, a pinned dashboard or a sidebar.
+- Connect a canvas to tabs, favorites, agent activity, settings or a website's WebMCP tools. Review read access and actions separately, revoke access at any time and confirm each website call. Private tabs stay separate. See [connections and permissions](docs/canvas/connections.md).
+- Agents can use `ternlet_describe` to discover browser features, settings and Canvas capabilities.
+
+### Changed
+- Present fills the viewport. Press **Esc** or use the upper-right control to return to editing.
+- The [public editor](https://thomasrohde.github.io/ternlet/) includes all five designs. Transfer editable work with Canvas JSON. Imported copies start without browser access.
+
 ## [1.15.0] - 2026-12-19
 
 ### Added

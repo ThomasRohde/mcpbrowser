@@ -10,7 +10,7 @@
 
 Built with **Rust**, **GPUI + `gpui-kit` 1.0**, and **Microsoft Edge WebView2** (reusing the system Evergreen runtime — no bundled Chromium).
 
-[![Version 1.15.0](https://img.shields.io/badge/Version-1.15.0-22C55E)](#windows-installer--release)
+[![Version 1.16.0](https://img.shields.io/badge/Version-1.16.0-22C55E)](#windows-installer--release)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-0078D6?logo=windows&logoColor=white)](#windows-installer--release)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?logo=rust&logoColor=white)](#building-from-source)
 [![GPUI + gpui-kit](https://img.shields.io/badge/UI-GPUI%20%2B%20gpui--kit%201.0-3B82F6)](#architecture)
@@ -96,9 +96,9 @@ Switching browser tabs keeps an unfinished Form or JSON draft in memory for its 
 
 ### Ternlet Canvas
 
-[Open Ternlet Canvas](https://thomasrohde.github.io/ternlet/) or [run this branch locally](docs/canvas/README.md). GitHub Pages serves Canvas directly. Both the **/canvas/** and **/playground/** paths under the new site open Canvas. The WebMCP Playground remains available inside Ternlet through **Ctrl+K** or Settings.
+[Open Ternlet Canvas](https://thomasrohde.github.io/ternlet/) or [run it locally](docs/canvas/README.md). The public editor lets you explore and customize all five designs. Live browser connections and installation require [Ternlet for Windows](https://github.com/ThomasRohde/ternlet/releases/latest). The WebMCP Playground remains available inside Ternlet through **Ctrl+K** or Settings.
 
-In this build, open **Canvas** from **Ctrl+K** or enter `ternlet://canvas`. With no session or installations, Ternlet opens Search and the built-in editor. An existing public Canvas bookmark keeps its original storage. Move an editable document between the two with Canvas JSON.
+In Ternlet, choose **Ctrl+K → Open Canvas** or enter `ternlet://canvas`. With no session or installations, Ternlet opens Search and the built-in editor. An existing public Canvas bookmark keeps its original storage. Move an editable document between the two with Canvas JSON.
 
 Try **Build a personal start page** in the Agent panel. Review the proposal and its connections, then install a copy for new tabs, a pinned dashboard or a resizable sidebar. **Ctrl+T** opens your chosen page. Private tabs always skip these placements. [Try the isolated local build](docs/canvas/living.md) · [See the five working examples](docs/canvas/walkthrough.md) · [Understand permissions](docs/canvas/connections.md)
 
