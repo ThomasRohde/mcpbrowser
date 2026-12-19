@@ -2,6 +2,51 @@
 
 The page registers fourteen tools when the host exposes WebMCP. Start with `canvas_context`. Use the host’s own tool names if it adds a suffix. Some hosts return a JSON string and some decode the object. Wait for page registration on navigation and discover again. The page cannot initiate a chat, determine which model is connected or coordinate two agents outside the current document.
 
+## Build a connected page
+
+Ternlet's MCP hub provides `ternlet_describe` independently of the page. Omit arguments for an overview. Ask for one `topic` at a time.
+
+| Topic | What comes back |
+| --- | --- |
+| `canvas` | The built-in address, public workflow, example IDs, sources, actions, placements and permission requirements. |
+| `workspace` | Tab IDs, sites, titles, pin and loading state, duplicate counts and available tool counts. |
+| `agents` and `tasks` | Available providers and connectivity, or a bounded session log associated with open tabs. |
+| `tools` | Permitted registrations, origin, source, read-only status and approval state. Use existing browser page tools for full schemas. |
+| `settings` | Five current preferences, theme choices, search engines and restoration availability. Pass `"preview":{"themePreset":"sage","darkMode":true}` to compare without writing. |
+
+For workspace, tools and tasks, use `offset` and `limit` (default 15, maximum 50), and follow `nextOffset` until null. Narrow to a numeric `tabId` when appropriate. Respect tab exposure and private-tab exclusions. An inaccessible target can return `unauthorized`. Do not retry with a different identity.
+
+1. Use `ternlet_describe` with `{"topic":"canvas"}`. Ask to open the built-in editor or use `browser_navigate` with `{"url":"ternlet://canvas"}` in a suitable tab. Discover `canvas_context` after the page is ready.
+2. Read `canvas_guide` with `{"topic":"connections"}`. Create an editable copy using `canvas_create` and `{"example":"my-ternlet"}`. Other IDs are `mission-control`, `tab-gardener`, `browser-designer` and `site-companion`.
+3. Inspect `{"ids":["heading","work"],"include":["props"]}` with `canvas_inspect`. Save the returned revision. This tool reports the authored defaults and connection status. Live rows, temporary inputs, computed private values and connected block bounds stay in the renderer.
+4. Substitute the current revision in this `canvas_edit` request.
+
+```json
+{
+  "mode": "validate",
+  "revision": "<revision from canvas_inspect>",
+  "summary": "Personalize a Copenhagen studio start page",
+  "operations": [
+    {"action":"update","id":"heading","props":{"eyebrow":"Studio   /   Copenhagen"}},
+    {"action":"update","id":"work","props":{
+      "caption":"Open at the studio",
+      "live":{
+        "source":"tabs","title":"title","detail":"domain","limit":6,"search":true,
+        "empty":"Open a project tab to continue here.",
+        "run":{"action":"activate"},"extra":{"action":"pin"}
+      }
+    }}
+  ]
+}
+```
+
+5. Check `valid`, the formula errors and any indexed issues. Repair unknown fields or missing input IDs before continuing. On a stale revision read current state and reconcile. Submit the same valid operations with `mode:"propose"`. A validation result cannot promise data or access.
+6. Ask the user to preview and accept, review reads and optional actions, then choose **Install**. No agent API grants access, installs an app, changes a preference or confirms a website call. A running app exposes no Canvas editing tools. Use **App options → Edit original** to refine it and reinstall the saved copy.
+
+For a new design, use a `table` with `props.live` and no saved rows. Set `view` to `list`, `tiles`, `table` or `source`. A source-only table feeds other blocks. For example, a stat with `value:"=COUNT(work)"` and a paragraph containing `{{COUNT(work)}}` both update as tabs change. `props.when:"=COUNT(work)>0"` hides a block in Present and App mode when the list is empty. Link a chart or another table to `work` using its existing `source` field.
+
+For a website, inspect the target registration and read-only annotation first. Declare exact result column names. A read can use `params:{"shelf":{"control":"shelf"}}`. A row action can use `{"action":"invoke","tool":"save_book","params":{"bookId":{"field":"id"}}}`. The user chooses and confirms the live target and arguments. If the site changes shape, inspect the declared columns and propose a correction. Read [connection boundaries and limits](connections.md) before extending this workflow.
+
 ## Start from the welcome page
 
 When `canvas_context` reports `mode: "home"`, its ID and revision refer to a fresh, unsaved workspace for that tab. `canvas_files` reports `open: null`. Reading the page and validating edits leave the library unchanged. The first applied edit, proposal or saved snapshot creates the corresponding document in the same transaction. Use `canvas_create` with `{"example":"ferry"}` to open a full copy of the demo, or list and open a saved file if the user wants to continue one.
@@ -11,7 +56,7 @@ When `canvas_context` reports `mode: "home"`, its ID and revision refer to a fre
 | Tool | Purpose |
 | --- | --- |
 | `canvas_context` | Read the document ID, revision, visible IDs, selection, focused block, active edit, highlighted text, chart point or board region, recent history, errors, open notes and pending proposals. |
-| `canvas_guide` | Omit arguments for a starter batch. Supply `types` for component fields and examples. A `topic` can request `formulas`, `layout` or `examples` alongside types. |
+| `canvas_guide` | Omit arguments for a starter batch. Supply `types` for component fields and examples. A `topic` can request `formulas`, `layout`, `examples` or `connections`. |
 | `canvas_inspect` | Read raw control and figure values plus the current trend. Long text values are shortened to 400 characters unless you request `model`. Narrow by `ids`, `type`, `parent`, `related` or `query`. Request any combination of `props`, `data`, `model`, `geometry` and `notes` in `include`. |
 | `canvas_history` | Get recent changes or ask for one `seq` to see a field diff. Sequence numbers can have gaps because all documents in this browser share the sequence generator. |
 | `canvas_files` | List canvases, snapshots and example IDs. Pass a `snapshot` ID to compare against the open page. |

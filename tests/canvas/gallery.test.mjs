@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { calculate } from "../../site/canvas/js/calc.js";
 import { copies, prepare } from "../../site/canvas/js/commands.js";
-import { GALLERY } from "../../site/canvas/js/gallery.js";
+import { GALLERY, EXAMPLES } from "../../site/canvas/js/gallery.js";
 import { fromExport, newDoc, toExport } from "../../site/canvas/js/model.js";
 
 const open = id => fromExport(GALLERY.find(item => item.id === id));
@@ -162,6 +162,28 @@ test("alternate endings forecast the exact result without editing the running sc
   assert.equal(after.resolved.father_time.text, before.resolved.father_time.text);
 });
 
+// Each guide section starts with a different document. Keep their examples
+// executable even when sections move or another worked example is added.
+async function guideExamples(heading) {
+  const {readFile}=await import("node:fs/promises");
+  const guide=await readFile(new URL("../../docs/canvas/webmcp.md",import.meta.url),"utf8");
+  const section=guide.split(/^## /m).find(text=>text.startsWith(heading));
+  assert.ok(section,"Missing example section "+heading);
+  return [...section.matchAll(/```json\s*([\s\S]*?)```/g)].map(m=>JSON.parse(m[1]));
+}
+
+test("the documented start page proposal runs against an ordinary My Ternlet import",async()=>{
+  const [proposal]=await guideExamples("Build a connected page");
+  const base=fromExport(EXAMPLES.find(item=>item.id==="my-ternlet"));
+  const result=prepare(base,proposal.operations,"agent").doc;
+  assert.equal(proposal.mode,"validate");
+  assert.equal(props(result,"heading").eyebrow,"Studio   /   Copenhagen");
+  assert.equal(props(result,"work").live.extra.action,"pin");
+  assert.equal(props(result,"work").live.search,true);
+  assert.deepEqual(fromExport(toExport(result)).blocks,result.blocks);
+  run(result);
+});
+
 test("portable handoffs and public starter examples stay executable",async()=>{
   const {readFile}=await import("node:fs/promises");
   const doc = path=>readFile(new URL("../../docs/canvas/"+path,import.meta.url),"utf8");
@@ -184,7 +206,7 @@ test("portable handoffs and public starter examples stay executable",async()=>{
     assert.equal(artifact.threads[0].resolved,true);
     assert.ok(artifact.threads[0].replies.length);
   }
-  const batches=[...(await doc("webmcp.md")).matchAll(/```json\s*([\s\S]*?)```/g)].map(m=>JSON.parse(m[1]));
+  const batches=await guideExamples("Build a model in one batch");
   const first=prepare(newDoc(),batches[0].operations).doc;
   const second=prepare(first,batches[1].operations).doc;
   assert.equal(run(first).values.net,250);
